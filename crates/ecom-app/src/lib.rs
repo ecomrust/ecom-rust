@@ -10,6 +10,7 @@ pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .as_deref()
         .ok_or("ECOM_DATABASE__MIGRATION_URL is required for ecom migrate")?;
     ecom_db::migrate(url).await?;
+    ecom_jobs::setup(url).await?;
     Ok(())
 }
 
@@ -32,6 +33,7 @@ async fn prepare_data_plane(
         let pool = ecom_db::connect(url).await?;
         ecom_db::assert_app_role(&pool).await?;
         ecom_db::require_migrated(&pool).await?;
+        let _ = ecom_jobs::relay_once(&pool, "ecom-app").await;
         return Ok(());
     }
     if config.mode == "production" {

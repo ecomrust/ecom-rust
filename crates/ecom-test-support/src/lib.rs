@@ -279,6 +279,7 @@ async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
                END IF;
              END $$;"
         ),
+        "GRANT ecom_system TO ecom_owner".to_string(),
     ];
     for sql in stmts {
         admin.execute_unprepared(&sql).await.expect("ensure roles");
