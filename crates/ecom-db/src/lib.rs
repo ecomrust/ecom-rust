@@ -5,5 +5,5 @@ pub mod pool;
 pub mod rls;
 pub mod schema;
 
-pub use dialect::Dialect;
+pub use dialect::{DbDecimal, Dialect};
 pub use pool::{DbError, Pool, assert_app_role, connect, migrate, require_migrated};

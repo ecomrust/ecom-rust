@@ -1,5 +1,7 @@
 use ecom_db::Dialect;
+use ecom_db::dialect::DbDecimal;
 use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
+use ecom_types::{CurrencyCode, Money};
 use rust_decimal::Decimal;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use std::str::FromStr;
@@ -8,7 +10,12 @@ use std::str::FromStr;
 async fn money_round_trip() {
     let db = TestDb::new().await;
     let seeded = seed_two_stores(db.db()).await.expect("seed");
-    let amount = Decimal::from_str("12.50").unwrap();
+    let money = Money::new(
+        Decimal::from_str("12.50").unwrap(),
+        CurrencyCode::parse("USD").unwrap(),
+    )
+    .unwrap();
+    let encoded = DbDecimal::<4>::new(money.amount).expect("scale 4");
     match test_dialect() {
         Dialect::Postgres => {
             let txn = db.db().conn().begin().await.expect("begin");
@@ -22,8 +29,12 @@ async fn money_round_trip() {
             txn.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO foundation_money_probes (id, store_id, amount, currency, created_at, updated_at) \
-                 VALUES (gen_random_uuid(), $1::uuid, $2::numeric, 'USD', now(), now())",
-                [seeded.store_a.to_string().into(), "12.50".into()],
+                 VALUES (gen_random_uuid(), $1::uuid, $2::numeric, $3, now(), now())",
+                [
+                    seeded.store_a.to_string().into(),
+                    encoded.0.to_string().into(),
+                    money.currency.as_str().into(),
+                ],
             ))
             .await
             .expect("insert money");
@@ -38,9 +49,13 @@ async fn money_round_trip() {
             let stored: String = row.try_get("", "amount").expect("amount");
             let currency: String = row.try_get("", "currency").expect("currency");
             txn.commit().await.expect("commit");
-            let round = Decimal::from_str(stored.trim()).expect("decimal");
-            assert_eq!(round, amount);
-            assert_eq!(currency.trim(), "USD");
+            let round = Money::new(
+                Decimal::from_str(stored.trim()).expect("decimal"),
+                CurrencyCode::parse(currency.trim()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(round.amount, money.amount);
+            assert_eq!(round.currency, money.currency);
             let ty = db
                 .db()
                 .conn()
@@ -61,6 +76,8 @@ async fn money_round_trip() {
             assert_eq!(scale, 4);
         }
         Dialect::Sqlite => {
+            let stored = encoded.sqlite_integer().expect("sqlite integer");
+            assert_eq!(stored, 125000, "SQLite stores 12.50 as 125000");
             db.db()
                 .conn()
                 .execute_raw(Statement::from_sql_and_values(
@@ -68,9 +85,9 @@ async fn money_round_trip() {
                     "INSERT INTO foundation_money_probes (id, store_id, amount, currency, created_at, updated_at) \
                      VALUES (?, ?, ?, 'USD', datetime('now'), datetime('now'))",
                     [
-                        uuid_blob(),
+                        uuid::Uuid::now_v7().as_bytes().to_vec().into(),
                         seeded.store_a.as_bytes().to_vec().into(),
-                        125000i64.into(),
+                        stored.into(),
                     ],
                 ))
                 .await
@@ -85,14 +102,10 @@ async fn money_round_trip() {
                 .await
                 .expect("select")
                 .expect("row");
-            let stored: i64 = row.try_get("", "amount").expect("amount");
-            assert_eq!(stored, 125000, "SQLite stores 12.50 as 125000");
-            let round = Decimal::new(stored, 4);
-            assert_eq!(round, amount);
+            let amount: i64 = row.try_get("", "amount").expect("amount");
+            assert_eq!(amount, 125000);
+            let round = DbDecimal::<4>::from_sqlite_integer(amount);
+            assert_eq!(round.0, money.amount);
         }
     }
-}
-
-fn uuid_blob() -> sea_orm::Value {
-    uuid::Uuid::now_v7().as_bytes().to_vec().into()
 }

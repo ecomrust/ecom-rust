@@ -1,8 +1,355 @@
-use serde::{Deserialize, Serialize};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::str::FromStr;
 
-/// RED stub: amount is a JSON number until the locked Money type lands.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Money {
-    pub amount: f64,
-    pub currency: String,
+const MAX_ABS: &str = "922337203685477.5807";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoneyError {
+    UnknownCurrency,
+    TooManyDecimals,
+    Overflow,
+    InvalidAmount,
 }
+
+impl fmt::Display for MoneyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnknownCurrency => "unknown_currency",
+            Self::TooManyDecimals => "too_many_decimals",
+            Self::Overflow => "money_overflow",
+            Self::InvalidAmount => "invalid_amount",
+        })
+    }
+}
+
+impl std::error::Error for MoneyError {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CurrencyCode([u8; 3]);
+
+impl CurrencyCode {
+    pub fn parse(code: &str) -> Result<Self, MoneyError> {
+        let bytes = code.as_bytes();
+        if bytes.len() != 3 || !bytes.iter().all(|b| b.is_ascii_uppercase()) {
+            return Err(MoneyError::UnknownCurrency);
+        }
+        let mut arr = [0u8; 3];
+        arr.copy_from_slice(bytes);
+        if exponent_of(&arr).is_none() {
+            return Err(MoneyError::UnknownCurrency);
+        }
+        Ok(Self(arr))
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("???")
+    }
+
+    pub fn exponent(self) -> u32 {
+        exponent_of(&self.0).unwrap_or(2)
+    }
+}
+
+impl fmt::Debug for CurrencyCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Display for CurrencyCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for CurrencyCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CurrencyCode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        CurrencyCode::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Money {
+    pub amount: Decimal,
+    pub currency: CurrencyCode,
+}
+
+impl Money {
+    pub fn new(amount: Decimal, currency: CurrencyCode) -> Result<Self, MoneyError> {
+        if amount.scale() > 4 {
+            return Err(MoneyError::TooManyDecimals);
+        }
+        let max = Decimal::from_str(MAX_ABS).expect("max");
+        if amount.abs() > max {
+            return Err(MoneyError::Overflow);
+        }
+        Ok(Self { amount, currency })
+    }
+
+    pub fn zero(currency: CurrencyCode) -> Self {
+        Self {
+            amount: Decimal::ZERO,
+            currency,
+        }
+    }
+}
+
+impl Serialize for Money {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            amount: &'a str,
+            currency: CurrencyCode,
+        }
+        let formatted = format_amount(self.amount, self.currency.exponent());
+        Wire {
+            amount: &formatted,
+            currency: self.currency,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Money {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            amount: String,
+            currency: CurrencyCode,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let amount = parse_canonical(&wire.amount).map_err(serde::de::Error::custom)?;
+        Money::new(amount, wire.currency).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_canonical(raw: &str) -> Result<Decimal, MoneyError> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return Err(MoneyError::InvalidAmount);
+    }
+    let mut i = 0;
+    if bytes[0] == b'-' {
+        i = 1;
+        if bytes.len() == 1 {
+            return Err(MoneyError::InvalidAmount);
+        }
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    let mut frac = 0u32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => {
+                saw_digit = true;
+                if saw_dot {
+                    frac += 1;
+                }
+            }
+            b'.' if !saw_dot => saw_dot = true,
+            _ => return Err(MoneyError::InvalidAmount),
+        }
+        i += 1;
+    }
+    if !saw_digit {
+        return Err(MoneyError::InvalidAmount);
+    }
+    if frac > 4 {
+        return Err(MoneyError::TooManyDecimals);
+    }
+    Decimal::from_str(raw).map_err(|_| MoneyError::InvalidAmount)
+}
+
+fn format_amount(amount: Decimal, exponent: u32) -> String {
+    let mut value = amount;
+    if value.is_zero() {
+        value.set_sign_positive(true);
+    }
+    let scale = value.scale().max(exponent).min(4);
+    value.rescale(scale);
+    let mut s = value.to_string();
+    if !s.contains('.') && scale > 0 {
+        s.push('.');
+        s.extend(std::iter::repeat_n('0', scale as usize));
+    } else if let Some((_, frac)) = s.split_once('.') {
+        if (frac.len() as u32) < scale {
+            s.extend(std::iter::repeat_n('0', (scale - frac.len() as u32) as usize));
+        }
+    }
+    s
+}
+
+fn exponent_of(code: &[u8; 3]) -> Option<u32> {
+    CURRENCY_EXPONENTS
+        .iter()
+        .find(|(c, _)| c.as_bytes() == code)
+        .map(|(_, e)| *e)
+}
+
+// ISO 4217 exponents used by CurrencyCode. Unknown codes are rejected.
+const CURRENCY_EXPONENTS: &[(&str, u32)] = &[
+    ("AED", 2),
+    ("AFN", 2),
+    ("ALL", 2),
+    ("AMD", 2),
+    ("ANG", 2),
+    ("AOA", 2),
+    ("ARS", 2),
+    ("AUD", 2),
+    ("AWG", 2),
+    ("AZN", 2),
+    ("BAM", 2),
+    ("BBD", 2),
+    ("BDT", 2),
+    ("BGN", 2),
+    ("BHD", 3),
+    ("BIF", 0),
+    ("BMD", 2),
+    ("BND", 2),
+    ("BOB", 2),
+    ("BRL", 2),
+    ("BSD", 2),
+    ("BTN", 2),
+    ("BWP", 2),
+    ("BYN", 2),
+    ("BZD", 2),
+    ("CAD", 2),
+    ("CDF", 2),
+    ("CHF", 2),
+    ("CLP", 0),
+    ("CNY", 2),
+    ("COP", 2),
+    ("CRC", 2),
+    ("CUP", 2),
+    ("CVE", 2),
+    ("CZK", 2),
+    ("DJF", 0),
+    ("DKK", 2),
+    ("DOP", 2),
+    ("DZD", 2),
+    ("EGP", 2),
+    ("ERN", 2),
+    ("ETB", 2),
+    ("EUR", 2),
+    ("FJD", 2),
+    ("FKP", 2),
+    ("GBP", 2),
+    ("GEL", 2),
+    ("GHS", 2),
+    ("GIP", 2),
+    ("GMD", 2),
+    ("GNF", 0),
+    ("GTQ", 2),
+    ("GYD", 2),
+    ("HKD", 2),
+    ("HNL", 2),
+    ("HTG", 2),
+    ("HUF", 2),
+    ("IDR", 2),
+    ("ILS", 2),
+    ("INR", 2),
+    ("IQD", 3),
+    ("IRR", 2),
+    ("ISK", 0),
+    ("JMD", 2),
+    ("JOD", 3),
+    ("JPY", 0),
+    ("KES", 2),
+    ("KGS", 2),
+    ("KHR", 2),
+    ("KMF", 0),
+    ("KPW", 2),
+    ("KRW", 0),
+    ("KWD", 3),
+    ("KYD", 2),
+    ("KZT", 2),
+    ("LAK", 2),
+    ("LBP", 2),
+    ("LKR", 2),
+    ("LRD", 2),
+    ("LSL", 2),
+    ("LYD", 3),
+    ("MAD", 2),
+    ("MDL", 2),
+    ("MGA", 2),
+    ("MKD", 2),
+    ("MMK", 2),
+    ("MNT", 2),
+    ("MOP", 2),
+    ("MRU", 2),
+    ("MUR", 2),
+    ("MVR", 2),
+    ("MWK", 2),
+    ("MXN", 2),
+    ("MYR", 2),
+    ("MZN", 2),
+    ("NAD", 2),
+    ("NGN", 2),
+    ("NIO", 2),
+    ("NOK", 2),
+    ("NPR", 2),
+    ("NZD", 2),
+    ("OMR", 3),
+    ("PAB", 2),
+    ("PEN", 2),
+    ("PGK", 2),
+    ("PHP", 2),
+    ("PKR", 2),
+    ("PLN", 2),
+    ("PYG", 0),
+    ("QAR", 2),
+    ("RON", 2),
+    ("RSD", 2),
+    ("RUB", 2),
+    ("RWF", 0),
+    ("SAR", 2),
+    ("SBD", 2),
+    ("SCR", 2),
+    ("SDG", 2),
+    ("SEK", 2),
+    ("SGD", 2),
+    ("SHP", 2),
+    ("SLE", 2),
+    ("SOS", 2),
+    ("SRD", 2),
+    ("SSP", 2),
+    ("STN", 2),
+    ("SVC", 2),
+    ("SYP", 2),
+    ("SZL", 2),
+    ("THB", 2),
+    ("TJS", 2),
+    ("TMT", 2),
+    ("TND", 3),
+    ("TOP", 2),
+    ("TRY", 2),
+    ("TTD", 2),
+    ("TWD", 2),
+    ("TZS", 2),
+    ("UAH", 2),
+    ("UGX", 0),
+    ("USD", 2),
+    ("UYU", 2),
+    ("UZS", 2),
+    ("VES", 2),
+    ("VND", 0),
+    ("VUV", 0),
+    ("WST", 2),
+    ("XAF", 0),
+    ("XCD", 2),
+    ("XOF", 0),
+    ("XPF", 0),
+    ("YER", 2),
+    ("ZAR", 2),
+    ("ZMW", 2),
+    ("ZWG", 2),
+];
