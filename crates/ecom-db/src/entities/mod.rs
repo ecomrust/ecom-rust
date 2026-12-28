@@ -1,3 +1,10 @@
+pub mod api_keys;
 pub mod channels;
 pub mod markets;
+pub mod refresh_tokens;
+pub mod role_assignments;
+pub mod roles;
+pub mod sessions;
+pub mod setup_tokens;
 pub mod stores;
+pub mod users;
