@@ -44,6 +44,10 @@ impl AuthKeys {
         })
     }
 
+    pub fn pepper(&self) -> &[u8] {
+        &self.pepper
+    }
+
     pub fn digest(&self, token: &str) -> Vec<u8> {
         let mut mac = HmacSha256::new_from_slice(&self.pepper).expect("hmac key");
         mac.update(token.as_bytes());

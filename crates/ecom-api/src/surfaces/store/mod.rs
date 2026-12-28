@@ -6,10 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use ecom_kernel::TenantContext;
-use rand::RngCore;
-use sea_orm::{ConnectionTrait, Statement};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -17,12 +14,6 @@ use uuid::Uuid;
 pub struct StoreSkeleton {
     pub ok: bool,
     pub channel: String,
-}
-
-#[derive(Serialize)]
-pub struct CartCreated {
-    pub id: Uuid,
-    pub token: String,
 }
 
 #[utoipa::path(
@@ -40,65 +31,31 @@ pub async fn store_get(req: axum::extract::Request) -> Json<StoreSkeleton> {
     Json(StoreSkeleton { ok: true, channel })
 }
 
+#[utoipa::path(post, path = "/api/v1/store/carts", responses((status = 201, description = "Cart created")), tag = "store")]
 pub async fn cart_create(
     State(state): State<crate::state::AppState>,
     req: axum::extract::Request,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = req
-        .extensions()
-        .get::<RequestAuth>()
-        .cloned()
-        .ok_or_else(ApiError::internal)?;
-    let locale = req
-        .extensions()
-        .get::<LocaleContext>()
-        .cloned()
-        .ok_or_else(ApiError::internal)?;
-    let claim = req.extensions().get::<IdempotencyClaim>().cloned();
-    let store_id = auth
-        .store_id
-        .ok_or_else(ApiError::authentication_required)?;
-    let api_key_id = auth.api_key_id.ok_or_else(ApiError::invalid_api_key)?;
-    let ctx = TenantContext::new(store_id, format!("api_key:{api_key_id}"));
-    let tx = state
-        .db
-        .begin(&ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let (auth, locale, claim) = cart_context(&req)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
     if let Some(claim) = &claim {
         idempotency::mark_committed(&tx, claim.id).await?;
     }
-    let id = Uuid::now_v7();
-    let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
-    let token = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let token_hash = Sha256::digest(token.as_bytes()).to_vec();
-    let sql = match tx.dialect() {
-        ecom_db::Dialect::Postgres => {
-            "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, metadata, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, '{}'::jsonb, now(), now())"
-        }
-        ecom_db::Dialect::Sqlite => {
-            "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, metadata, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
-        }
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), id),
-                uuid_val(tx.dialect(), store_id),
-                uuid_val(tx.dialect(), locale.channel_id),
-                uuid_val(tx.dialect(), locale.market_id),
-                token_hash.into(),
-            ],
-        ))
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let created = ecom_checkout::create(
+        &mut tx,
+        state.keys.pepper(),
+        locale.channel_id,
+        locale.market_id,
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok((StatusCode::CREATED, Json(CartCreated { id, token })))
+    Ok((
+        StatusCode::CREATED,
+        Json(cart_json(&created.cart, Some(&created.token))),
+    ))
 }
 
 #[utoipa::path(
@@ -409,26 +366,272 @@ pub async fn category_show(
     })))
 }
 
-pub async fn cart_touch(
+#[utoipa::path(get, path = "/api/v1/store/carts/{id}", responses((status = 200, description = "Cart")), tag = "store")]
+pub async fn cart_show(
+    State(state): State<crate::state::AppState>,
     Path(id): Path<String>,
     req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, _) = cart_context(&req)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, false)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(cart_json(&cart, None)))
+}
+
+#[utoipa::path(patch, path = "/api/v1/store/carts/{id}", responses((status = 200, description = "Cart updated")), tag = "store")]
+pub async fn cart_update(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value = if bytes.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?
+    };
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let cart = ecom_checkout::update(&mut tx, &state.kernel.ports, cart_id, parse_update(&body)?)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(cart_json(&cart, None)))
+}
+
+#[utoipa::path(post, path = "/api/v1/store/carts/{id}/items", responses((status = 200, description = "Item added")), tag = "store")]
+pub async fn cart_add_item(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, locale, claim) = cart_context(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let variant_id = body["variant_id"]
+        .as_str()
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(ApiError::validation)?;
+    let quantity = body["quantity"].as_i64().unwrap_or(1) as i32;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let cart = ecom_checkout::add_item(
+        &mut tx,
+        &state.kernel.ports,
+        cart_id,
+        locale.channel_id,
+        variant_id,
+        quantity,
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(cart_json(&cart, None)))
+}
+
+#[utoipa::path(post, path = "/api/v1/store/carts/{id}/associate", responses((status = 200, description = "Cart associated")), tag = "store")]
+pub async fn cart_associate(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    let customer_id = auth.customer_id.ok_or_else(ApiError::authentication_required)?;
+    let token = auth
+        .cart_token
+        .as_deref()
+        .ok_or_else(ApiError::idempotency_unsupported)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, Some(token), None)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let email = state
+        .kernel
+        .ports
+        .customer
+        .customer(&tx, customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?
+        .email;
+    let cart = ecom_checkout::associate(&mut tx, &state.kernel.ports, cart_id, customer_id, &email)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(cart_json(&cart, None)))
+}
+
+#[utoipa::path(post, path = "/api/v1/store/auth/register", responses((status = 201, description = "Customer registered")), tag = "store")]
+pub async fn auth_register(
+    State(state): State<crate::state::AppState>,
+    req: axum::extract::Request,
 ) -> Result<impl IntoResponse, ApiError> {
-    let token =
-        idempotency::cart_token(req.headers()).ok_or_else(ApiError::idempotency_unsupported)?;
-    let _ = (id, token);
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let (auth, _, _) = cart_context(&req)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let email = body["email"].as_str().ok_or_else(ApiError::validation)?;
+    let password = body["password"].as_str().ok_or_else(ApiError::validation)?;
+    let login = ecom_identity::customer_register(&state.db, &state.keys, store_id, email, password)
+        .await
+        .map_err(|err| {
+            if err.code == "validation_error" {
+                ApiError::validation()
+            } else {
+                ApiError::internal()
+            }
+        })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "access_token": login.access_token,
+            "customer_id": login.customer_id,
+        })),
+    ))
 }
 
-fn backend(dialect: ecom_db::Dialect) -> sea_orm::DatabaseBackend {
-    match dialect {
-        ecom_db::Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
-        ecom_db::Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
+#[utoipa::path(post, path = "/api/v1/store/auth/login", responses((status = 200, description = "Customer signed in")), tag = "store")]
+pub async fn auth_login(
+    State(state): State<crate::state::AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (auth, _, _) = cart_context(&req)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let email = body["email"].as_str().ok_or_else(ApiError::validation)?;
+    let password = body["password"].as_str().ok_or_else(ApiError::validation)?;
+    let login = ecom_identity::customer_login(&state.db, &state.keys, store_id, email, password)
+        .await
+        .map_err(|err| {
+            if err.code == "invalid_credentials" {
+                ApiError::invalid_credentials()
+            } else {
+                ApiError::internal()
+            }
+        })?;
+    Ok(Json(serde_json::json!({
+        "access_token": login.access_token,
+        "customer_id": login.customer_id,
+    })))
+}
+
+fn cart_context(
+    req: &axum::extract::Request,
+) -> Result<(RequestAuth, LocaleContext, Option<IdempotencyClaim>), ApiError> {
+    let auth = req
+        .extensions()
+        .get::<RequestAuth>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    let locale = req
+        .extensions()
+        .get::<LocaleContext>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    let claim = req.extensions().get::<IdempotencyClaim>().cloned();
+    Ok((auth, locale, claim))
+}
+
+fn actor(auth: &RequestAuth) -> String {
+    if let Some(customer_id) = auth.customer_id {
+        format!("customer:{customer_id}")
+    } else if let Some(api_key_id) = auth.api_key_id {
+        format!("api_key:{api_key_id}")
+    } else {
+        "storefront".into()
     }
 }
 
-fn uuid_val(dialect: ecom_db::Dialect, id: Uuid) -> sea_orm::Value {
-    match dialect {
-        ecom_db::Dialect::Postgres => id.to_string().into(),
-        ecom_db::Dialect::Sqlite => id.as_bytes().to_vec().into(),
-    }
+fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, ApiError> {
+    let email = body.get("email").and_then(|value| value.as_str()).map(str::to_string);
+    let delivery_method_id = body
+        .get("delivery_method_id")
+        .and_then(|value| value.as_str())
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| ApiError::validation())?;
+    let shipping_address = match body.get("shipping_address") {
+        Some(value) if !value.is_null() => Some(ecom_checkout::AddressInput {
+            first_name: value["first_name"].as_str().map(str::to_string),
+            last_name: value["last_name"].as_str().map(str::to_string),
+            address1: value["address1"].as_str().map(str::to_string),
+            city: value["city"].as_str().unwrap_or("").to_string(),
+            postal_code: value["postal_code"].as_str().map(str::to_string),
+            country_code: value["country_code"].as_str().unwrap_or("").to_string(),
+        }),
+        _ => None,
+    };
+    Ok(ecom_checkout::UpdateCart {
+        email,
+        shipping_address,
+        delivery_method_id,
+    })
+}
+
+fn cart_json(cart: &ecom_checkout::CartBody, token: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "id": cart.id,
+        "token": token,
+        "email": cart.email,
+        "currency": cart.currency,
+        "item_total": cart.item_total,
+        "delivery_total": cart.delivery_total,
+        "total": cart.total,
+        "total_quantity": cart.total_quantity,
+        "delivery_method_id": cart.delivery_method_id,
+        "customer_id": cart.customer_id,
+        "current_step": cart.current_step,
+        "completed_steps": cart.completed_steps,
+        "requirements": cart.requirements.iter().map(|row| serde_json::json!({
+            "code": row.code,
+            "step": row.step,
+        })).collect::<Vec<_>>(),
+        "items": cart.items.iter().map(|item| serde_json::json!({
+            "id": item.id,
+            "variant_id": item.variant_id,
+            "quantity": item.quantity,
+            "price": item.price,
+            "name": item.name,
+        })).collect::<Vec<_>>(),
+    })
 }

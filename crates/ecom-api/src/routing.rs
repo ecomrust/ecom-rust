@@ -17,6 +17,8 @@ pub enum Access {
     Public,
     Permission(PermissionKey),
     Storefront,
+    Customer,
+    Purchase,
 }
 
 #[derive(Clone, Debug)]

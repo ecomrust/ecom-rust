@@ -14,7 +14,14 @@ use utoipa_axum::routes;
         crate::surfaces::store::products_filters,
         crate::surfaces::store::product_show,
         crate::surfaces::store::categories_index,
-        crate::surfaces::store::category_show
+        crate::surfaces::store::category_show,
+        crate::surfaces::store::cart_create,
+        crate::surfaces::store::cart_show,
+        crate::surfaces::store::cart_update,
+        crate::surfaces::store::cart_add_item,
+        crate::surfaces::store::cart_associate,
+        crate::surfaces::store::auth_register,
+        crate::surfaces::store::auth_login
     )
 )]
 struct StoreApiDoc;

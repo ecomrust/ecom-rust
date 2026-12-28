@@ -48,6 +48,9 @@ pub fn caller_identity(
     headers: &HeaderMap,
 ) -> Result<String, ApiError> {
     if spec.surface == Surface::Store {
+        if let Some(customer_id) = auth.customer_id {
+            return Ok(format!("customer:{customer_id}"));
+        }
         if let Some(token) = cart_token(headers) {
             return Ok(format!("guest:{}", hex_sha256(token.as_bytes())));
         }

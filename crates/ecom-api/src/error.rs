@@ -98,6 +98,22 @@ impl ApiError {
             "not_found" => Self::not_found(),
             "slug_taken" => Self::slug_taken(),
             "sku_taken" | "validation_error" | "unsupported_file_type" => Self::validation(),
+            "not_orderable" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_orderable",
+                "Variant is not orderable",
+            ),
+            "out_of_stock" | "insufficient_stock" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "out_of_stock",
+                "Variant is out of stock",
+            ),
+            "cart_already_assigned" => Self::new(
+                StatusCode::CONFLICT,
+                "cart_already_assigned",
+                "Cart already belongs to another customer",
+            ),
+            "invalid_credentials" => Self::invalid_credentials(),
             _ => Self::internal(),
         }
     }

@@ -35,7 +35,8 @@ async fn seeded() -> Seed {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState::foundation(db, keys));
+    let files = std::env::temp_dir().join(format!("ecom-idem-{}", setup.store_id));
+    let app = build_router(AppState::commerce(db, keys, files));
     Seed {
         db: test_db,
         app,

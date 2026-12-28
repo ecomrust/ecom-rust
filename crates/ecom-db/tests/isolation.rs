@@ -452,6 +452,45 @@ async fn force_rls_on_products_and_payments() {
 }
 
 #[tokio::test]
+async fn carts_and_line_items_stay_in_store() {
+    require_postgres_isolation();
+    let db = TestDb::new().await;
+    ecom_db::assert_app_role(db.db())
+        .await
+        .expect("isolation connects as ecom_app");
+    let seeded = seed_two_stores(db.db()).await.expect("seed two stores");
+    seed_store_rows(&db, seeded.store_a, "a").await;
+    seed_store_rows(&db, seeded.store_b, "b").await;
+
+    let txn = db.db().conn().begin().await.expect("begin isolation");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT set_config('app.store_id', $1, true)",
+        [seeded.store_a.to_string().into()],
+    ))
+    .await
+    .expect("set store A");
+
+    for table in ["carts", "line_items"] {
+        let foreign = count_sql(
+            &txn,
+            &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),
+            Some(seeded.store_b),
+        )
+        .await;
+        assert_eq!(foreign, 0, "store A must not read store B {table}");
+        let own = count_sql(
+            &txn,
+            &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),
+            Some(seeded.store_a),
+        )
+        .await;
+        assert!(own >= 1, "store A must see its own {table}");
+    }
+    txn.commit().await.expect("commit isolation");
+}
+
+#[tokio::test]
 async fn search_documents_and_categories_stay_in_store() {
     require_postgres_isolation();
     let db = TestDb::new().await;
