@@ -58,6 +58,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
         let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
+        host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
         let kernel = ecom_kernel::Kernel::with_ports(
             db.clone(),

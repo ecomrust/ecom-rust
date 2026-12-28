@@ -1,6 +1,6 @@
 use crate::error::HostError;
 use crate::manifest::host_api_matches;
-use crate::package::{Package, digest_hex};
+use crate::package::{Package, bundled_package, digest_hex};
 use crate::runtime::Runtime;
 use ecom_db::Pool;
 use ecom_kernel::PluginSnapshot;
@@ -34,6 +34,33 @@ impl HostInner {
         let pre = self.runtime.compile(&package.component)?;
         self.runtime.self_test(&pre).await?;
         persist_install(self, &package, installed_by).await?;
+        self.cache_package(&package);
+        Ok(())
+    }
+
+    pub async fn reload_installed(&self) -> Result<(), HostError> {
+        for row in list_active_installs(self).await? {
+            if !row.bundled && row.source_kind != "bundled" {
+                continue;
+            }
+            let package = bundled_package(&row.key)?;
+            let digest = digest_hex(&package.component);
+            if digest != row.digest {
+                return Err(HostError::new(
+                    "invalid_package",
+                    format!(
+                        "installed {} digest does not match bundled component bytes",
+                        row.key
+                    ),
+                ));
+            }
+            host_api_matches(&package.manifest.host_api)?;
+            self.cache_package(&package);
+        }
+        Ok(())
+    }
+
+    fn cache_package(&self, package: &Package) {
         let provider_keys = package
             .manifest
             .providers
@@ -48,7 +75,6 @@ impl HostInner {
                 provider_keys,
             },
         );
-        Ok(())
     }
 
     pub fn payment_component(&self, provider: &str) -> Option<Vec<u8>> {
@@ -276,6 +302,71 @@ async fn persist_install(
 
     tx.commit().await?;
     Ok(())
+}
+
+struct InstalledRow {
+    key: String,
+    digest: String,
+    source_kind: String,
+    bundled: bool,
+}
+
+async fn list_active_installs(host: &HostInner) -> Result<Vec<InstalledRow>, HostError> {
+    let dialect = host.pool.dialect();
+    let tx = host.pool.begin_global().await?;
+    let rows = match dialect {
+        ecom_db::Dialect::Postgres => tx
+            .conn()
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT i.key AS plugin_key, v.digest AS digest, v.source_kind AS source_kind, i.bundled AS bundled \
+                 FROM plugin_installations i \
+                 JOIN plugin_versions v ON v.plugin_id = i.id \
+                 WHERE i.status = 'installed' AND v.status = 'active'"
+                    .to_string(),
+            ))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        ecom_db::Dialect::Sqlite => tx
+            .conn()
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT i.key AS plugin_key, v.digest AS digest, v.source_kind AS source_kind, i.bundled AS bundled \
+                 FROM plugin_installations i \
+                 JOIN plugin_versions v ON v.plugin_id = i.id \
+                 WHERE i.status = 'installed' AND v.status = 'active'"
+                    .to_string(),
+            ))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+    };
+    let mut installed = Vec::new();
+    for row in rows {
+        let bundled = match dialect {
+            ecom_db::Dialect::Postgres => row
+                .try_get::<bool>("", "bundled")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+            ecom_db::Dialect::Sqlite => {
+                row.try_get::<i32>("", "bundled")
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+                    != 0
+            }
+        };
+        installed.push(InstalledRow {
+            key: row
+                .try_get("", "plugin_key")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+            digest: row
+                .try_get("", "digest")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+            source_kind: row
+                .try_get("", "source_kind")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+            bundled,
+        });
+    }
+    tx.rollback().await?;
+    Ok(installed)
 }
 
 pub fn host_from_parts(pool: Pool, runtime: Runtime) -> Arc<HostInner> {

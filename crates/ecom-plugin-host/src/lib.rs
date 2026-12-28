@@ -51,6 +51,10 @@ impl Host {
     pub async fn install_package(&self, package: Package) -> Result<(), HostError> {
         self.inner.install(package, "cli").await
     }
+
+    pub async fn reload_installed(&self) -> Result<(), HostError> {
+        self.inner.reload_installed().await
+    }
 }
 
 #[async_trait::async_trait]
@@ -78,6 +82,15 @@ impl PluginHost for Host {
                 code: "tenant_required",
                 message: "payment invoke requires a tenant store id".into(),
             })?;
+        if self.inner.payment_component(provider).is_none() {
+            self.inner
+                .reload_installed()
+                .await
+                .map_err(|err| PluginInvokeError {
+                    code: "plugin_unavailable",
+                    message: err.message,
+                })?;
+        }
         let component = self
             .inner
             .payment_component(provider)

@@ -102,6 +102,33 @@ async fn install_bundled_ecom_payments() {
 }
 
 #[tokio::test]
+async fn bundled_payments_charge_after_new_host() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.payments")
+        .await
+        .expect("install bundled ecom.payments");
+    drop(host);
+
+    let host = Host::new(db.db().clone()).expect("fresh host");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let input = serde_json::json!({
+        "store_id": tenant.store_id().to_string(),
+        "payment_id": "pay_reload",
+        "amount": "9.00",
+        "currency": "USD",
+    })
+    .to_string();
+    let raw = host
+        .invoke_payment_provider("offline", "charge", &input)
+        .await
+        .expect("charge after fresh host reload");
+    let body: serde_json::Value = serde_json::from_str(&raw).expect("charge json");
+    assert_eq!(body["outcome"], "succeeded");
+    assert_eq!(body["reference"], "offline-pay_reload");
+}
+
+#[tokio::test]
 async fn incompatible_payments_host_api_is_rejected() {
     let db = TestDb::new().await;
     let host = Host::new(db.db().clone()).expect("host");
