@@ -1,0 +1,239 @@
+use ecom_api::{build_router, AppState};
+use ecom_identity::{consume_setup, hash_password, issue_setup_token, AuthKeys, SetupInput};
+use ecom_kernel::{Db, TenantContext};
+use ecom_test_support::TestDb;
+use http_body_util::BodyExt;
+use sea_orm::{ConnectionTrait, Statement};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct Fixture {
+    test_db: TestDb,
+    db: Db,
+    keys: AuthKeys,
+    store_id: Uuid,
+    app: axum::Router,
+}
+
+async fn seeded() -> Fixture {
+    let test_db = TestDb::new().await;
+    let db = Db::new(test_db.db().clone());
+    let keys = AuthKeys::generate().expect("keys");
+    let token = issue_setup_token(&db, &keys).await.expect("issue");
+    let setup = consume_setup(
+        &db,
+        &keys,
+        SetupInput {
+            setup_token: token,
+            email: "staff@example.com".into(),
+            password: "correct-horse".into(),
+            first_name: "Staff".into(),
+            last_name: "User".into(),
+            store_name: "Auth Store".into(),
+            country_code: "US".into(),
+        },
+    )
+    .await
+    .expect("setup");
+    let app = build_router(AppState {
+        db: db.clone(),
+        keys: keys.clone(),
+    });
+    Fixture {
+        test_db,
+        db,
+        keys,
+        store_id: setup.store_id,
+        app,
+    }
+}
+
+async fn json_request(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, String)],
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, value);
+    }
+    let request = if let Some(body) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    } else {
+        builder.body(axum::body::Body::empty()).unwrap()
+    };
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, json)
+}
+
+#[tokio::test]
+async fn login_returns_access_token() {
+    let fixture = seeded().await;
+    let (status, json) = json_request(
+        fixture.app,
+        "POST",
+        "/api/v1/admin/auth/login",
+        &[],
+        Some(serde_json::json!({
+            "email": "staff@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let token = json["access_token"].as_str().expect("access_token");
+    fixture
+        .keys
+        .verify_access(token, "admin_api")
+        .expect("admin audience");
+    let _ = fixture.test_db;
+}
+
+#[tokio::test]
+async fn missing_permission_returns_403() {
+    let fixture = seeded().await;
+    seed_limited_staff(&fixture).await;
+    let (status, login) = json_request(
+        fixture.app.clone(),
+        "POST",
+        "/api/v1/admin/auth/login",
+        &[],
+        Some(serde_json::json!({
+            "email": "clerk@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let token = login["access_token"].as_str().expect("access_token");
+    let (status, body) = json_request(
+        fixture.app,
+        "GET",
+        "/api/v1/admin",
+        &[
+            ("authorization", format!("Bearer {token}")),
+            ("x-ecom-store-id", fixture.store_id.to_string()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "access_denied");
+}
+
+async fn seed_limited_staff(fixture: &Fixture) {
+    let user_id = Uuid::now_v7();
+    let role_id = Uuid::now_v7();
+    let assignment_id = Uuid::now_v7();
+    let password_hash = hash_password("correct-horse").expect("hash");
+    let global = fixture.db.begin_global().await.expect("global");
+    match fixture.test_db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            global
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO users (id, email, password_hash, first_name, last_name, status, failed_attempts, credential_version, created_at, updated_at) \
+                     VALUES ($1::uuid, $2, $3, 'Clerk', 'User', 'active', 0, 1, now(), now())",
+                    [
+                        user_id.to_string().into(),
+                        "clerk@example.com".into(),
+                        password_hash.into(),
+                    ],
+                ))
+                .await
+                .expect("insert user");
+        }
+        ecom_db::Dialect::Sqlite => {
+            global
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "INSERT INTO users (id, email, password_hash, first_name, last_name, status, failed_attempts, credential_version, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'Clerk', 'User', 'active', 0, 1, datetime('now'), datetime('now'))",
+                    [
+                        user_id.as_bytes().to_vec().into(),
+                        "clerk@example.com".into(),
+                        password_hash.into(),
+                    ],
+                ))
+                .await
+                .expect("insert user");
+        }
+    }
+    global.commit().await.expect("commit user");
+
+    let ctx = TenantContext::new(fixture.store_id, "system:test");
+    let tx = fixture.db.begin(&ctx).await.expect("tenant");
+    match fixture.test_db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO roles (id, store_id, audience, name, permissions, is_owner, mutable, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, 'store', 'clerk', '[]'::jsonb, false, true, now(), now())",
+                    [
+                        role_id.to_string().into(),
+                        fixture.store_id.to_string().into(),
+                    ],
+                ))
+                .await
+                .expect("insert role");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO role_assignments (id, store_id, role_id, user_id, granted_by_type, granted_by_id, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'system', NULL, now(), now())",
+                    [
+                        assignment_id.to_string().into(),
+                        fixture.store_id.to_string().into(),
+                        role_id.to_string().into(),
+                        user_id.to_string().into(),
+                    ],
+                ))
+                .await
+                .expect("assign role");
+        }
+        ecom_db::Dialect::Sqlite => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "INSERT INTO roles (id, store_id, audience, name, permissions, is_owner, mutable, created_at, updated_at) \
+                     VALUES (?, ?, 'store', 'clerk', '[]', 0, 1, datetime('now'), datetime('now'))",
+                    [
+                        role_id.as_bytes().to_vec().into(),
+                        fixture.store_id.as_bytes().to_vec().into(),
+                    ],
+                ))
+                .await
+                .expect("insert role");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "INSERT INTO role_assignments (id, store_id, role_id, user_id, granted_by_type, granted_by_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'system', NULL, datetime('now'), datetime('now'))",
+                    [
+                        assignment_id.as_bytes().to_vec().into(),
+                        fixture.store_id.as_bytes().to_vec().into(),
+                        role_id.as_bytes().to_vec().into(),
+                        user_id.as_bytes().to_vec().into(),
+                    ],
+                ))
+                .await
+                .expect("assign role");
+        }
+    }
+    tx.commit().await.expect("commit role");
+}

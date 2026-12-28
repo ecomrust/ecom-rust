@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 ecom-db = { path = "../ecom-db" }
+ecom-identity = { path = "../domains/ecom-identity" }
 ecom-kernel = { path = "../ecom-kernel" }
 sea-orm = { workspace = true }
 tokio = { workspace = true }

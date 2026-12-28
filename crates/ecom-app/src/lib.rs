@@ -16,8 +16,17 @@ pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
-    prepare_data_plane(&config).await?;
-    let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "ok" }));
+    let pool = prepare_data_plane(&config).await?;
+    let mut app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "ok" }));
+    if let Some(pool) = pool {
+        // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
+        let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
+        let state = ecom_api::AppState {
+            db: ecom_kernel::Db::new(pool),
+            keys,
+        };
+        app = app.merge(ecom_api::build_router(state));
+    }
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -25,7 +34,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 async fn prepare_data_plane(
     config: &Config,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Option<ecom_db::Pool>, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(url) = config.database.url.as_deref() {
         if config.mode == "production" && ecom_db::Dialect::is_sqlite_url(url) {
             return Err("production refuses SQLite".into());
@@ -34,13 +43,13 @@ async fn prepare_data_plane(
         ecom_db::assert_app_role(&pool).await?;
         ecom_db::require_migrated(&pool).await?;
         let _ = ecom_jobs::relay_once(&pool, "ecom-app").await;
-        return Ok(());
+        return Ok(Some(pool));
     }
     if config.mode == "production" {
         return Err("production requires a PostgreSQL database URL".into());
     }
     // Development /health/live may start before migrate when no database URL is set.
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -1,0 +1,65 @@
+use ecom_api::{build_router, AppState};
+use ecom_identity::{consume_setup, issue_setup_token, AuthKeys, SetupInput};
+use ecom_kernel::Db;
+use ecom_test_support::TestDb;
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+async fn app() -> (TestDb, axum::Router) {
+    let test_db = TestDb::new().await;
+    let db = Db::new(test_db.db().clone());
+    let keys = AuthKeys::generate().expect("keys");
+    let token = issue_setup_token(&db, &keys).await.expect("issue");
+    consume_setup(
+        &db,
+        &keys,
+        SetupInput {
+            setup_token: token,
+            email: "openapi@example.com".into(),
+            password: "correct-horse".into(),
+            first_name: "Open".into(),
+            last_name: "Api".into(),
+            store_name: "Docs".into(),
+            country_code: "US".into(),
+        },
+    )
+    .await
+    .expect("setup");
+    (test_db, build_router(AppState { db, keys }))
+}
+
+async fn openapi_version(app: axum::Router, uri: &str) -> String {
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{uri}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    json["openapi"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn openapi_reports_3_1() {
+    let (_db, app) = app().await;
+    let store = openapi_version(app.clone(), "/api/v1/store/openapi.json").await;
+    let admin = openapi_version(app.clone(), "/api/v1/admin/openapi.json").await;
+    assert!(store.starts_with("3.1"), "store openapi {store}");
+    assert!(admin.starts_with("3.1"), "admin openapi {admin}");
+
+    let seller = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/v1/seller/openapi.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seller.status(), 404);
+}

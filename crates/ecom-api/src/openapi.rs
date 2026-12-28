@@ -1,0 +1,55 @@
+use axum::Json;
+use axum::http::{HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use utoipa::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Ecom Store API", version = "0.1.0"),
+    paths(crate::surfaces::store::store_get)
+)]
+struct StoreApiDoc;
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Ecom Admin API", version = "0.1.0"),
+    paths(crate::surfaces::admin::admin_get)
+)]
+struct AdminApiDoc;
+
+pub fn store_document() -> utoipa::openapi::OpenApi {
+    let (_, api) = OpenApiRouter::<crate::state::AppState>::new()
+        .routes(routes!(crate::surfaces::store::store_get))
+        .split_for_parts();
+    let mut doc = StoreApiDoc::openapi();
+    doc.merge(api);
+    doc
+}
+
+pub fn admin_document() -> utoipa::openapi::OpenApi {
+    let (_, api) = OpenApiRouter::<crate::state::AppState>::new()
+        .routes(routes!(crate::surfaces::admin::admin_get))
+        .split_for_parts();
+    let mut doc = AdminApiDoc::openapi();
+    doc.merge(api);
+    doc
+}
+
+pub async fn store_openapi() -> Response {
+    openapi_response(store_document())
+}
+
+pub async fn admin_openapi() -> Response {
+    openapi_response(admin_document())
+}
+
+fn openapi_response(doc: utoipa::openapi::OpenApi) -> Response {
+    let mut response = Json(doc).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
