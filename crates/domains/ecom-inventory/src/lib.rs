@@ -241,7 +241,164 @@ async fn reserve(tx: &mut Tx, owner: Uuid, items: &[StockLine]) -> Result<(), Wo
     Ok(())
 }
 
+async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<(), WorkflowError> {
+    let location = ensure_default_location(tx).await?;
+    let cart_id = order_cart(tx, order_id).await?;
+    for item in items {
+        if item.quantity <= 0 {
+            return Err(WorkflowError::new("validation_error", "quantity is invalid"));
+        }
+        let level = lock_level(tx, item.variant_id, location).await?;
+        if level.count_on_hand - level.allocated_count < item.quantity {
+            return Err(WorkflowError::new("insufficient_stock", "not enough stock"));
+        }
+        let held = if let Some(cart_id) = cart_id {
+            held_qty(tx, cart_id, level.id).await?
+        } else {
+            0
+        };
+        let take = held.min(item.quantity);
+        if take > 0 {
+            bump_reserved(tx, level.id, -take).await?;
+        }
+        bump_allocated(tx, level.id, item.quantity).await?;
+    }
+    if let Some(cart_id) = cart_id {
+        delete_cart_holds(tx, cart_id).await?;
+    }
+    Ok(())
+}
+
+async fn order_exists(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
+        Dialect::Sqlite => "SELECT id FROM orders WHERE store_id = ? AND id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
+async fn order_cart(tx: &Tx, order_id: Uuid) -> Result<Option<Uuid>, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => "SELECT cart_id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
+        Dialect::Sqlite => "SELECT cart_id FROM orders WHERE store_id = ? AND id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    match row {
+        Some(row) => sql::opt_uuid(tx.dialect(), &row, "cart_id")
+            .map_err(|e| WorkflowError::new("internal_error", e)),
+        None => Ok(None),
+    }
+}
+
+async fn bump_allocated(tx: &mut Tx, level_id: Uuid, delta: i32) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE stock_levels SET allocated_count = allocated_count + $1, updated_at = now() \
+             WHERE store_id = $2::uuid AND id = $3::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE stock_levels SET allocated_count = allocated_count + ?, updated_at = datetime('now') \
+             WHERE store_id = ? AND id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                delta.into(),
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), level_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn delete_cart_holds(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "DELETE FROM stock_reservations WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+        }
+        Dialect::Sqlite => "DELETE FROM stock_reservations WHERE store_id = ? AND cart_id = ?",
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn deallocate_order(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
+    let location = ensure_default_location(tx).await?;
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND order_id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND order_id = ?"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    for row in rows {
+        let variant = parse_uuid(tx.dialect(), &row, "variant_id")
+            .map_err(|e| WorkflowError::new("internal_error", e))?;
+        let quantity: i32 = row.try_get("", "quantity").map_err(db_err)?;
+        let level = lock_level(tx, variant, location).await?;
+        bump_allocated(tx, level.id, -quantity).await?;
+    }
+    Ok(())
+}
+
 async fn release(tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
+    if order_cart(tx, owner).await?.is_some()
+        || order_exists(tx, owner).await?
+    {
+        deallocate_order(tx, owner).await?;
+        return Ok(());
+    }
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "SELECT id, stock_level_id, quantity FROM stock_reservations \
@@ -556,11 +713,11 @@ impl InventoryPort for Inventory {
 
     async fn allocate(
         &self,
-        _tx: &mut Tx,
-        _order: Uuid,
-        _items: &[StockLine],
+        tx: &mut Tx,
+        order: Uuid,
+        items: &[StockLine],
     ) -> Result<(), WorkflowError> {
-        Err(WorkflowError::unimplemented("InventoryPort::allocate"))
+        allocate(tx, order, items).await
     }
 
     async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError> {

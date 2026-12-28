@@ -56,6 +56,22 @@ pub fn build_router(state: AppState) -> Router {
             Access::Customer,
             surfaces::store::cart_associate,
         )
+        .post(
+            "/carts/{id}/payments",
+            Access::Purchase,
+            surfaces::store::cart_payment,
+        )
+        .post(
+            "/carts/{id}/complete",
+            Access::Purchase,
+            surfaces::store::cart_complete,
+        )
+        .get("/orders/{id}", Access::Purchase, surfaces::store::order_show)
+        .post(
+            "/orders/{id}/cancel",
+            Access::Purchase,
+            surfaces::store::order_cancel,
+        )
         .finish();
     let admin = SurfaceRouter::new(Surface::Admin, state)
         .layer_group(Group::Public)
@@ -126,6 +142,21 @@ pub fn build_router(state: AppState) -> Router {
             "/products/{id}/media",
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::media_create,
+        )
+        .get(
+            "/orders",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::orders_index,
+        )
+        .get(
+            "/orders/{id}",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::orders_show,
+        )
+        .post(
+            "/orders/{id}/cancel",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::orders_cancel,
         )
         .get(
             "/media/{id}",

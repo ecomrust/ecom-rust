@@ -18,6 +18,9 @@ ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-kernel = { path = "../ecom-kernel" }
+ecom-orders = { path = "../domains/ecom-orders" }
+ecom-payments = { path = "../domains/ecom-payments" }
+ecom-plugin-host = { path = "../ecom-plugin-host" }
 ecom-platform = { path = "../domains/ecom-platform" }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }

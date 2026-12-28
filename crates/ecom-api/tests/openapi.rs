@@ -73,8 +73,32 @@ async fn openapi_reports_3_1() {
         "/api/v1/store/carts/{id}",
         "/api/v1/store/carts/{id}/items",
         "/api/v1/store/carts/{id}/associate",
+        "/api/v1/store/carts/{id}/payments",
+        "/api/v1/store/carts/{id}/complete",
+        "/api/v1/store/orders/{id}",
+        "/api/v1/store/orders/{id}/cancel",
         "/api/v1/store/auth/register",
         "/api/v1/store/auth/login",
+    ] {
+        assert!(json["paths"][path].is_object(), "missing {path} in {json}");
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/v1/admin/openapi.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for path in [
+        "/api/v1/admin/orders",
+        "/api/v1/admin/orders/{id}",
+        "/api/v1/admin/orders/{id}/cancel",
     ] {
         assert!(json["paths"][path].is_object(), "missing {path} in {json}");
     }

@@ -20,6 +20,10 @@ use utoipa_axum::routes;
         crate::surfaces::store::cart_update,
         crate::surfaces::store::cart_add_item,
         crate::surfaces::store::cart_associate,
+        crate::surfaces::store::cart_payment,
+        crate::surfaces::store::cart_complete,
+        crate::surfaces::store::order_show,
+        crate::surfaces::store::order_cancel,
         crate::surfaces::store::auth_register,
         crate::surfaces::store::auth_login
     )
@@ -43,7 +47,10 @@ struct StoreApiDoc;
         crate::surfaces::admin::categories_create,
         crate::surfaces::admin::files_upload,
         crate::surfaces::admin::media_create,
-        crate::surfaces::admin::media_show
+        crate::surfaces::admin::media_show,
+        crate::surfaces::admin::orders_index,
+        crate::surfaces::admin::orders_show,
+        crate::surfaces::admin::orders_cancel
     )
 )]
 struct AdminApiDoc;
