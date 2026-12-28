@@ -21,6 +21,25 @@ fn succeeded(reference: String) -> PaymentResult {
     }
 }
 
+fn outcome_for(request: &ChargeRequest, reference: String) -> PaymentResult {
+    // Test hook: provider_data may ask for unknown so the host must not coerce it to failed.
+    if request.provider_data.contains("\"outcome\":\"unknown\"")
+        || request.provider_data.contains("\"outcome\": \"unknown\"")
+    {
+        return PaymentResult {
+            outcome: Outcome::Unknown,
+            reference: Some(reference),
+            operation_reference: None,
+            failure: None,
+            risk: None,
+            source: None,
+            test: true,
+            provider_data: request.provider_data.clone(),
+        };
+    }
+    succeeded(reference)
+}
+
 fn unsupported<T>() -> Result<T, PluginError> {
     Err(PluginError::Unsupported)
 }
@@ -40,7 +59,10 @@ impl PaymentProvider for Payments {
         _binding: Binding,
         request: ChargeRequest,
     ) -> Result<PaymentResult, PluginError> {
-        Ok(succeeded(format!("offline-{}", request.payment_id)))
+        Ok(outcome_for(
+            &request,
+            format!("offline-{}", request.payment_id),
+        ))
     }
 
     fn charge(
@@ -48,7 +70,10 @@ impl PaymentProvider for Payments {
         _binding: Binding,
         request: ChargeRequest,
     ) -> Result<PaymentResult, PluginError> {
-        Ok(succeeded(format!("offline-{}", request.payment_id)))
+        Ok(outcome_for(
+            &request,
+            format!("offline-{}", request.payment_id),
+        ))
     }
 
     fn capture(

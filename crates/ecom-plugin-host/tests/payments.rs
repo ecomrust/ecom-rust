@@ -140,3 +140,39 @@ key = "offline"
     assert_eq!(unsigned.code, "untrusted_publisher");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn unknown_payment_outcome_is_preserved() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.payments")
+        .await
+        .expect("install bundled ecom.payments");
+
+    let missing = host
+        .invoke_payment_provider(
+            "offline",
+            "charge",
+            r#"{"payment_id":"pay_missing","amount":"10.00","currency":"USD"}"#,
+        )
+        .await
+        .expect_err("invoke without tenant must fail");
+    assert_eq!(missing.code, "tenant_required");
+
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let input = serde_json::json!({
+        "store_id": tenant.store_id().to_string(),
+        "payment_id": "pay_unknown",
+        "amount": "10.00",
+        "currency": "USD",
+        "provider_data": {"outcome": "unknown"},
+    })
+    .to_string();
+    let raw = host
+        .invoke_payment_provider("offline", "charge", &input)
+        .await
+        .expect("unknown outcome stays a result");
+    let body: serde_json::Value = serde_json::from_str(&raw).expect("unknown json");
+    assert_eq!(body["outcome"], "unknown");
+    assert_ne!(body["outcome"], "failed");
+}
