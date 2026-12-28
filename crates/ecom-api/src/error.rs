@@ -1,6 +1,6 @@
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -108,6 +108,46 @@ impl ApiError {
             "Channel is inactive",
         )
     }
+
+    pub fn invalid_idempotency_key() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key is invalid",
+        )
+    }
+
+    pub fn idempotency_unsupported() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "idempotency_unsupported",
+            "This write cannot be deduplicated",
+        )
+    }
+
+    pub fn idempotency_reused() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency_key_reused",
+            "Idempotency-Key was reused with a different request",
+        )
+    }
+
+    pub fn idempotency_in_progress() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "idempotency_key_in_progress",
+            "Idempotency-Key is already in progress",
+        )
+    }
+
+    pub fn idempotency_unknown() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "idempotency_outcome_unknown",
+            "The previous request committed but the response was lost",
+        )
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -128,6 +168,11 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if self.code == "idempotency_key_in_progress" {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
     }

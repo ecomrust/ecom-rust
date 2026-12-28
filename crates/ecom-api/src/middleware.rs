@@ -30,9 +30,9 @@ pub struct RequestAuth {
 
 #[derive(Clone, Debug)]
 pub struct LocaleContext {
-    #[allow(dead_code)]
     pub channel_id: Uuid,
     pub channel_code: String,
+    pub market_id: Uuid,
 }
 
 pub async fn pipeline(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -60,10 +60,59 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         req.extensions_mut().insert(locale);
     }
     authorize(&spec, &auth)?;
-    idempotency();
+
+    let mutating = matches!(spec.method, "POST" | "PUT" | "PATCH" | "DELETE");
+    let idem_key = req
+        .headers()
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let mut body_bytes = Vec::new();
+    if mutating {
+        let (parts, body) = req.into_parts();
+        body_bytes = axum::body::to_bytes(body, 256 * 1024)
+            .await
+            .map_err(|_| ApiError::internal())?
+            .to_vec();
+        req = Request::from_parts(parts, axum::body::Body::from(body_bytes.clone()));
+    }
+
+    let mut claim = None;
+    if mutating {
+        if let Some(key) = idem_key.as_deref() {
+            if !crate::idempotency::key_is_valid(key) {
+                return Err(ApiError::invalid_idempotency_key());
+            }
+            let identity = crate::idempotency::caller_identity(&spec, &auth, req.headers())?;
+            let path = req.uri().path().to_string();
+            let query = req.uri().query().unwrap_or("").to_string();
+            let fingerprint =
+                crate::idempotency::fingerprint(req.method(), &path, &query, &body_bytes);
+            match crate::idempotency::claim(&state, &spec, &auth, key, &fingerprint, &identity)
+                .await?
+            {
+                crate::idempotency::ClaimOutcome::Replay(response) => return Ok(response),
+                crate::idempotency::ClaimOutcome::Proceed(found) => {
+                    req.extensions_mut().insert(found.clone());
+                    claim = Some(found);
+                }
+            }
+        }
+    }
 
     req.extensions_mut().insert(auth);
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+    if let Some(claim) = claim {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        crate::idempotency::finish(&state, &claim, status, &headers, &bytes).await?;
+        return Ok(Response::from_parts(parts, axum::body::Body::from(bytes)));
+    }
+    Ok(response)
 }
 
 async fn authenticate(
@@ -374,7 +423,9 @@ async fn locale_context(
     if spec.group == Group::Public || spec.surface != Surface::Store {
         return Ok(None);
     }
-    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let store_id = auth
+        .store_id
+        .ok_or_else(ApiError::authentication_required)?;
     let api_key_id = auth.api_key_id.ok_or_else(ApiError::invalid_api_key)?;
     let ctx = TenantContext::new(store_id, format!("api_key:{api_key_id}"));
     let tx = state
@@ -384,6 +435,7 @@ async fn locale_context(
         .map_err(|_| ApiError::internal())?;
     let bound = bound_channel(&tx, api_key_id).await?;
     let channels = load_channels(&tx).await?;
+    let market_id = default_market(&tx).await?;
     tx.rollback().await.map_err(|_| ApiError::internal())?;
     let header = channel_header(headers);
     let channel_id = ecom_stores::resolve_channel(&channels, bound, header.as_deref()).map_err(
@@ -401,7 +453,32 @@ async fn locale_context(
     Ok(Some(LocaleContext {
         channel_id,
         channel_code,
+        market_id,
     }))
+}
+
+async fn default_market(tx: &ecom_kernel::Tx) -> Result<Uuid, ApiError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id FROM markets WHERE store_id = $1::uuid AND is_default AND deleted_at IS NULL"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT id FROM markets WHERE store_id = ? AND is_default = 1 AND deleted_at IS NULL"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let Some(row) = row else {
+        return Err(ApiError::internal());
+    };
+    uuid_req(&row, "id")
 }
 
 fn channel_header(headers: &HeaderMap) -> Option<String> {
@@ -410,17 +487,12 @@ fn channel_header(headers: &HeaderMap) -> Option<String> {
         .map(|value| value.to_str().unwrap_or("").to_string())
 }
 
-async fn bound_channel(
-    tx: &ecom_kernel::Tx,
-    api_key_id: Uuid,
-) -> Result<Option<Uuid>, ApiError> {
+async fn bound_channel(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<Option<Uuid>, ApiError> {
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
             "SELECT channel_id FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
         }
-        ecom_db::Dialect::Sqlite => {
-            "SELECT channel_id FROM api_keys WHERE store_id = ? AND id = ?"
-        }
+        ecom_db::Dialect::Sqlite => "SELECT channel_id FROM api_keys WHERE store_id = ? AND id = ?",
     };
     let row = tx
         .conn()
@@ -490,9 +562,21 @@ fn uuid_opt(row: &sea_orm::QueryResult, col: &str) -> Result<Option<Uuid>, ApiEr
             .map(Some)
             .map_err(|_| ApiError::internal());
     }
-    if row.try_get::<Option<Uuid>>("", col).ok().flatten().is_none()
-        && row.try_get::<Option<String>>("", col).ok().flatten().is_none()
-        && row.try_get::<Option<Vec<u8>>>("", col).ok().flatten().is_none()
+    if row
+        .try_get::<Option<Uuid>>("", col)
+        .ok()
+        .flatten()
+        .is_none()
+        && row
+            .try_get::<Option<String>>("", col)
+            .ok()
+            .flatten()
+            .is_none()
+        && row
+            .try_get::<Option<Vec<u8>>>("", col)
+            .ok()
+            .flatten()
+            .is_none()
     {
         return Ok(None);
     }
@@ -528,8 +612,6 @@ fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
             .map_err(|_| ApiError::access_denied()),
     }
 }
-
-fn idempotency() {}
 
 fn publishable_key(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get("x-ecom-api-key").and_then(|v| v.to_str().ok()) {

@@ -1,4 +1,5 @@
 mod error;
+mod idempotency;
 mod middleware;
 mod openapi;
 mod routing;
@@ -19,6 +20,12 @@ pub fn build_router(state: AppState) -> Router {
         .get("/openapi.json", Access::Public, openapi::store_openapi)
         .layer_group(Group::Tenant)
         .get("/", Access::Storefront, surfaces::store::store_get)
+        .post("/carts", Access::Storefront, surfaces::store::cart_create)
+        .patch(
+            "/carts/{id}",
+            Access::Storefront,
+            surfaces::store::cart_touch,
+        )
         .finish();
     let admin = SurfaceRouter::new(Surface::Admin, state)
         .layer_group(Group::Public)
