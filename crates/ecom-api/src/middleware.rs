@@ -28,6 +28,13 @@ pub struct RequestAuth {
     pub permissions: PermissionSet,
 }
 
+#[derive(Clone, Debug)]
+pub struct LocaleContext {
+    #[allow(dead_code)]
+    pub channel_id: Uuid,
+    pub channel_code: String,
+}
+
 pub async fn pipeline(State(state): State<AppState>, req: Request, next: Next) -> Response {
     match run(state, req, next).await {
         Ok(response) => response,
@@ -49,7 +56,9 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     plugin_snapshot(&mut req);
     rate_limit();
     load_permissions(&state, &spec, &mut auth).await?;
-    locale_context();
+    if let Some(locale) = locale_context(&state, &spec, req.headers(), &auth).await? {
+        req.extensions_mut().insert(locale);
+    }
     authorize(&spec, &auth)?;
     idempotency();
 
@@ -356,7 +365,152 @@ async fn load_store_permissions(
     Ok(set)
 }
 
-fn locale_context() {}
+async fn locale_context(
+    state: &AppState,
+    spec: &RouteSpec,
+    headers: &HeaderMap,
+    auth: &RequestAuth,
+) -> Result<Option<LocaleContext>, ApiError> {
+    if spec.group == Group::Public || spec.surface != Surface::Store {
+        return Ok(None);
+    }
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let api_key_id = auth.api_key_id.ok_or_else(ApiError::invalid_api_key)?;
+    let ctx = TenantContext::new(store_id, format!("api_key:{api_key_id}"));
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let bound = bound_channel(&tx, api_key_id).await?;
+    let channels = load_channels(&tx).await?;
+    tx.rollback().await.map_err(|_| ApiError::internal())?;
+    let header = channel_header(headers);
+    let channel_id = ecom_stores::resolve_channel(&channels, bound, header.as_deref()).map_err(
+        |err| match err {
+            ecom_stores::ChannelError::Mismatch => ApiError::channel_mismatch(),
+            ecom_stores::ChannelError::NotFound => ApiError::channel_not_found(),
+            ecom_stores::ChannelError::Inactive => ApiError::channel_inactive(),
+        },
+    )?;
+    let channel_code = channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+        .map(|channel| channel.code.clone())
+        .unwrap_or_default();
+    Ok(Some(LocaleContext {
+        channel_id,
+        channel_code,
+    }))
+}
+
+fn channel_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-ecom-channel")
+        .map(|value| value.to_str().unwrap_or("").to_string())
+}
+
+async fn bound_channel(
+    tx: &ecom_kernel::Tx,
+    api_key_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT channel_id FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT channel_id FROM api_keys WHERE store_id = ? AND id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), api_key_id),
+            ],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let Some(row) = row else {
+        return Err(ApiError::invalid_api_key());
+    };
+    uuid_opt(&row, "channel_id")
+}
+
+async fn load_channels(tx: &ecom_kernel::Tx) -> Result<Vec<ecom_stores::ChannelRef>, ApiError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id, code, active, is_default FROM channels \
+             WHERE store_id = $1::uuid AND deleted_at IS NULL"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT id, code, active, is_default FROM channels \
+             WHERE store_id = ? AND deleted_at IS NULL"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let mut channels = Vec::new();
+    for row in rows {
+        channels.push(ecom_stores::ChannelRef {
+            id: uuid_req(&row, "id")?,
+            code: row.try_get("", "code").map_err(|_| ApiError::internal())?,
+            active: flag(&row, "active")?,
+            is_default: flag(&row, "is_default")?,
+        });
+    }
+    Ok(channels)
+}
+
+fn uuid_req(row: &sea_orm::QueryResult, col: &str) -> Result<Uuid, ApiError> {
+    uuid_opt(row, col)?.ok_or_else(ApiError::internal)
+}
+
+fn uuid_opt(row: &sea_orm::QueryResult, col: &str) -> Result<Option<Uuid>, ApiError> {
+    if let Ok(id) = row.try_get::<Uuid>("", col) {
+        return Ok(Some(id));
+    }
+    if let Ok(raw) = row.try_get::<String>("", col) {
+        return Uuid::parse_str(&raw)
+            .map(Some)
+            .map_err(|_| ApiError::internal());
+    }
+    if let Ok(bytes) = row.try_get::<Vec<u8>>("", col) {
+        return Uuid::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| ApiError::internal());
+    }
+    if row.try_get::<Option<Uuid>>("", col).ok().flatten().is_none()
+        && row.try_get::<Option<String>>("", col).ok().flatten().is_none()
+        && row.try_get::<Option<Vec<u8>>>("", col).ok().flatten().is_none()
+    {
+        return Ok(None);
+    }
+    Err(ApiError::internal())
+}
+
+fn flag(row: &sea_orm::QueryResult, col: &str) -> Result<bool, ApiError> {
+    if let Ok(value) = row.try_get::<bool>("", col) {
+        return Ok(value);
+    }
+    if let Ok(value) = row.try_get::<i32>("", col) {
+        return Ok(value != 0);
+    }
+    if let Ok(value) = row.try_get::<i64>("", col) {
+        return Ok(value != 0);
+    }
+    Err(ApiError::internal())
+}
 
 fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
     match &spec.access {

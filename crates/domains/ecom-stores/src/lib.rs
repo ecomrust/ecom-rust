@@ -1,3 +1,7 @@
+pub mod channels;
+
+pub use channels::{resolve_channel, ChannelError, ChannelRef};
+
 use ecom_db::Dialect;
 use ecom_kernel::Tx;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};

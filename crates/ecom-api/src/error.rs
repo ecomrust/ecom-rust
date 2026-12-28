@@ -1,6 +1,6 @@
-use axum::Json;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -58,7 +58,11 @@ impl ApiError {
     }
 
     pub fn invalid_token() -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid")
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "Token is invalid",
+        )
     }
 
     pub fn access_denied() -> Self {
@@ -78,6 +82,30 @@ impl ApiError {
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "Internal error",
+        )
+    }
+
+    pub fn channel_mismatch() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "channel_mismatch",
+            "Channel does not match the API key",
+        )
+    }
+
+    pub fn channel_not_found() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "channel_not_found",
+            "Channel was not found",
+        )
+    }
+
+    pub fn channel_inactive() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "channel_inactive",
+            "Channel is inactive",
         )
     }
 }

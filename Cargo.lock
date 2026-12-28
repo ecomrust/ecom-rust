@@ -1479,6 +1479,7 @@ dependencies = [
  "ecom-db",
  "ecom-identity",
  "ecom-kernel",
+ "ecom-stores",
  "ecom-test-support",
  "http-body-util",
  "sea-orm",

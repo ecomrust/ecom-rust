@@ -14,6 +14,7 @@ axum = { workspace = true }
 ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-kernel = { path = "../ecom-kernel" }
+ecom-stores = { path = "../domains/ecom-stores" }
 sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
