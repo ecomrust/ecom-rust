@@ -1,0 +1,58 @@
+interface tax-provider {
+  use types.{call-context, plugin-error, binding, id, money, decimal, address, purchase, date, json};
+
+  enum item-kind { line-item, fulfillment, fee, return-line, claim-line, exchange-line }
+  record taxable-item {
+    id: id,
+    kind: item-kind,
+    original-id: option<id>,
+    product-id: option<id>,
+    sku: option<string>,
+    quantity: u32,
+    amount: money,
+    discount: money,
+    tax-category-id: option<id>,
+    tax-code: option<string>,
+    destination: address,
+    origin: option<address>,
+  }
+  record exemption { reason-code: string, certificate: option<string>, country: option<string>, region: option<string> }
+  record tax-request {
+    purchase: purchase,
+    items: list<taxable-item>,
+    tax-date: date,
+    tax-identifier: option<string>,
+    exemptions: list<exemption>,
+    inclusive: bool,
+    business-entity-id: option<id>,
+    context: json,
+  }
+  record tax-line {
+    item-id: id,
+    amount: money,
+    rate: decimal,
+    label: string,
+    included: bool,
+    taxability-reason: string,
+    country: option<string>,
+    region: option<string>,
+    tax-rate-id: option<id>,
+    original-tax-line-id: option<id>,
+    data: json,
+  }
+  record item-tax { item-id: id, pre-tax-amount: money, lines: list<tax-line> }
+  record recorded-line { id: id, line: tax-line }
+  record filing { reference: option<string>, data: json }
+  record tax-code { code: string, description: string }
+
+  estimate: func(ctx: call-context, binding: binding, request: tax-request) -> result<list<item-tax>, plugin-error>;
+  commit: func(ctx: call-context, binding: binding, request: tax-request, lines: list<recorded-line>) -> result<filing, plugin-error>;
+  void: func(ctx: call-context, binding: binding, order-id: id, filing: filing) -> result<_, plugin-error>;
+  estimate-refund: func(ctx: call-context, binding: binding, request: tax-request, original: list<recorded-line>) -> result<list<item-tax>, plugin-error>;
+  refund: func(ctx: call-context, binding: binding, record-id: id, request: tax-request, credits: list<recorded-line>) -> result<filing, plugin-error>;
+  estimate-replacement: func(ctx: call-context, binding: binding, request: tax-request) -> result<list<item-tax>, plugin-error>;
+  commit-replacement: func(ctx: call-context, binding: binding, exchange-id: id, request: tax-request) -> result<filing, plugin-error>;
+  service-tax-rate: func(ctx: call-context, binding: binding, destination: address) -> result<option<decimal>, plugin-error>;
+  tax-codes: func(ctx: call-context, binding: binding, query: string) -> result<list<tax-code>, plugin-error>;
+  exemption-reasons: func(ctx: call-context, binding: binding) -> result<list<tax-code>, plugin-error>;
+}
