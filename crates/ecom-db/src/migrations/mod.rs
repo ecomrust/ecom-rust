@@ -6,6 +6,7 @@ mod m20261228_000005_claim_outbox;
 mod m20261228_000006_identity;
 mod m20261228_000007_resolve_api_key;
 mod m20261228_000008_carts_idempotency;
+mod m20261228_000009_plugin_registry;
 
 use sea_orm_migration::prelude::*;
 
@@ -23,6 +24,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000006_identity::Migration),
             Box::new(m20261228_000007_resolve_api_key::Migration),
             Box::new(m20261228_000008_carts_idempotency::Migration),
+            Box::new(m20261228_000009_plugin_registry::Migration),
         ]
     }
 }
