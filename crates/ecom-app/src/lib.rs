@@ -14,6 +14,28 @@ pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = load_config()?;
+    let url = config
+        .database
+        .migration_url
+        .as_deref()
+        .or(config.database.url.as_deref())
+        .ok_or(
+            "ECOM_DATABASE__URL or ECOM_DATABASE__MIGRATION_URL is required for plugin install",
+        )?;
+    let pool = ecom_db::connect(url).await?;
+    ecom_db::require_migrated(&pool).await?;
+    let host = ecom_plugin_host::Host::new(pool.clone())?;
+    let kernel = ecom_kernel::Kernel::new(
+        ecom_kernel::Db::new(pool),
+        std::sync::Arc::new(host.plugins()),
+    );
+    let _ = kernel.plugins.snapshot();
+    host.install(source).await?;
+    Ok(())
+}
+
 pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
     let pool = prepare_data_plane(&config).await?;
@@ -21,8 +43,14 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(pool) = pool {
         // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
         let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
+        let host = ecom_plugin_host::Host::new(pool.clone())?;
+        let kernel = ecom_kernel::Kernel::new(
+            ecom_kernel::Db::new(pool.clone()),
+            std::sync::Arc::new(host.plugins()),
+        );
+        let _ = kernel.plugins.snapshot();
         let state = ecom_api::AppState {
-            db: ecom_kernel::Db::new(pool),
+            db: kernel.db,
             keys,
         };
         app = app.merge(ecom_api::build_router(state));

@@ -14,6 +14,20 @@ enum Command {
     Server,
     /// Apply database migrations as ecom_owner
     Migrate,
+    /// Plugin operator commands
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// Install a plugin package
+    Install {
+        /// bundled:ecom.tax or a package directory
+        source: String,
+    },
 }
 
 pub fn run() -> ExitCode {
@@ -21,6 +35,9 @@ pub fn run() -> ExitCode {
     match cli.command {
         Some(Command::Server) => run_async(ecom_app::serve()),
         Some(Command::Migrate) => run_async(ecom_app::migrate()),
+        Some(Command::Plugin {
+            command: PluginCommand::Install { source },
+        }) => run_async(ecom_app::plugin_install(&source)),
         None => {
             let _ = <Cli as clap::CommandFactory>::command().print_help();
             println!();
