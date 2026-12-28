@@ -1399,6 +1399,13 @@ dependencies = [
 [[package]]
 name = "ecom-kernel"
 version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-test-support",
+ "sea-orm",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "ecom-leptos-pin"

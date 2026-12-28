@@ -8,3 +8,14 @@ publish.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+ecom-db = { path = "../ecom-db" }
+sea-orm = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ecom-test-support = { path = "../ecom-test-support" }
+sea-orm = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }

@@ -1,0 +1,158 @@
+use crate::context::TenantContext;
+use ecom_db::Pool;
+use ecom_db::pool::DbError;
+use ecom_db::tx::DbTx;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Db {
+    pool: Pool,
+}
+
+impl Db {
+    pub fn new(pool: Pool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub async fn begin(&self, ctx: &TenantContext) -> Result<Tx, DbError> {
+        let inner = self
+            .pool
+            .begin_tenant(ctx.store_id(), ctx.actor(), false)
+            .await?;
+        Ok(Tx {
+            inner,
+            ctx: ctx.clone(),
+            read_only: false,
+        })
+    }
+
+    pub async fn begin_read(&self, ctx: &TenantContext) -> Result<Tx, DbError> {
+        let inner = self
+            .pool
+            .begin_tenant(ctx.store_id(), ctx.actor(), true)
+            .await?;
+        Ok(Tx {
+            inner,
+            ctx: ctx.clone(),
+            read_only: true,
+        })
+    }
+}
+
+pub struct Tx {
+    inner: DbTx,
+    ctx: TenantContext,
+    read_only: bool,
+}
+
+impl Tx {
+    pub fn ctx(&self) -> &TenantContext {
+        &self.ctx
+    }
+
+    pub fn store_id(&self) -> Uuid {
+        self.ctx.store_id()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn conn(&self) -> &impl ConnectionTrait {
+        self.inner.conn()
+    }
+
+    pub async fn commit(self) -> Result<(), DbError> {
+        self.inner.commit().await
+    }
+
+    pub async fn rollback(self) -> Result<(), DbError> {
+        self.inner.rollback().await
+    }
+
+    /// Count channels for this tenant. Always filters `store_id` even with RLS.
+    pub async fn count_channels(&self) -> Result<i64, DbError> {
+        let store_id = self.store_id();
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                let row = self
+                    .inner
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*)::bigint AS n FROM channels WHERE store_id = $1::uuid",
+                        [store_id.to_string().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?
+                    .ok_or_else(|| DbError("count channels returned no row".into()))?;
+                row.try_get("", "n").map_err(|e| DbError(e.to_string()))
+            }
+            ecom_db::Dialect::Sqlite => {
+                let row = self
+                    .inner
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT count(*) AS n FROM channels WHERE store_id = ?",
+                        [store_id.as_bytes().to_vec().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?
+                    .ok_or_else(|| DbError("count channels returned no row".into()))?;
+                row.try_get("", "n").map_err(|e| DbError(e.to_string()))
+            }
+        }
+    }
+
+    pub async fn channel_store_ids(&self) -> Result<Vec<Uuid>, DbError> {
+        let store_id = self.store_id();
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                let rows = self
+                    .inner
+                    .conn()
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT store_id::text AS store_id FROM channels WHERE store_id = $1::uuid",
+                        [store_id.to_string().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    let raw: String = row
+                        .try_get("", "store_id")
+                        .map_err(|e| DbError(e.to_string()))?;
+                    ids.push(Uuid::parse_str(&raw).map_err(|e| DbError(e.to_string()))?);
+                }
+                Ok(ids)
+            }
+            ecom_db::Dialect::Sqlite => {
+                let rows = self
+                    .inner
+                    .conn()
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT store_id FROM channels WHERE store_id = ?",
+                        [store_id.as_bytes().to_vec().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    let raw: Vec<u8> = row
+                        .try_get("", "store_id")
+                        .map_err(|e| DbError(e.to_string()))?;
+                    ids.push(Uuid::from_slice(&raw).map_err(|e| DbError(e.to_string()))?);
+                }
+                Ok(ids)
+            }
+        }
+    }
+}
