@@ -6,7 +6,17 @@ use std::process::Command;
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo = manifest_dir.join("../..");
-    let guest = repo.join("plugins/ecom.tax");
+    build_guest(&repo, "ecom.tax", "ecom_tax.wasm", None);
+    build_guest(
+        &repo,
+        "ecom.payments",
+        "ecom_payments.wasm",
+        Some("--cfg ecom_plugin_payment"),
+    );
+}
+
+fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str, rustflags: Option<&str>) {
+    let guest = repo.join("plugins").join(id);
     println!(
         "cargo:rerun-if-changed={}",
         guest.join("plugin.toml").display()
@@ -14,21 +24,27 @@ fn main() {
     println!("cargo:rerun-if-changed={}", guest.join("src").display());
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .args([
-            "build",
-            "--manifest-path",
-            guest.join("Cargo.toml").to_str().unwrap(),
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .expect("build bundled ecom.tax guest");
-    if !status.success() {
-        panic!("bundled ecom.tax guest build failed");
+    let mut command = Command::new(cargo);
+    command.args([
+        "build",
+        "--manifest-path",
+        guest.join("Cargo.toml").to_str().unwrap(),
+        "--target",
+        "wasm32-wasip2",
+    ]);
+    command.env_remove("RUSTFLAGS");
+    command.env_remove("CARGO_ENCODED_RUSTFLAGS");
+    if let Some(flags) = rustflags {
+        command.env("CARGO_ENCODED_RUSTFLAGS", flags.replace(' ', "\u{1f}"));
     }
-    let built = guest.join("target/wasm32-wasip2/debug/ecom_tax.wasm");
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("ecom.tax");
+    let status = command
+        .status()
+        .unwrap_or_else(|_| panic!("build bundled {id} guest"));
+    if !status.success() {
+        panic!("bundled {id} guest build failed");
+    }
+    let built = guest.join("target/wasm32-wasip2/debug").join(wasm_name);
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(id);
     fs::create_dir_all(&out).unwrap();
     fs::copy(&built, out.join("component.wasm"))
         .expect("place guest wasm at manifest component path");

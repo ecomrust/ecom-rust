@@ -1,20 +1,49 @@
+#![allow(unexpected_cfgs)]
+
+#[cfg(not(ecom_plugin_payment))]
 wit_bindgen::generate!({
     world: "tax",
     path: "../../wit/v1",
     pub_export_macro: true,
 });
 
+#[cfg(ecom_plugin_payment)]
+wit_bindgen::generate!({
+    world: "payment",
+    path: "../../wit/v1",
+    pub_export_macro: true,
+});
+
+#[cfg(not(ecom_plugin_payment))]
 pub mod prelude {
+    pub use crate::Plugin;
     pub use crate::ecom::plugin::types::{Address, CallContext, PluginError};
     pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
     pub use crate::exports::ecom::plugin::tax_provider::{
         Binding, Filing, Guest as TaxProvider, ItemTax, RecordedLine, TaxCode, TaxRequest,
     };
-    pub use crate::Plugin;
 }
 
+#[cfg(ecom_plugin_payment)]
+pub mod prelude {
+    pub use crate::Plugin;
+    pub use crate::ecom::plugin::types::{Address, CallContext, PluginError};
+    pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
+    pub use crate::exports::ecom::plugin::payment_provider::{
+        Binding, ChargeRequest, Guest as PaymentProvider, ModifyRequest, Outcome, PaymentResult,
+        Purchase,
+    };
+}
+
+#[cfg(not(ecom_plugin_payment))]
 pub use exports::ecom::plugin::lifecycle::Guest as Lifecycle;
+#[cfg(not(ecom_plugin_payment))]
 pub use exports::ecom::plugin::tax_provider::Guest as TaxProvider;
+
+#[cfg(ecom_plugin_payment)]
+pub use exports::ecom::plugin::lifecycle::Guest as Lifecycle;
+#[cfg(ecom_plugin_payment)]
+pub use exports::ecom::plugin::payment_provider::Guest as PaymentProvider;
 
 use ecom::plugin::types::{CallContext, PluginError};
 use exports::ecom::plugin::lifecycle::SetupIssue;

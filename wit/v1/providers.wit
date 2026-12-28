@@ -56,3 +56,112 @@ interface tax-provider {
   tax-codes: func(ctx: call-context, binding: binding, query: string) -> result<list<tax-code>, plugin-error>;
   exemption-reasons: func(ctx: call-context, binding: binding) -> result<list<tax-code>, plugin-error>;
 }
+
+interface payment-provider {
+  use types.{call-context, plugin-error, binding, id, money, purchase, address, json, kv, timestamp};
+
+  enum initiator { customer, merchant }
+  enum failure-kind { declined, action-required, incorrect-details, source-invalid, fraud-suspected, processing-error }
+  enum outcome { succeeded, requested, failed, unknown }
+
+  record payment-source { id: option<id>, kind: string, token: option<string>, brand: option<string>, last-four: option<string>, data: json }
+  record risk { avs: option<string>, cvv: option<string> }
+  record failure { kind: failure-kind, reason-code: option<string>, message: string }
+
+  record charge-request {
+    payment-id: id,
+    payment-number: string,
+    amount: money,
+    source: option<payment-source>,
+    purchase: purchase,
+    initiator: initiator,
+    client-ip: option<string>,
+    provider-data: json,
+  }
+  record modify-request {
+    payment-id: id,
+    reference: string,
+    operation-id: id,
+    amount: option<money>,
+    source: option<payment-source>,
+    provider-data: json,
+  }
+  record payment-result {
+    outcome: outcome,
+    reference: option<string>,
+    operation-reference: option<string>,
+    failure: option<failure>,
+    risk: option<risk>,
+    source: option<payment-source>,
+    test: bool,
+    provider-data: json,
+  }
+
+  available: func(ctx: call-context, binding: binding, purchase: purchase) -> result<bool, plugin-error>;
+  authorize: func(ctx: call-context, binding: binding, request: charge-request) -> result<payment-result, plugin-error>;
+  charge: func(ctx: call-context, binding: binding, request: charge-request) -> result<payment-result, plugin-error>;
+  capture: func(ctx: call-context, binding: binding, request: modify-request) -> result<payment-result, plugin-error>;
+  void: func(ctx: call-context, binding: binding, request: modify-request) -> result<payment-result, plugin-error>;
+  refund: func(ctx: call-context, binding: binding, request: modify-request) -> result<payment-result, plugin-error>;
+  dashboard-url: func(ctx: call-context, binding: binding, reference: string) -> option<string>;
+
+  enum session-status { pending, processing, completed, failed, canceled, expired }
+  record session {
+    id: id,
+    external-id: option<string>,
+    amount: money,
+    status: session-status,
+    provider-data: json,
+  }
+  record session-request {
+    session-id: id,
+    purchase: purchase,
+    amount: money,
+    capture-immediately: bool,
+    save-for-unattended: bool,
+    return-url: option<string>,
+    client-data: json,
+  }
+  record session-state {
+    external-id: string,
+    status: session-status,
+    client-data: json,
+    provider-data: json,
+    expires-at: option<timestamp>,
+  }
+  record settlement {
+    status: session-status,
+    reference: option<string>,
+    captured: bool,
+    amount: option<money>,
+    capture-reference: option<string>,
+    source: option<payment-source>,
+    billing-address: option<address>,
+    failure: option<failure>,
+    provider-data: json,
+  }
+
+  create-session: func(ctx: call-context, binding: binding, request: session-request) -> result<session-state, plugin-error>;
+  update-session: func(ctx: call-context, binding: binding, session: session, request: session-request) -> result<session-state, plugin-error>;
+  complete-session: func(ctx: call-context, binding: binding, session: session, client-data: json) -> result<settlement, plugin-error>;
+  cancel-session: func(ctx: call-context, binding: binding, session: session) -> result<bool, plugin-error>;
+
+  record setup-session { id: id, external-id: option<string>, customer-id: id, provider-data: json }
+  create-setup-session: func(ctx: call-context, binding: binding, setup: setup-session, client-data: json) -> result<session-state, plugin-error>;
+  complete-setup-session: func(ctx: call-context, binding: binding, setup: setup-session, client-data: json) -> result<payment-source, plugin-error>;
+  remove-source: func(ctx: call-context, binding: binding, source: payment-source) -> result<_, plugin-error>;
+
+  enum session-action { captured, authorized, failed, canceled, refused }
+  enum modification-action { capture-succeeded, capture-failed, void-succeeded, void-failed, refund-succeeded, refund-failed }
+  record session-event { action: session-action, session-external-id: string, settlement: settlement }
+  record modification-event { action: modification-action, reference: string, payment-reference: option<string>, provider-data: json }
+  variant payment-event { session(session-event), modification(modification-event) }
+  record webhook-batch { event-id: string, events: list<payment-event> }
+  variant webhook-result { accepted(webhook-batch), ignored, bad-signature, retry-later }
+  parse-webhook: func(ctx: call-context, binding: binding, headers: kv, body: list<u8>) -> result<webhook-result, plugin-error>;
+
+  record agent-handler { name: string, id: string, version: string, spec: string, schema: json, config: json, instruments: list<string> }
+  record agent-requirement { code: string, status: string, message: string, url: option<string> }
+  agent-handlers: func(ctx: call-context, binding: binding) -> result<list<agent-handler>, plugin-error>;
+  agent-requirements: func(ctx: call-context, binding: binding) -> result<list<agent-requirement>, plugin-error>;
+}

@@ -23,3 +23,8 @@ world tax {
   include plugin-base;
   export tax-provider;
 }
+
+world payment {
+  include plugin-base;
+  export payment-provider;
+}

@@ -32,7 +32,10 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         std::sync::Arc::new(host.plugins()),
     );
     let _ = kernel.plugins.snapshot();
-    let bundled = matches!(source.trim(), "ecom.tax" | "bundled:ecom.tax");
+    let bundled = matches!(
+        source.trim(),
+        "ecom.tax" | "bundled:ecom.tax" | "ecom.payments" | "bundled:ecom.payments"
+    );
     if bundled {
         host.install(source).await?;
         return Ok(());
@@ -55,6 +58,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
         let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
+        host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
         let kernel = ecom_kernel::Kernel::with_ports(
             db.clone(),

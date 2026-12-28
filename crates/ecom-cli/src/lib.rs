@@ -25,7 +25,7 @@ enum Command {
 enum PluginCommand {
     /// Install a plugin package
     Install {
-        /// bundled:ecom.tax or a package directory
+        /// bundled:ecom.tax, bundled:ecom.payments, or a package directory
         source: String,
     },
 }

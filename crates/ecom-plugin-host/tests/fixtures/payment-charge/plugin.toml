@@ -1,0 +1,15 @@
+id = "ecom.fixture.payment"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Fixture payment"
+description = "Test payment guest that charges succeeded."
+kind = "extension"
+category = "payment"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[[providers]]
+contract = "payment"
+key = "offline"
+label = "Fixture offline"
