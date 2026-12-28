@@ -2,7 +2,7 @@ use crate::error::ApiError;
 use crate::routing::{Access, RouteSpec, Surface};
 use crate::state::AppState;
 use axum::extract::{Request, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use ecom_kernel::permissions::PermissionSet;
@@ -76,12 +76,19 @@ async fn authenticate(
     }
 }
 
-async fn authenticate_store(state: &AppState, headers: &HeaderMap) -> Result<RequestAuth, ApiError> {
+async fn authenticate_store(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<RequestAuth, ApiError> {
     let token = publishable_key(headers).ok_or_else(ApiError::authentication_required)?;
     let digest = state.keys.digest(&token);
-    let resolved = ecom_db::system::resolve_api_key(state.db.pool().conn(), state.db.pool().dialect(), &digest)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let resolved = ecom_db::system::resolve_api_key(
+        state.db.pool().conn(),
+        state.db.pool().dialect(),
+        &digest,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
     let Some((store_id, api_key_id)) = resolved else {
         return Err(ApiError::invalid_api_key());
     };
@@ -104,8 +111,14 @@ async fn authenticate_store(state: &AppState, headers: &HeaderMap) -> Result<Req
     })
 }
 
-async fn authenticate_admin(state: &AppState, headers: &HeaderMap) -> Result<RequestAuth, ApiError> {
+async fn authenticate_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<RequestAuth, ApiError> {
     let token = bearer(headers).ok_or_else(ApiError::authentication_required)?;
+    if token.starts_with("sk_") {
+        return authenticate_admin_secret(state, &token).await;
+    }
     let claims = state
         .keys
         .verify_access(&token, "admin_api")
@@ -115,6 +128,37 @@ async fn authenticate_admin(state: &AppState, headers: &HeaderMap) -> Result<Req
         store_id: None,
         user_id: Some(claims.sub),
         api_key_id: None,
+        permissions: PermissionSet::new(),
+    })
+}
+
+async fn authenticate_admin_secret(state: &AppState, token: &str) -> Result<RequestAuth, ApiError> {
+    let digest = state.keys.digest(token);
+    let resolved = ecom_db::system::resolve_api_key(
+        state.db.pool().conn(),
+        state.db.pool().dialect(),
+        &digest,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
+    let Some((store_id, api_key_id)) = resolved else {
+        return Err(ApiError::invalid_api_key());
+    };
+    let ctx = TenantContext::new(store_id, format!("api_key:{api_key_id}"));
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let secret_ok = key_is_secret(&tx, api_key_id).await?;
+    tx.rollback().await.map_err(|_| ApiError::internal())?;
+    if !secret_ok {
+        return Err(ApiError::invalid_api_key());
+    }
+    Ok(RequestAuth {
+        store_id: Some(store_id),
+        user_id: None,
+        api_key_id: Some(api_key_id),
         permissions: PermissionSet::new(),
     })
 }
@@ -136,6 +180,20 @@ async fn resolve_tenant(
             Ok(())
         }
         Surface::Admin => {
+            if auth.api_key_id.is_some() {
+                let key_store = auth.store_id.ok_or_else(ApiError::invalid_api_key)?;
+                if let Some(header_store) = store_header(headers) {
+                    if header_store != key_store {
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "store_mismatch",
+                            "Secret key does not belong to this store",
+                        ));
+                    }
+                }
+                auth.store_id = Some(key_store);
+                return Ok(());
+            }
             let store_id = store_header(headers).ok_or_else(ApiError::store_required)?;
             let user_id = auth.user_id.ok_or_else(ApiError::authentication_required)?;
             let stores = ecom_db::system::list_user_stores(
@@ -169,6 +227,18 @@ async fn load_permissions(
         return Ok(());
     }
     let store_id = auth.store_id.ok_or_else(ApiError::store_required)?;
+    if let Some(api_key_id) = auth.api_key_id {
+        let ctx = TenantContext::new(store_id, format!("api_key:{api_key_id}"));
+        let tx = state
+            .db
+            .begin_read(&ctx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let set = load_secret_scopes(&tx, api_key_id).await?;
+        tx.rollback().await.map_err(|_| ApiError::internal())?;
+        auth.permissions = set;
+        return Ok(());
+    }
     let user_id = auth.user_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, format!("user:{user_id}"));
     let tx = state
@@ -180,6 +250,53 @@ async fn load_permissions(
     tx.rollback().await.map_err(|_| ApiError::internal())?;
     auth.permissions = set;
     Ok(())
+}
+
+async fn load_secret_scopes(
+    tx: &ecom_kernel::Tx,
+    api_key_id: Uuid,
+) -> Result<PermissionSet, ApiError> {
+    // scopes is jsonb on PostgreSQL; read it as text the same way role permissions are read.
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT kind, status, scopes::text AS scopes FROM api_keys \
+             WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT kind, status, scopes FROM api_keys WHERE store_id = ? AND id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), api_key_id),
+            ],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let Some(row) = row else {
+        return Err(ApiError::invalid_api_key());
+    };
+    let kind: String = row.try_get("", "kind").map_err(|_| ApiError::internal())?;
+    let status: String = row
+        .try_get("", "status")
+        .map_err(|_| ApiError::internal())?;
+    if kind != "secret" || status != "active" {
+        return Err(ApiError::invalid_api_key());
+    }
+    let raw: String = row
+        .try_get("", "scopes")
+        .map_err(|_| ApiError::internal())?;
+    let keys: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let mut set = PermissionSet::new();
+    for key in keys {
+        set.insert(&key);
+    }
+    Ok(set)
 }
 
 async fn load_store_permissions(
@@ -218,7 +335,9 @@ async fn load_store_permissions(
                 .try_get::<bool>("", "is_owner")
                 .map_err(|_| ApiError::internal())?,
             ecom_db::Dialect::Sqlite => {
-                let n: i32 = row.try_get("", "is_owner").map_err(|_| ApiError::internal())?;
+                let n: i32 = row
+                    .try_get("", "is_owner")
+                    .map_err(|_| ApiError::internal())?;
                 n != 0
             }
         };
@@ -266,7 +385,10 @@ fn publishable_key(headers: &HeaderMap) -> Option<String> {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     value
         .strip_prefix("Bearer ")
         .map(str::trim)
@@ -284,7 +406,9 @@ async fn key_is_publishable(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bo
         ecom_db::Dialect::Postgres => {
             "SELECT kind, status FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
         }
-        ecom_db::Dialect::Sqlite => "SELECT kind, status FROM api_keys WHERE store_id = ? AND id = ?",
+        ecom_db::Dialect::Sqlite => {
+            "SELECT kind, status FROM api_keys WHERE store_id = ? AND id = ?"
+        }
     };
     let row = tx
         .conn()
@@ -302,8 +426,41 @@ async fn key_is_publishable(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bo
         return Ok(false);
     };
     let kind: String = row.try_get("", "kind").map_err(|_| ApiError::internal())?;
-    let status: String = row.try_get("", "status").map_err(|_| ApiError::internal())?;
+    let status: String = row
+        .try_get("", "status")
+        .map_err(|_| ApiError::internal())?;
     Ok(kind == "publishable" && status == "active")
+}
+
+async fn key_is_secret(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bool, ApiError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT kind, status FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT kind, status FROM api_keys WHERE store_id = ? AND id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), api_key_id),
+            ],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let kind: String = row.try_get("", "kind").map_err(|_| ApiError::internal())?;
+    let status: String = row
+        .try_get("", "status")
+        .map_err(|_| ApiError::internal())?;
+    Ok(kind == "secret" && status == "active")
 }
 
 async fn session_is_live(
@@ -347,9 +504,16 @@ async fn session_is_live(
     let session_cv: i32 = row
         .try_get("", "session_cv")
         .map_err(|_| ApiError::internal())?;
-    let user_cv: i32 = row.try_get("", "user_cv").map_err(|_| ApiError::internal())?;
-    let status: String = row.try_get("", "status").map_err(|_| ApiError::internal())?;
-    if revoked || status != "active" || session_cv != credential_version || user_cv != credential_version
+    let user_cv: i32 = row
+        .try_get("", "user_cv")
+        .map_err(|_| ApiError::internal())?;
+    let status: String = row
+        .try_get("", "status")
+        .map_err(|_| ApiError::internal())?;
+    if revoked
+        || status != "active"
+        || session_cv != credential_version
+        || user_cv != credential_version
     {
         return Err(ApiError::invalid_token());
     }

@@ -1,0 +1,80 @@
+const LIB: &str = include_str!("../src/lib.rs");
+const ROUTING: &str = include_str!("../src/routing.rs");
+
+#[test]
+fn route_table_is_valid() {
+    assert!(
+        ROUTING.contains("access: Access"),
+        "SurfaceRouter must record Access on every route"
+    );
+    assert!(
+        !LIB.contains("/api/v1/seller"),
+        "seller routes must stay unmounted"
+    );
+    assert!(!LIB.contains("/mcp"), "MCP must stay unmounted");
+
+    let mut registrations = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = next_registration(&LIB[search_from..]) {
+        let start = search_from + rel;
+        let chunk = registration_chunk(&LIB[start..]);
+        registrations += 1;
+        assert!(
+            chunk.contains("Access::"),
+            "every mounted route must declare Access: {chunk}"
+        );
+        let surface = current_surface(&LIB[..start]);
+        let discovery = chunk.contains("/openapi.json");
+        let auth = chunk.contains("/auth");
+        if surface == Some("Admin") && !discovery && !auth {
+            assert!(
+                !chunk.contains("Access::Public"),
+                "Admin routes except auth and discovery are not Public: {chunk}"
+            );
+        }
+        if surface == Some("Store") {
+            assert!(
+                chunk.contains("Access::Public") || chunk.contains("Access::Storefront"),
+                "Store routes must declare Public or Storefront: {chunk}"
+            );
+        }
+        search_from = start + 4;
+    }
+    assert!(
+        registrations >= 4,
+        "expected mounted Store and Admin routes"
+    );
+    assert!(LIB.contains("Surface::Admin"));
+    assert!(LIB.contains("Surface::Store"));
+}
+
+fn next_registration(src: &str) -> Option<usize> {
+    let get = src.find(".get(");
+    let post = src.find(".post(");
+    match (get, post) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn registration_chunk(src: &str) -> &str {
+    let end = src
+        .find(")\n")
+        .or_else(|| src.find(");"))
+        .unwrap_or(src.len());
+    &src[..end]
+}
+
+fn current_surface(prefix: &str) -> Option<&'static str> {
+    let admin = prefix.rfind("Surface::Admin");
+    let store = prefix.rfind("Surface::Store");
+    match (admin, store) {
+        (Some(a), Some(s)) if a > s => Some("Admin"),
+        (Some(_), Some(_)) => Some("Store"),
+        (Some(_), None) => Some("Admin"),
+        (None, Some(_)) => Some("Store"),
+        (None, None) => None,
+    }
+}
