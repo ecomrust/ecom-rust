@@ -1,0 +1,57 @@
+mod config;
+
+pub use config::{Config, DatabaseConfig, ServerConfig, load_config};
+
+pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = load_config()?;
+    let url = config
+        .database
+        .migration_url
+        .as_deref()
+        .ok_or("ECOM_DATABASE__MIGRATION_URL is required for ecom migrate")?;
+    ecom_db::migrate(url).await?;
+    Ok(())
+}
+
+pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = load_config()?;
+    prepare_data_plane(&config).await?;
+    let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn prepare_data_plane(
+    config: &Config,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(url) = config.database.url.as_deref() {
+        if config.mode == "production" && ecom_db::Dialect::is_sqlite_url(url) {
+            return Err("production refuses SQLite".into());
+        }
+        let pool = ecom_db::connect(url).await?;
+        ecom_db::assert_app_role(&pool).await?;
+        ecom_db::require_migrated(&pool).await?;
+        return Ok(());
+    }
+    if config.mode == "production" {
+        return Err("production requires a PostgreSQL database URL".into());
+    }
+    // Development /health/live may start before migrate when no database URL is set.
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figment::{Figment, providers::Serialized};
+
+    #[test]
+    fn defaults_mode_and_bind() {
+        let config: Config = Figment::from(Serialized::defaults(Config::default()))
+            .extract()
+            .unwrap();
+        assert_eq!(config.mode, "development");
+        assert_eq!(config.server.bind, "0.0.0.0:8080");
+    }
+}

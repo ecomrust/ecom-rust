@@ -1,0 +1,17 @@
+[package]
+name = "ecom-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axum = { workspace = true }
+ecom-db = { path = "../ecom-db" }
+figment = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }

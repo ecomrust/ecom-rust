@@ -1,0 +1,16 @@
+[package]
+name = "ecom-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+apalis = { workspace = true }
+apalis-postgres = { workspace = true }
+apalis-sqlite = { workspace = true }
+sqlx = { workspace = true }

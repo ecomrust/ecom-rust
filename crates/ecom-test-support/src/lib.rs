@@ -1,0 +1,203 @@
+pub use ecom_db::Dialect;
+use ecom_db::Pool;
+use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+const DEFAULT_PG_PASSWORD: &str = "local-ecom-test";
+
+pub struct TestDb {
+    pool: Pool,
+    app_url: String,
+    owner_url: String,
+    admin_url: Option<String>,
+    db_name: Option<String>,
+    sqlite_path: Option<std::path::PathBuf>,
+}
+
+impl TestDb {
+    pub async fn new() -> Self {
+        let dialect = test_dialect();
+        match dialect {
+            Dialect::Sqlite => Self::sqlite().await,
+            Dialect::Postgres => Self::postgres().await,
+        }
+    }
+
+    pub fn db(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub fn app_url(&self) -> &str {
+        &self.app_url
+    }
+
+    pub fn owner_url(&self) -> &str {
+        &self.owner_url
+    }
+
+    pub fn superuser_url(&self) -> String {
+        postgres_admin_url()
+    }
+
+    pub fn bypassrls_url(&self) -> String {
+        let db = self.db_name.as_deref().expect("postgres TestDb");
+        format!(
+            "postgres://ecom_rls_bypass:{}@127.0.0.1:5432/{db}",
+            pg_password()
+        )
+    }
+
+    async fn sqlite() -> Self {
+        let id = unique_id();
+        let path = std::env::temp_dir().join(format!("ecom-test-{id}.sqlite"));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        ecom_db::migrate(&url).await.expect("sqlite migrate");
+        let pool = ecom_db::connect(&url).await.expect("sqlite connect");
+        Self {
+            pool,
+            app_url: url.clone(),
+            owner_url: url,
+            admin_url: None,
+            db_name: None,
+            sqlite_path: Some(path),
+        }
+    }
+
+    async fn postgres() -> Self {
+        let admin_url = postgres_admin_url();
+        let admin = Database::connect(&admin_url)
+            .await
+            .expect("postgres admin connect");
+        ensure_roles(&admin).await;
+        let db_name = format!("ecom_test_{}", unique_id());
+        admin
+            .execute_unprepared(&format!("CREATE DATABASE {db_name} OWNER ecom_owner"))
+            .await
+            .expect("create test database");
+        admin
+            .execute_unprepared(&format!(
+                "GRANT CONNECT ON DATABASE {db_name} TO ecom_app, ecom_rls_bypass"
+            ))
+            .await
+            .expect("grant connect");
+
+        let password = pg_password();
+        let owner_url = format!("postgres://ecom_owner:{password}@127.0.0.1:5432/{db_name}");
+        let app_url = format!("postgres://ecom_app:{password}@127.0.0.1:5432/{db_name}");
+        ecom_db::migrate(&owner_url)
+            .await
+            .expect("postgres migrate as ecom_owner");
+        let pool = ecom_db::connect(&app_url)
+            .await
+            .expect("connect as ecom_app");
+        ecom_db::assert_app_role(&pool)
+            .await
+            .expect("ecom_app role");
+        Self {
+            pool,
+            app_url,
+            owner_url,
+            admin_url: Some(admin_url),
+            db_name: Some(db_name),
+            sqlite_path: None,
+        }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if let Some(path) = &self.sqlite_path {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        }
+        if let (Some(admin_url), Some(db_name)) = (&self.admin_url, &self.db_name) {
+            let admin_url = admin_url.clone();
+            let db_name = db_name.clone();
+            let _ = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                if let Ok(rt) = rt {
+                    rt.block_on(async move {
+                        if let Ok(admin) = Database::connect(&admin_url).await {
+                            let _ = admin
+                                .execute_unprepared(&format!(
+                                    "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+                                ))
+                                .await;
+                        }
+                    });
+                }
+            })
+            .join();
+        }
+    }
+}
+
+pub fn test_dialect() -> Dialect {
+    let value = std::env::var("ECOM_TEST_DB").unwrap_or_else(|_| {
+        panic!("ECOM_TEST_DB must be sqlite or postgres");
+    });
+    match value.as_str() {
+        "sqlite" => Dialect::Sqlite,
+        "postgres" => Dialect::Postgres,
+        other => panic!("ECOM_TEST_DB must be sqlite or postgres, got {other}"),
+    }
+}
+
+fn unique_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos}_{seq}")
+}
+
+fn pg_password() -> String {
+    std::env::var("ECOM_TEST_PG_PASSWORD").unwrap_or_else(|_| DEFAULT_PG_PASSWORD.into())
+}
+
+fn postgres_admin_url() -> String {
+    std::env::var("ECOM_TEST_PG_ADMIN").unwrap_or_else(|_| {
+        format!(
+            "postgres://postgres:{}@127.0.0.1:5432/postgres",
+            pg_password()
+        )
+    })
+}
+
+async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
+    let password = pg_password();
+    let stmts = [
+        format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ecom_owner') THEN
+                 CREATE ROLE ecom_owner LOGIN PASSWORD '{password}' NOSUPERUSER NOBYPASSRLS CREATEDB;
+               END IF;
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ecom_app') THEN
+                 CREATE ROLE ecom_app LOGIN PASSWORD '{password}' NOSUPERUSER NOBYPASSRLS;
+               END IF;
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ecom_system') THEN
+                 CREATE ROLE ecom_system NOLOGIN BYPASSRLS NOSUPERUSER;
+               END IF;
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ecom_rls_bypass') THEN
+                 CREATE ROLE ecom_rls_bypass LOGIN PASSWORD '{password}' NOSUPERUSER BYPASSRLS;
+               END IF;
+             END $$;"
+        ),
+    ];
+    for sql in stmts {
+        admin.execute_unprepared(&sql).await.expect("ensure roles");
+    }
+    let _ = admin
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1",
+        ))
+        .await;
+}

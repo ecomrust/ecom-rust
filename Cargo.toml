@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ecom",
+    "crates/ecom-cli",
+    "crates/ecom-app",
+    "crates/ecom-types",
+    "crates/ecom-kernel",
+    "crates/ecom-db",
+    "crates/domains/ecom-stores",
+    "crates/domains/ecom-identity",
+    "crates/ecom-api",
+    "crates/ecom-plugin-host",
+    "crates/ecom-plugin-sdk",
+    "crates/ecom-jobs",
+    "crates/ecom-test-support",
+    "crates/ecom-leptos-pin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ecomrust/ecom-rust"
+publish = false
+
+[workspace.dependencies]
+axum = "=0.8.9"
+sea-orm = { version = "=2.0.4", features = [
+    "sqlx-postgres",
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+    "macros",
+    "with-uuid",
+    "with-rust_decimal",
+    "with-json",
+    "with-time",
+] }
+sea-orm-migration = { version = "=2.0.4", features = [
+    "sqlx-postgres",
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+] }
+sqlx = { version = "=0.9.1", default-features = false }
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "net"] }
+clap = { version = "=4.6.10", features = ["derive"] }
+figment = { version = "=0.11.0", features = ["toml", "env"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+wasmtime = "=52.0.1"
+wasmtime-wasi = "=52.0.1"
+apalis = "=1.5.0"
+apalis-postgres = "=1.3.0"
+apalis-sqlite = "=1.5.0"
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }

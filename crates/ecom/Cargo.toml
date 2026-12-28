@@ -1,0 +1,18 @@
+[package]
+name = "ecom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ecom"
+path = "src/main.rs"
+
+[dependencies]
+ecom-cli = { path = "../ecom-cli" }
+
+[dev-dependencies]
+ecom-test-support = { path = "../ecom-test-support" }
+tokio = { workspace = true }
