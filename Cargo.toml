@@ -7,6 +7,9 @@ members = [
     "crates/ecom-types",
     "crates/ecom-kernel",
     "crates/ecom-db",
+    "crates/domains/ecom-stores",
+    "crates/domains/ecom-identity",
+    "crates/ecom-api",
 ]
 
 [workspace.package]
