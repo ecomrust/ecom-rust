@@ -25,7 +25,7 @@ async fn app() -> (TestDb, axum::Router) {
     )
     .await
     .expect("setup");
-    (test_db, build_router(AppState { db, keys }))
+    (test_db, build_router(AppState::foundation(db, keys)))
 }
 
 async fn openapi_version(app: axum::Router, uri: &str) -> String {

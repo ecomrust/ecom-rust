@@ -1516,12 +1516,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecom-catalog"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "ecom-checkout"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "ecom-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "ecom-app",
  "tokio",
+]
+
+[[package]]
+name = "ecom-customers"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -1557,6 +1593,18 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "ecom-inventory"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
  "uuid",
 ]
 
@@ -1597,6 +1645,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecom-orders"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "ecom-payments"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "ecom-platform"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "ecom-plugin-host"
 version = "0.1.0"
 dependencies = [
@@ -1621,6 +1705,18 @@ name = "ecom-plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "wit-bindgen 0.64.1",
+]
+
+[[package]]
+name = "ecom-pricing"
+version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-types",
+ "sea-orm",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

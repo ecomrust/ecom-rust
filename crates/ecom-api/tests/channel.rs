@@ -36,10 +36,7 @@ async fn seeded() -> Seed {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState {
-        db,
-        keys: keys.clone(),
-    });
+    let app = build_router(AppState::foundation(db, keys.clone()));
     Seed {
         db: test_db,
         app,
@@ -127,7 +124,10 @@ async fn deactivate(seed: &Seed, channel_id: Uuid) {
         txn.execute_raw(Statement::from_sql_and_values(
             backend(dialect),
             sql,
-            [uuid_val(dialect, seed.store_id), uuid_val(dialect, channel_id)],
+            [
+                uuid_val(dialect, seed.store_id),
+                uuid_val(dialect, channel_id),
+            ],
         ))
         .await
         .expect("deactivate");

@@ -1,0 +1,728 @@
+//! Cross-domain ports. Domain crates call each other only through these traits.
+//! First-slice methods are declared here; implementations stay unimplemented until later plans.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use uuid::Uuid;
+
+use crate::context::TenantContext;
+use crate::tx::Tx;
+
+pub mod dto {
+    use uuid::Uuid;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WorkflowError {
+        pub code: &'static str,
+        pub message: String,
+    }
+
+    impl WorkflowError {
+        pub fn unimplemented(port: &'static str) -> Self {
+            Self {
+                code: "port_unimplemented",
+                message: format!("{port} is not implemented"),
+            }
+        }
+    }
+
+    impl std::fmt::Display for WorkflowError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}: {}", self.code, self.message)
+        }
+    }
+
+    impl std::error::Error for WorkflowError {}
+
+    #[derive(Clone, Debug)]
+    pub struct ChannelInfo {
+        pub id: Uuid,
+        pub name: String,
+        pub code: String,
+        pub active: bool,
+        pub is_default: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct MarketInfo {
+        pub id: Uuid,
+        pub name: String,
+        pub currency: String,
+        pub is_default: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct StoreSnapshot {
+        pub store_id: Uuid,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Publishable {
+        Product,
+        Category,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct VariantInfo {
+        pub id: Uuid,
+        pub product_id: Uuid,
+        pub sku: Option<String>,
+        pub purchasable: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct StockQuery {
+        pub variant_id: Uuid,
+        pub quantity: i32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct StockAnswer {
+        pub variant_id: Uuid,
+        pub available: i32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct StockLine {
+        pub variant_id: Uuid,
+        pub quantity: i32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PriceRequest {
+        pub variant_ids: Vec<Uuid>,
+        pub currency: String,
+    }
+
+    /// Decimal amount as a string, matching the money wire format.
+    #[derive(Clone, Debug)]
+    pub struct PriceQuote {
+        pub variant_id: Uuid,
+        pub amount: String,
+        pub currency: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct BasePrice {
+        pub currency: String,
+        pub amount: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PurchaseView {
+        pub id: Uuid,
+        pub currency: String,
+        pub email: Option<String>,
+        pub company_id: Option<Uuid>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Requirement {
+        pub code: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PlacedOrders {
+        pub order_id: Uuid,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PaymentOutcome {
+        pub status: String,
+        pub outcome_unknown: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct MethodOffer {
+        pub method: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct CustomerInfo {
+        pub id: Uuid,
+        pub email: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct NewCustomer {
+        pub email: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct SearchRequest {
+        pub query: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct SearchPage {
+        pub product_ids: Vec<Uuid>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct FileMeta {
+        pub filename: String,
+        pub content_type: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct FileInfo {
+        pub id: Uuid,
+        pub filename: String,
+        pub content_type: String,
+        pub byte_size: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct ProviderRef {
+        pub plugin_id: String,
+        pub provider: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DeliveryPlan {
+        pub method: String,
+        pub delivery_total: String,
+    }
+
+    /// Marketplace company surface. Left unset until that phase.
+    pub trait CompanyPort: Send + Sync {}
+
+    /// Marketplace seller surface. Left unset until that phase.
+    pub trait SellerPort: Send + Sync {}
+}
+
+use dto::*;
+
+#[async_trait::async_trait]
+pub trait StorePort: Send + Sync {
+    async fn snapshot(&self, store: Uuid) -> Result<Arc<StoreSnapshot>, WorkflowError>;
+    async fn channels(&self, tx: &Tx) -> Result<Vec<ChannelInfo>, WorkflowError>;
+    async fn channel(&self, tx: &Tx, id: Uuid) -> Result<ChannelInfo, WorkflowError>;
+    async fn markets(&self, tx: &Tx) -> Result<Vec<MarketInfo>, WorkflowError>;
+    async fn market(&self, tx: &Tx, id: Uuid) -> Result<MarketInfo, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait PublicationPort: Send + Sync {
+    async fn published_ids(
+        &self,
+        tx: &Tx,
+        channel: Uuid,
+        kind: Publishable,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, WorkflowError>;
+    async fn publish_on_default_channel(
+        &self,
+        tx: &mut Tx,
+        kind: Publishable,
+        id: Uuid,
+    ) -> Result<(), WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait CatalogDomainPort: Send + Sync {
+    async fn variants(
+        &self,
+        tx: &Tx,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, VariantInfo>, WorkflowError>;
+    async fn purchasable(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError>;
+    async fn visible_products(
+        &self,
+        tx: &Tx,
+        channel: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, WorkflowError>;
+    async fn product_variants(
+        &self,
+        tx: &Tx,
+        products: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<VariantInfo>>, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait InventoryPort: Send + Sync {
+    async fn availability(
+        &self,
+        tenant: &TenantContext,
+        items: &[StockQuery],
+    ) -> Result<Vec<StockAnswer>, WorkflowError>;
+    async fn reserve(
+        &self,
+        tx: &mut Tx,
+        owner: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError>;
+    async fn release(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
+    async fn allocate(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError>;
+    async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait PricingPort: Send + Sync {
+    async fn prices(
+        &self,
+        tenant: &TenantContext,
+        req: &PriceRequest,
+    ) -> Result<Vec<PriceQuote>, WorkflowError>;
+    async fn base_prices(
+        &self,
+        tx: &Tx,
+        variants: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<BasePrice>>, WorkflowError>;
+    async fn replace_base_prices(
+        &self,
+        tx: &mut Tx,
+        variant: Uuid,
+        prices: &[BasePrice],
+    ) -> Result<(), WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait CartPort: Send + Sync {
+    async fn cart(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
+    async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
+    async fn requirements(
+        &self,
+        tx: &Tx,
+        purchase: &PurchaseView,
+        completing: bool,
+    ) -> Result<Vec<Requirement>, WorkflowError>;
+    async fn complete_after_payment(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait OrderPort: Send + Sync {
+    async fn create_from_cart(
+        &self,
+        tx: &mut Tx,
+        cart: &PurchaseView,
+    ) -> Result<PlacedOrders, WorkflowError>;
+    async fn for_cart(&self, tx: &Tx, cart: Uuid) -> Result<Option<PlacedOrders>, WorkflowError>;
+    async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError>;
+    async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait PaymentPort: Send + Sync {
+    async fn process(&self, tx: &mut Tx, owner: Uuid) -> Result<PaymentOutcome, WorkflowError>;
+    async fn available_methods(
+        &self,
+        tenant: &TenantContext,
+        purchase: &PurchaseView,
+    ) -> Result<Vec<MethodOffer>, WorkflowError>;
+    async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError>;
+}
+
+/// Thin delivery seam for first-slice checkout. Rates, pickup, and tracking wait.
+#[async_trait::async_trait]
+pub trait FulfillmentPort: Send + Sync {
+    async fn quote(
+        &self,
+        tenant: &TenantContext,
+        purchase: &PurchaseView,
+    ) -> Result<DeliveryPlan, WorkflowError>;
+    async fn requirements(
+        &self,
+        tx: &Tx,
+        owner: Uuid,
+    ) -> Result<Vec<Requirement>, WorkflowError>;
+    async fn finalize(&self, tx: &mut Tx, order: Uuid) -> Result<(), WorkflowError>;
+    async fn stock_lines(&self, tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait CustomerPort: Send + Sync {
+    async fn customer(&self, tx: &Tx, id: Uuid) -> Result<CustomerInfo, WorkflowError>;
+    async fn find_by_email(
+        &self,
+        tx: &Tx,
+        email: &str,
+    ) -> Result<Option<CustomerInfo>, WorkflowError>;
+    async fn register(&self, tx: &mut Tx, input: NewCustomer) -> Result<Uuid, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait SearchPort: Send + Sync {
+    async fn search(
+        &self,
+        tenant: &TenantContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, WorkflowError>;
+    async fn database_search(
+        &self,
+        tenant: &TenantContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait FilePort: Send + Sync {
+    async fn put(
+        &self,
+        tenant: &TenantContext,
+        bytes: &[u8],
+        meta: FileMeta,
+    ) -> Result<FileInfo, WorkflowError>;
+    async fn get_many(
+        &self,
+        tx: &Tx,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, FileInfo>, WorkflowError>;
+    async fn claim(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError>;
+}
+
+#[async_trait::async_trait]
+pub trait ProviderBindingPort: Send + Sync {
+    async fn validate_config(
+        &self,
+        tenant: &TenantContext,
+        provider: &ProviderRef,
+        config: &str,
+    ) -> Result<String, WorkflowError>;
+}
+
+#[derive(Clone)]
+pub struct Ports {
+    pub store: Arc<dyn StorePort>,
+    pub publication: Arc<dyn PublicationPort>,
+    pub catalog_domain: Arc<dyn CatalogDomainPort>,
+    pub inventory: Arc<dyn InventoryPort>,
+    pub pricing: Arc<dyn PricingPort>,
+    pub cart: Arc<dyn CartPort>,
+    pub order: Arc<dyn OrderPort>,
+    pub payment: Arc<dyn PaymentPort>,
+    pub fulfillment: Arc<dyn FulfillmentPort>,
+    pub customer: Arc<dyn CustomerPort>,
+    pub company: Option<Arc<dyn CompanyPort>>,
+    pub seller: Option<Arc<dyn SellerPort>>,
+    pub search: Arc<dyn SearchPort>,
+    pub file: Arc<dyn FilePort>,
+    pub provider_binding: Arc<dyn ProviderBindingPort>,
+}
+
+impl Ports {
+    /// Registry of unimplemented adapters. Marketplace ports stay unset.
+    pub fn unimplemented() -> Self {
+        Self {
+            store: Arc::new(Unimplemented),
+            publication: Arc::new(Unimplemented),
+            catalog_domain: Arc::new(Unimplemented),
+            inventory: Arc::new(Unimplemented),
+            pricing: Arc::new(Unimplemented),
+            cart: Arc::new(Unimplemented),
+            order: Arc::new(Unimplemented),
+            payment: Arc::new(Unimplemented),
+            fulfillment: Arc::new(Unimplemented),
+            customer: Arc::new(Unimplemented),
+            company: None,
+            seller: None,
+            search: Arc::new(Unimplemented),
+            file: Arc::new(Unimplemented),
+            provider_binding: Arc::new(Unimplemented),
+        }
+    }
+}
+
+struct Unimplemented;
+
+fn missing(port: &'static str) -> WorkflowError {
+    WorkflowError::unimplemented(port)
+}
+
+#[async_trait::async_trait]
+impl StorePort for Unimplemented {
+    async fn snapshot(&self, _store: Uuid) -> Result<Arc<StoreSnapshot>, WorkflowError> {
+        Err(missing("StorePort"))
+    }
+    async fn channels(&self, _tx: &Tx) -> Result<Vec<ChannelInfo>, WorkflowError> {
+        Err(missing("StorePort"))
+    }
+    async fn channel(&self, _tx: &Tx, _id: Uuid) -> Result<ChannelInfo, WorkflowError> {
+        Err(missing("StorePort"))
+    }
+    async fn markets(&self, _tx: &Tx) -> Result<Vec<MarketInfo>, WorkflowError> {
+        Err(missing("StorePort"))
+    }
+    async fn market(&self, _tx: &Tx, _id: Uuid) -> Result<MarketInfo, WorkflowError> {
+        Err(missing("StorePort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl PublicationPort for Unimplemented {
+    async fn published_ids(
+        &self,
+        _tx: &Tx,
+        _channel: Uuid,
+        _kind: Publishable,
+        _ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, WorkflowError> {
+        Err(missing("PublicationPort"))
+    }
+    async fn publish_on_default_channel(
+        &self,
+        _tx: &mut Tx,
+        _kind: Publishable,
+        _id: Uuid,
+    ) -> Result<(), WorkflowError> {
+        Err(missing("PublicationPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogDomainPort for Unimplemented {
+    async fn variants(
+        &self,
+        _tx: &Tx,
+        _ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, VariantInfo>, WorkflowError> {
+        Err(missing("CatalogDomainPort"))
+    }
+    async fn purchasable(&self, _tx: &Tx, _ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
+        Err(missing("CatalogDomainPort"))
+    }
+    async fn visible_products(
+        &self,
+        _tx: &Tx,
+        _channel: Uuid,
+        _ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, WorkflowError> {
+        Err(missing("CatalogDomainPort"))
+    }
+    async fn product_variants(
+        &self,
+        _tx: &Tx,
+        _products: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<VariantInfo>>, WorkflowError> {
+        Err(missing("CatalogDomainPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl InventoryPort for Unimplemented {
+    async fn availability(
+        &self,
+        _tenant: &TenantContext,
+        _items: &[StockQuery],
+    ) -> Result<Vec<StockAnswer>, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn reserve(
+        &self,
+        _tx: &mut Tx,
+        _owner: Uuid,
+        _items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn release(&self, _tx: &mut Tx, _owner: Uuid) -> Result<(), WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn allocate(
+        &self,
+        _tx: &mut Tx,
+        _order: Uuid,
+        _items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn ensure_default_location(&self, _tx: &mut Tx) -> Result<Uuid, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl PricingPort for Unimplemented {
+    async fn prices(
+        &self,
+        _tenant: &TenantContext,
+        _req: &PriceRequest,
+    ) -> Result<Vec<PriceQuote>, WorkflowError> {
+        Err(missing("PricingPort"))
+    }
+    async fn base_prices(
+        &self,
+        _tx: &Tx,
+        _variants: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<BasePrice>>, WorkflowError> {
+        Err(missing("PricingPort"))
+    }
+    async fn replace_base_prices(
+        &self,
+        _tx: &mut Tx,
+        _variant: Uuid,
+        _prices: &[BasePrice],
+    ) -> Result<(), WorkflowError> {
+        Err(missing("PricingPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl CartPort for Unimplemented {
+    async fn cart(&self, _tx: &Tx, _id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        Err(missing("CartPort"))
+    }
+    async fn lock(&self, _tx: &mut Tx, _id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        Err(missing("CartPort"))
+    }
+    async fn lock_for_edit(&self, _tx: &mut Tx, _id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        Err(missing("CartPort"))
+    }
+    async fn requirements(
+        &self,
+        _tx: &Tx,
+        _purchase: &PurchaseView,
+        _completing: bool,
+    ) -> Result<Vec<Requirement>, WorkflowError> {
+        Err(missing("CartPort"))
+    }
+    async fn complete_after_payment(&self, _tx: &mut Tx, _id: Uuid) -> Result<(), WorkflowError> {
+        Err(missing("CartPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl OrderPort for Unimplemented {
+    async fn create_from_cart(
+        &self,
+        _tx: &mut Tx,
+        _cart: &PurchaseView,
+    ) -> Result<PlacedOrders, WorkflowError> {
+        Err(missing("OrderPort"))
+    }
+    async fn for_cart(&self, _tx: &Tx, _cart: Uuid) -> Result<Option<PlacedOrders>, WorkflowError> {
+        Err(missing("OrderPort"))
+    }
+    async fn complete(&self, _tx: &mut Tx, _id: Uuid) -> Result<PlacedOrders, WorkflowError> {
+        Err(missing("OrderPort"))
+    }
+    async fn order(&self, _tx: &Tx, _id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        Err(missing("OrderPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl PaymentPort for Unimplemented {
+    async fn process(&self, _tx: &mut Tx, _owner: Uuid) -> Result<PaymentOutcome, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+    async fn available_methods(
+        &self,
+        _tenant: &TenantContext,
+        _purchase: &PurchaseView,
+    ) -> Result<Vec<MethodOffer>, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+    async fn requirements(
+        &self,
+        _tx: &Tx,
+        _owner: Uuid,
+    ) -> Result<Vec<Requirement>, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl FulfillmentPort for Unimplemented {
+    async fn quote(
+        &self,
+        _tenant: &TenantContext,
+        _purchase: &PurchaseView,
+    ) -> Result<DeliveryPlan, WorkflowError> {
+        Err(missing("FulfillmentPort"))
+    }
+    async fn requirements(
+        &self,
+        _tx: &Tx,
+        _owner: Uuid,
+    ) -> Result<Vec<Requirement>, WorkflowError> {
+        Err(missing("FulfillmentPort"))
+    }
+    async fn finalize(&self, _tx: &mut Tx, _order: Uuid) -> Result<(), WorkflowError> {
+        Err(missing("FulfillmentPort"))
+    }
+    async fn stock_lines(
+        &self,
+        _tx: &Tx,
+        _owner: Uuid,
+    ) -> Result<Vec<StockLine>, WorkflowError> {
+        Err(missing("FulfillmentPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl CustomerPort for Unimplemented {
+    async fn customer(&self, _tx: &Tx, _id: Uuid) -> Result<CustomerInfo, WorkflowError> {
+        Err(missing("CustomerPort"))
+    }
+    async fn find_by_email(
+        &self,
+        _tx: &Tx,
+        _email: &str,
+    ) -> Result<Option<CustomerInfo>, WorkflowError> {
+        Err(missing("CustomerPort"))
+    }
+    async fn register(&self, _tx: &mut Tx, _input: NewCustomer) -> Result<Uuid, WorkflowError> {
+        Err(missing("CustomerPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl SearchPort for Unimplemented {
+    async fn search(
+        &self,
+        _tenant: &TenantContext,
+        _req: &SearchRequest,
+    ) -> Result<SearchPage, WorkflowError> {
+        Err(missing("SearchPort"))
+    }
+    async fn database_search(
+        &self,
+        _tenant: &TenantContext,
+        _req: &SearchRequest,
+    ) -> Result<SearchPage, WorkflowError> {
+        Err(missing("SearchPort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl FilePort for Unimplemented {
+    async fn put(
+        &self,
+        _tenant: &TenantContext,
+        _bytes: &[u8],
+        _meta: FileMeta,
+    ) -> Result<FileInfo, WorkflowError> {
+        Err(missing("FilePort"))
+    }
+    async fn get_many(
+        &self,
+        _tx: &Tx,
+        _ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, FileInfo>, WorkflowError> {
+        Err(missing("FilePort"))
+    }
+    async fn claim(&self, _tx: &mut Tx, _id: Uuid) -> Result<FileInfo, WorkflowError> {
+        Err(missing("FilePort"))
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderBindingPort for Unimplemented {
+    async fn validate_config(
+        &self,
+        _tenant: &TenantContext,
+        _provider: &ProviderRef,
+        _config: &str,
+    ) -> Result<String, WorkflowError> {
+        Err(missing("ProviderBindingPort"))
+    }
+}

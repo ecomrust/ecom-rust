@@ -1,6 +1,6 @@
 mod config;
 
-pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
+pub use config::{load_config, validate_mode, Config, DatabaseConfig, PluginsConfig, ServerConfig};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -60,10 +60,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::sync::Arc::new(host.plugins()),
         );
         let _ = kernel.plugins.snapshot();
-        let state = ecom_api::AppState {
-            db: kernel.db,
-            keys,
-        };
+        let state = ecom_api::AppState::new(kernel.db.clone(), keys, kernel);
         app = app.merge(ecom_api::build_router(state));
     }
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
@@ -94,7 +91,7 @@ async fn prepare_data_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use figment::{Figment, providers::Serialized};
+    use figment::{providers::Serialized, Figment};
 
     #[test]
     fn defaults_mode_and_bind() {

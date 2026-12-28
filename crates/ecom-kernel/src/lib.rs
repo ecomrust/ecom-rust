@@ -1,21 +1,29 @@
 pub mod context;
 pub mod permissions;
 pub mod plugins;
+pub mod ports;
 pub mod tx;
 
 use std::sync::Arc;
 
 pub use context::TenantContext;
-pub use plugins::{EmptyPluginHost, PluginHost, PluginSnapshot, Plugins};
+pub use plugins::{EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
+pub use ports::Ports;
 pub use tx::{Db, GlobalTx, Tx};
 
+#[derive(Clone)]
 pub struct Kernel {
     pub db: Db,
     pub plugins: Arc<Plugins>,
+    pub ports: Ports,
 }
 
 impl Kernel {
     pub fn new(db: Db, plugins: Arc<Plugins>) -> Self {
-        Self { db, plugins }
+        Self::with_ports(db, plugins, Ports::unimplemented())
+    }
+
+    pub fn with_ports(db: Db, plugins: Arc<Plugins>, ports: Ports) -> Self {
+        Self { db, plugins, ports }
     }
 }

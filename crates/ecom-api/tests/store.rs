@@ -25,7 +25,7 @@ async fn seeded() -> (TestDb, axum::Router, String) {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState { db, keys });
+    let app = build_router(AppState::foundation(db, keys));
     (test_db, app, setup.publishable_key)
 }
 

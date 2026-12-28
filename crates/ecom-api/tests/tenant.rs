@@ -26,7 +26,7 @@ async fn admin_missing_store_returns_store_required() {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState { db, keys });
+    let app = build_router(AppState::foundation(db, keys));
     let response = app
         .oneshot(
             axum::http::Request::builder()
