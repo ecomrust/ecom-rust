@@ -39,6 +39,26 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+pub async fn login(
+    _db: &ecom_kernel::Db,
+    _keys: &crate::tokens::AuthKeys,
+    _email: &str,
+    _password: &str,
+) -> Result<LoginResult, crate::setup::IdentityError> {
+    Err(crate::setup::IdentityError::new(
+        "invalid_credentials",
+        "invalid credentials",
+    ))
+}
+
+#[derive(Debug)]
+pub struct LoginResult {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub user_id: uuid::Uuid,
+    pub session_id: uuid::Uuid,
+}
+
 /// Keep unknown-email timing close to a real verify.
 pub fn dummy_verify(password: &str) {
     static DUMMY: OnceLock<String> = OnceLock::new();
