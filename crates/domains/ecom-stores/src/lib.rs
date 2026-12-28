@@ -1,6 +1,9 @@
 pub mod channels;
+mod ports;
+mod sql;
 
 pub use channels::{resolve_channel, ChannelError, ChannelRef};
+pub use ports::Stores;
 
 use ecom_db::Dialect;
 use ecom_kernel::Tx;
