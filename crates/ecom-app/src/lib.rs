@@ -1,6 +1,6 @@
 mod config;
 
-pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config};
+pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -103,5 +103,12 @@ mod tests {
             .unwrap();
         assert_eq!(config.mode, "development");
         assert_eq!(config.server.bind, "0.0.0.0:8080");
+    }
+
+    #[test]
+    fn rejects_unknown_mode() {
+        assert!(validate_mode("producton").is_err());
+        assert!(validate_mode("development").is_ok());
+        assert!(validate_mode("production").is_ok());
     }
 }

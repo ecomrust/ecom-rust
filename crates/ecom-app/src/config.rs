@@ -45,8 +45,19 @@ impl Default for Config {
 }
 
 pub fn load_config() -> Result<Config, figment::Error> {
-    Figment::from(Serialized::defaults(Config::default()))
+    let config: Config = Figment::from(Serialized::defaults(Config::default()))
         .merge(Toml::file("ecom.toml"))
         .merge(Env::prefixed("ECOM_").split("__"))
-        .extract()
+        .extract()?;
+    validate_mode(&config.mode)?;
+    Ok(config)
+}
+
+pub fn validate_mode(mode: &str) -> Result<(), figment::Error> {
+    if mode != "development" && mode != "production" {
+        return Err(figment::Error::from(format!(
+            "mode must be development or production, got {mode}"
+        )));
+    }
+    Ok(())
 }
