@@ -58,7 +58,11 @@ impl ApiError {
     }
 
     pub fn invalid_token() -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid")
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "Token is invalid",
+        )
     }
 
     pub fn access_denied() -> Self {
@@ -78,6 +82,70 @@ impl ApiError {
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "Internal error",
+        )
+    }
+
+    pub fn channel_mismatch() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "channel_mismatch",
+            "Channel does not match the API key",
+        )
+    }
+
+    pub fn channel_not_found() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "channel_not_found",
+            "Channel was not found",
+        )
+    }
+
+    pub fn channel_inactive() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "channel_inactive",
+            "Channel is inactive",
+        )
+    }
+
+    pub fn invalid_idempotency_key() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key is invalid",
+        )
+    }
+
+    pub fn idempotency_unsupported() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "idempotency_unsupported",
+            "This write cannot be deduplicated",
+        )
+    }
+
+    pub fn idempotency_reused() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency_key_reused",
+            "Idempotency-Key was reused with a different request",
+        )
+    }
+
+    pub fn idempotency_in_progress() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "idempotency_key_in_progress",
+            "Idempotency-Key is already in progress",
+        )
+    }
+
+    pub fn idempotency_unknown() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "idempotency_outcome_unknown",
+            "The previous request committed but the response was lost",
         )
     }
 }
@@ -100,6 +168,11 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if self.code == "idempotency_key_in_progress" {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
     }

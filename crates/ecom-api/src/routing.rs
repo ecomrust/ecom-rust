@@ -3,7 +3,7 @@ use crate::state::AppState;
 use axum::Router;
 use axum::extract::Request;
 use axum::middleware::Next;
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{MethodRouter, get, patch, post};
 use ecom_kernel::permissions::PermissionKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +68,14 @@ impl SurfaceRouter {
         self.route("POST", path, access, post(handler))
     }
 
+    pub fn patch<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        self.route("PATCH", path, access, patch(handler))
+    }
+
     fn route(
         mut self,
         method: &'static str,
@@ -89,13 +97,15 @@ impl SurfaceRouter {
                 state,
                 middleware::pipeline,
             ))
-            .route_layer(axum::middleware::from_fn(move |mut req: Request, next: Next| {
-                let spec = spec.clone();
-                async move {
-                    req.extensions_mut().insert(spec);
-                    next.run(req).await
-                }
-            }));
+            .route_layer(axum::middleware::from_fn(
+                move |mut req: Request, next: Next| {
+                    let spec = spec.clone();
+                    async move {
+                        req.extensions_mut().insert(spec);
+                        next.run(req).await
+                    }
+                },
+            ));
         // SurfaceRouter is the only registrar; Access is required on every call.
         self.router = self.router.route(path, method_router);
         self
