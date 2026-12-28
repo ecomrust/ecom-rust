@@ -10,7 +10,11 @@ use utoipa_axum::routes;
     info(title = "Ecom Store API", version = "0.1.0"),
     paths(
         crate::surfaces::store::store_get,
-        crate::surfaces::store::product_show
+        crate::surfaces::store::products_index,
+        crate::surfaces::store::products_filters,
+        crate::surfaces::store::product_show,
+        crate::surfaces::store::categories_index,
+        crate::surfaces::store::category_show
     )
 )]
 struct StoreApiDoc;

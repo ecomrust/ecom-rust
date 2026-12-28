@@ -1,6 +1,12 @@
 //! First-slice catalog workflows: products, variants, options, categories, and media.
 
+mod browse;
 mod sql;
+
+pub use browse::{
+    index_product, store_categories, store_category, store_products, StoreListQuery, StoreProductPage,
+    STORE_PAGE_SIZE,
+};
 
 use std::collections::HashMap;
 
@@ -633,6 +639,7 @@ pub async fn update_product(
     tx.emit("product.updated", &format!("{{\"product_id\":\"{id}\"}}"))
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    index_product(tx, id).await?;
     load_product(tx, ports, id).await
 }
 
@@ -728,6 +735,7 @@ pub async fn activate_product(
     )
     .await
     .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    index_product(tx, id).await?;
     load_product(tx, ports, id).await
 }
 
@@ -1283,6 +1291,7 @@ pub async fn create_category(
         .await
         .map_err(|_| WorkflowError::new("validation_error", "category permalink is already used"))?;
     write_category_paths(tx, id, parent_id).await?;
+    browse::publish_category_row(tx, id).await?;
     tx.emit(
         "category.created",
         &format!("{{\"category_id\":\"{id}\"}}"),

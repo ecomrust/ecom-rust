@@ -16,6 +16,7 @@ ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-kernel = { path = "../ecom-kernel" }
+ecom-platform = { path = "../domains/ecom-platform" }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
 sea-orm = { workspace = true }

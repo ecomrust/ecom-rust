@@ -1486,6 +1486,7 @@ dependencies = [
  "ecom-identity",
  "ecom-inventory",
  "ecom-kernel",
+ "ecom-platform",
  "ecom-pricing",
  "ecom-stores",
  "ecom-test-support",
@@ -1682,6 +1683,7 @@ dependencies = [
 name = "ecom-platform"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
