@@ -9,6 +9,50 @@ fn backend() -> DatabaseBackend {
     }
 }
 
+async fn column_exists(db: &TestDb, table: &str, column: &str) -> bool {
+    let sql = match test_dialect() {
+        Dialect::Postgres => format!(
+            "SELECT count(*)::bigint AS n FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = '{table}' AND column_name = '{column}'"
+        ),
+        Dialect::Sqlite => {
+            format!(
+                "SELECT count(*) AS n FROM pragma_table_info('{table}') WHERE name = '{column}'"
+            )
+        }
+    };
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(backend(), sql))
+        .await
+        .expect("column lookup")
+        .expect("column lookup row");
+    let n: i64 = row.try_get("", "n").expect("n");
+    n > 0
+}
+
+async fn index_exists(db: &TestDb, name: &str) -> bool {
+    let sql = match test_dialect() {
+        Dialect::Postgres => format!(
+            "SELECT count(*)::bigint AS n FROM pg_indexes \
+             WHERE schemaname = 'public' AND indexname = '{name}'"
+        ),
+        Dialect::Sqlite => format!(
+            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name = '{name}'"
+        ),
+    };
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(backend(), sql))
+        .await
+        .expect("index lookup")
+        .expect("index lookup row");
+    let n: i64 = row.try_get("", "n").expect("n");
+    n > 0
+}
+
 async fn table_exists(db: &TestDb, name: &str) -> bool {
     let sql = match test_dialect() {
         Dialect::Postgres => format!(
@@ -52,4 +96,21 @@ async fn migrate_commerce_creates_catalog_tables() {
             "sqlite search_documents_fts must exist"
         );
     }
+    assert!(table_exists(&db, "orders").await, "orders must exist");
+    assert!(
+        index_exists(&db, "orders_store_cart").await,
+        "orders unique cart index must exist"
+    );
+    assert!(
+        column_exists(&db, "payments", "outcome_unknown").await,
+        "payments.outcome_unknown must exist"
+    );
+    assert!(
+        column_exists(&db, "carts", "company_id").await,
+        "carts.company_id must exist"
+    );
+    assert!(
+        index_exists(&db, "carts_store_token_hash").await,
+        "carts token_hash uniqueness must remain"
+    );
 }
