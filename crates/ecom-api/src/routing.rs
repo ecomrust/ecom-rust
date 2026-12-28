@@ -1,0 +1,110 @@
+use crate::middleware::{self, Group};
+use crate::state::AppState;
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::Next;
+use axum::routing::{MethodRouter, get, post};
+use ecom_kernel::permissions::PermissionKey;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Store,
+    Admin,
+}
+
+#[derive(Clone, Debug)]
+pub enum Access {
+    Public,
+    Permission(PermissionKey),
+    Storefront,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteSpec {
+    pub surface: Surface,
+    pub group: Group,
+    pub access: Access,
+    pub method: &'static str,
+    pub path: &'static str,
+}
+
+pub struct SurfaceRouter {
+    surface: Surface,
+    group: Group,
+    state: AppState,
+    router: Router<AppState>,
+}
+
+impl SurfaceRouter {
+    pub fn new(surface: Surface, state: AppState) -> Self {
+        Self {
+            surface,
+            group: Group::Tenant,
+            state,
+            router: Router::new(),
+        }
+    }
+
+    pub fn layer_group(mut self, group: Group) -> Self {
+        self.group = group;
+        self
+    }
+
+    pub fn get<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        self.route("GET", path, access, get(handler))
+    }
+
+    pub fn post<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        self.route("POST", path, access, post(handler))
+    }
+
+    fn route(
+        mut self,
+        method: &'static str,
+        path: &'static str,
+        access: Access,
+        method_router: MethodRouter<AppState>,
+    ) -> Self {
+        let spec = RouteSpec {
+            surface: self.surface,
+            group: self.group,
+            access,
+            method,
+            path,
+        };
+        let state = self.state.clone();
+        // Pipeline is added first so the spec layer, added last, runs first.
+        let method_router = method_router
+            .route_layer(axum::middleware::from_fn_with_state(
+                state,
+                middleware::pipeline,
+            ))
+            .route_layer(axum::middleware::from_fn(move |mut req: Request, next: Next| {
+                let spec = spec.clone();
+                async move {
+                    req.extensions_mut().insert(spec);
+                    next.run(req).await
+                }
+            }));
+        // SurfaceRouter is the only registrar; Access is required on every call.
+        self.router = self.router.route(path, method_router);
+        self
+    }
+
+    pub fn merge(mut self, other: Self) -> Self {
+        self.router = self.router.merge(other.router);
+        self
+    }
+
+    pub fn finish(self) -> Router {
+        self.router.with_state(self.state)
+    }
+}
