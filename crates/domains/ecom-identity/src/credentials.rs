@@ -1,6 +1,7 @@
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
+use sea_orm::ConnectionTrait;
 use std::sync::OnceLock;
 
 const MEMORY_KIB: u32 = 19 * 1024;
@@ -39,16 +40,311 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+const MAX_FAILED_LOGINS: i32 = 5;
+
+fn invalid_credentials() -> crate::setup::IdentityError {
+    crate::setup::IdentityError::new("invalid_credentials", "invalid credentials")
+}
+
 pub async fn login(
-    _db: &ecom_kernel::Db,
-    _keys: &crate::tokens::AuthKeys,
-    _email: &str,
-    _password: &str,
+    db: &ecom_kernel::Db,
+    keys: &crate::tokens::AuthKeys,
+    email: &str,
+    password: &str,
 ) -> Result<LoginResult, crate::setup::IdentityError> {
-    Err(crate::setup::IdentityError::new(
-        "invalid_credentials",
-        "invalid credentials",
-    ))
+    let email = email.trim().to_ascii_lowercase();
+    let loaded = load_user(db, &email).await?;
+    let Some(user) = loaded else {
+        dummy_verify(password);
+        return Err(invalid_credentials());
+    };
+    let password_ok = match user.password_hash.as_deref() {
+        Some(hash) => verify_password(password, hash),
+        None => {
+            dummy_verify(password);
+            false
+        }
+    };
+    if user.locked || user.status != "active" || !password_ok {
+        if !password_ok && !user.locked {
+            record_failure(db, user.id).await?;
+        }
+        return Err(invalid_credentials());
+    }
+
+    let stores = {
+        let tx = db
+            .begin_global()
+            .await
+            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+        let stores = ecom_db::system::list_user_stores(tx.conn(), tx.dialect(), user.id)
+            .await
+            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+        tx.rollback()
+            .await
+            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+        stores
+    };
+    if stores.is_empty() {
+        return Err(invalid_credentials());
+    }
+
+    let mut tx = db
+        .begin_global()
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    lock_and_reset_user(&tx, user.id, user.credential_version).await?;
+    let session_id = uuid::Uuid::now_v7();
+    insert_login_session(&tx, session_id, user.id, user.credential_version).await?;
+    let refresh_token = crate::tokens::AuthKeys::random_token("rt_");
+    insert_login_refresh(&tx, keys, session_id, &refresh_token).await?;
+    tx.emit(
+        "session.created",
+        &format!("{{\"user_id\":\"{}\",\"session_id\":\"{session_id}\"}}", user.id),
+    )
+    .await
+    .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    let access_token = keys
+        .issue_access(
+            "admin_api",
+            user.id,
+            session_id,
+            user.credential_version,
+            300,
+        )
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    Ok(LoginResult {
+        access_token,
+        refresh_token,
+        user_id: user.id,
+        session_id,
+    })
+}
+
+struct LoadedUser {
+    id: uuid::Uuid,
+    password_hash: Option<String>,
+    status: String,
+    credential_version: i32,
+    locked: bool,
+}
+
+async fn load_user(
+    db: &ecom_kernel::Db,
+    email: &str,
+) -> Result<Option<LoadedUser>, crate::setup::IdentityError> {
+    let tx = db
+        .begin_global()
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id::text AS id, password_hash, status, credential_version, \
+             (locked_until IS NOT NULL AND locked_until > now()) AS locked \
+             FROM users WHERE email = $1 AND deleted_at IS NULL"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT id, password_hash, status, credential_version, \
+             CASE WHEN locked_until IS NOT NULL AND locked_until > datetime('now') THEN 1 ELSE 0 END AS locked \
+             FROM users WHERE email = ? AND deleted_at IS NULL"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            crate::sql::backend(tx.dialect()),
+            sql,
+            [email.to_string().into()],
+        ))
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    tx.rollback()
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let locked = match tx_locked(&row) {
+        Ok(v) => v,
+        Err(e) => return Err(crate::setup::IdentityError::new("internal_error", e)),
+    };
+    Ok(Some(LoadedUser {
+        id: crate::sql::parse_uuid(db.pool().dialect(), &row, "id")
+            .map_err(|e| crate::setup::IdentityError::new("internal_error", e))?,
+        password_hash: row.try_get("", "password_hash").ok(),
+        status: row
+            .try_get("", "status")
+            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?,
+        credential_version: row
+            .try_get("", "credential_version")
+            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?,
+        locked,
+    }))
+}
+
+fn tx_locked(row: &sea_orm::QueryResult) -> Result<bool, String> {
+    if let Ok(v) = row.try_get::<bool>("", "locked") {
+        return Ok(v);
+    }
+    let n: i32 = row.try_get("", "locked").map_err(|e| e.to_string())?;
+    Ok(n != 0)
+}
+
+async fn record_failure(
+    db: &ecom_kernel::Db,
+    user_id: uuid::Uuid,
+) -> Result<(), crate::setup::IdentityError> {
+    let tx = db
+        .begin_global()
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE users SET failed_attempts = failed_attempts + 1, \
+             locked_until = CASE WHEN failed_attempts + 1 >= $2 THEN now() + interval '30 minutes' ELSE locked_until END, \
+             updated_at = now() WHERE id = $1::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE users SET failed_attempts = failed_attempts + 1, \
+             locked_until = CASE WHEN failed_attempts + 1 >= ? THEN datetime('now', '+30 minutes') ELSE locked_until END, \
+             updated_at = datetime('now') WHERE id = ?"
+        }
+    };
+    let values = match tx.dialect() {
+        ecom_db::Dialect::Postgres => vec![
+            crate::sql::uuid_val(tx.dialect(), user_id),
+            MAX_FAILED_LOGINS.into(),
+        ],
+        ecom_db::Dialect::Sqlite => vec![
+            MAX_FAILED_LOGINS.into(),
+            crate::sql::uuid_val(tx.dialect(), user_id),
+        ],
+    };
+    tx.conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::sql::backend(tx.dialect()),
+            sql,
+            values,
+        ))
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    Ok(())
+}
+
+async fn lock_and_reset_user(
+    tx: &ecom_kernel::GlobalTx,
+    user_id: uuid::Uuid,
+    credential_version: i32,
+) -> Result<(), crate::setup::IdentityError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT credential_version FROM users WHERE id = $1::uuid FOR UPDATE"
+        }
+        ecom_db::Dialect::Sqlite => "SELECT credential_version FROM users WHERE id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            crate::sql::backend(tx.dialect()),
+            sql,
+            [crate::sql::uuid_val(tx.dialect(), user_id)],
+        ))
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?
+        .ok_or_else(invalid_credentials)?;
+    let current: i32 = row
+        .try_get("", "credential_version")
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    if current != credential_version {
+        return Err(invalid_credentials());
+    }
+    let reset = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE users SET failed_attempts = 0, locked_until = NULL, updated_at = now() WHERE id = $1::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE users SET failed_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::sql::backend(tx.dialect()),
+            reset,
+            [crate::sql::uuid_val(tx.dialect(), user_id)],
+        ))
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    Ok(())
+}
+
+async fn insert_login_session(
+    tx: &ecom_kernel::GlobalTx,
+    session_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+    credential_version: i32,
+) -> Result<(), crate::setup::IdentityError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'admin', 'password', $3, 'body', now(), now() + interval '30 days', now(), now())"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
+             VALUES (?, ?, 'admin', 'password', ?, 'body', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::sql::backend(tx.dialect()),
+            sql,
+            [
+                crate::sql::uuid_val(tx.dialect(), session_id),
+                crate::sql::uuid_val(tx.dialect(), user_id),
+                credential_version.into(),
+            ],
+        ))
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    Ok(())
+}
+
+async fn insert_login_refresh(
+    tx: &ecom_kernel::GlobalTx,
+    keys: &crate::tokens::AuthKeys,
+    session_id: uuid::Uuid,
+    refresh: &str,
+) -> Result<(), crate::setup::IdentityError> {
+    let id = uuid::Uuid::now_v7();
+    let digest = keys.digest(refresh);
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "INSERT INTO refresh_tokens (id, session_id, token_digest, expires_at, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3, now() + interval '14 days', now(), now())"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "INSERT INTO refresh_tokens (id, session_id, token_digest, expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, datetime('now', '+14 days'), datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::sql::backend(tx.dialect()),
+            sql,
+            [
+                crate::sql::uuid_val(tx.dialect(), id),
+                crate::sql::uuid_val(tx.dialect(), session_id),
+                digest.into(),
+            ],
+        ))
+        .await
+        .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
+    Ok(())
 }
 
 #[derive(Debug)]
