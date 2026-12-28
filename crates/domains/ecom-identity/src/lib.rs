@@ -1,9 +1,11 @@
 pub mod access;
+pub mod api_keys;
 pub mod credentials;
 pub mod setup;
 pub mod sql;
 pub mod tokens;
 
-pub use credentials::{dummy_verify, hash_password, login, verify_password, LoginResult};
-pub use setup::{consume_setup, issue_setup_token, IdentityError, SetupInput, SetupResult};
+pub use api_keys::{CreatedApiKey, create as create_secret_key};
+pub use credentials::{LoginResult, dummy_verify, hash_password, login, verify_password};
+pub use setup::{IdentityError, SetupInput, SetupResult, consume_setup, issue_setup_token};
 pub use tokens::{AccessClaims, AuthKeys};
