@@ -3,12 +3,42 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 5] = [
+const TENANT_TABLES: [&str; 35] = [
     "channels",
     "markets",
     "outbox_events",
     "carts",
     "idempotency_keys",
+    "files",
+    "products",
+    "variants",
+    "option_types",
+    "option_values",
+    "product_option_types",
+    "variant_option_values",
+    "categories",
+    "category_paths",
+    "product_categories",
+    "media_items",
+    "variant_media_items",
+    "slug_histories",
+    "product_publications",
+    "category_publications",
+    "search_documents",
+    "prices",
+    "stock_locations",
+    "stock_levels",
+    "customers",
+    "addresses",
+    "delivery_methods",
+    "orders",
+    "line_items",
+    "stock_reservations",
+    "payment_methods",
+    "payments",
+    "customer_credentials",
+    "customer_sessions",
+    "number_sequences",
 ];
 
 fn require_postgres_isolation() {
@@ -115,7 +145,185 @@ async fn seed_store_rows(db: &TestDb, store_id: Uuid, tag: &str) {
     .await
     .expect("insert idempotency key");
 
+    seed_commerce_rows(&txn, store_id, channel_id, market_id, tag).await;
+
     txn.commit().await.expect("commit seed");
+}
+
+async fn seed_commerce_rows(
+    txn: &impl ConnectionTrait,
+    store_id: Uuid,
+    channel_id: Uuid,
+    market_id: Uuid,
+    tag: &str,
+) {
+    let product_id = Uuid::now_v7();
+    let variant_id = Uuid::now_v7();
+    let option_type_id = Uuid::now_v7();
+    let option_value_id = Uuid::now_v7();
+    let category_id = Uuid::now_v7();
+    let file_id = Uuid::now_v7();
+    let media_id = Uuid::now_v7();
+    let location_id = Uuid::now_v7();
+    let level_id = Uuid::now_v7();
+    let customer_id = Uuid::now_v7();
+    let address_id = Uuid::now_v7();
+    let method_id = Uuid::now_v7();
+    let cart_id = Uuid::now_v7();
+    let order_id = Uuid::now_v7();
+    let line_id = Uuid::now_v7();
+    let payment_method_id = Uuid::now_v7();
+    let store = store_id.to_string();
+
+    let inserts = [
+        format!(
+            "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
+             byte_size, status, created_at, updated_at) \
+             VALUES ('{file_id}'::uuid, '{store}'::uuid, 'public', '{tag}/file', 'a.jpg', \
+             'image/jpeg', 12, 'ready', now(), now())"
+        ),
+        format!(
+            "INSERT INTO products (id, store_id, name, slug, status, created_at, updated_at) \
+             VALUES ('{product_id}'::uuid, '{store}'::uuid, 'Tee {tag}', 'tee-{tag}', 'active', now(), now())"
+        ),
+        format!(
+            "INSERT INTO variants (id, store_id, product_id, sku, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{product_id}'::uuid, 'SKU-{tag}', now(), now())"
+        ),
+        format!(
+            "INSERT INTO option_types (id, store_id, name, label, created_at, updated_at) \
+             VALUES ('{option_type_id}'::uuid, '{store}'::uuid, 'size-{tag}', 'Size', now(), now())"
+        ),
+        format!(
+            "INSERT INTO option_values (id, store_id, option_type_id, name, label, created_at, updated_at) \
+             VALUES ('{option_value_id}'::uuid, '{store}'::uuid, '{option_type_id}'::uuid, 'm', 'M', now(), now())"
+        ),
+        format!(
+            "INSERT INTO product_option_types (id, store_id, product_id, option_type_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{product_id}'::uuid, '{option_type_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO variant_option_values (id, store_id, variant_id, option_type_id, option_value_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, '{option_type_id}'::uuid, '{option_value_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO categories (id, store_id, name, pretty_name, permalink, created_at, updated_at) \
+             VALUES ('{category_id}'::uuid, '{store}'::uuid, 'Shirts', 'Shirts', 'shirts-{tag}', now(), now())"
+        ),
+        format!(
+            "INSERT INTO category_paths (id, store_id, ancestor_id, descendant_id, distance, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{category_id}'::uuid, '{category_id}'::uuid, 0, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO product_categories (id, store_id, product_id, category_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{product_id}'::uuid, '{category_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO media_items (id, store_id, product_id, file_id, alt, created_at, updated_at) \
+             VALUES ('{media_id}'::uuid, '{store}'::uuid, '{product_id}'::uuid, '{file_id}'::uuid, 'front', now(), now())"
+        ),
+        format!(
+            "INSERT INTO variant_media_items (id, store_id, variant_id, media_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, '{media_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO slug_histories (id, store_id, resource_type, resource_id, slug, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, 'product', '{product_id}'::uuid, 'old-{tag}', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO product_publications (id, store_id, product_id, channel_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{product_id}'::uuid, '{channel_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO category_publications (id, store_id, category_id, channel_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{category_id}'::uuid, '{channel_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO search_documents (id, store_id, product_id, locale, title, body, version, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{product_id}'::uuid, 'en', 'Tee', 'cotton', 1, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO prices (id, store_id, variant_id, currency, amount, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, 'USD', 10.0000, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO stock_locations (id, store_id, name, is_default, created_at, updated_at) \
+             VALUES ('{location_id}'::uuid, '{store}'::uuid, 'Default {tag}', true, now(), now())"
+        ),
+        format!(
+            "INSERT INTO stock_levels (id, store_id, stock_location_id, variant_id, count_on_hand, created_at, updated_at) \
+             VALUES ('{level_id}'::uuid, '{store}'::uuid, '{location_id}'::uuid, '{variant_id}'::uuid, 3, now(), now())"
+        ),
+        format!(
+            "INSERT INTO customers (id, store_id, email, created_at, updated_at) \
+             VALUES ('{customer_id}'::uuid, '{store}'::uuid, '{tag}@example.test', now(), now())"
+        ),
+        format!(
+            "INSERT INTO addresses (id, store_id, owner_type, customer_id, city, country_code, created_at, updated_at) \
+             VALUES ('{address_id}'::uuid, '{store}'::uuid, 'customer', '{customer_id}'::uuid, 'Austin', 'US', now(), now())"
+        ),
+        format!(
+            "INSERT INTO delivery_methods (id, store_id, name, is_default, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, 'Standard', true, now(), now())"
+        ),
+        format!(
+            "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, created_at, updated_at) \
+             VALUES ('{cart_id}'::uuid, '{store}'::uuid, '{channel_id}'::uuid, '{market_id}'::uuid, decode('{tag}{tag}99', 'hex'), now(), now())"
+        ),
+        format!(
+            "INSERT INTO orders (id, store_id, channel_id, market_id, token_hash, currency, number, cart_id, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{channel_id}'::uuid, '{market_id}'::uuid, decode('{tag}{tag}88', 'hex'), 'USD', 'R{tag}', '{cart_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, name, match_key, created_at, updated_at) \
+             VALUES ('{line_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{variant_id}'::uuid, '{product_id}'::uuid, 1, 'USD', 10.0000, 'Tee', decode('cc', 'hex'), now(), now())"
+        ),
+        format!(
+            "INSERT INTO stock_reservations (id, store_id, stock_level_id, line_item_id, cart_id, quantity, expires_at, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{level_id}'::uuid, '{line_id}'::uuid, '{cart_id}'::uuid, 1, now() + interval '1 hour', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO payment_methods (id, store_id, name, provider, created_at, updated_at) \
+             VALUES ('{payment_method_id}'::uuid, '{store}'::uuid, 'Offline', 'payment:offline', now(), now())"
+        ),
+        format!(
+            "INSERT INTO payments (id, store_id, cart_id, payment_method_id, amount, currency, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{payment_method_id}'::uuid, 10.0000, 'USD', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO customer_credentials (id, store_id, customer_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO customer_sessions (id, store_id, customer_id, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, 1, 'cookie', now(), now() + interval '1 day', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO number_sequences (id, store_id, key, value, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, 'order', 1001, now(), now())",
+            Uuid::now_v7()
+        ),
+    ];
+
+    for sql in inserts {
+        txn.execute_raw(Statement::from_string(DatabaseBackend::Postgres, sql.clone()))
+            .await
+            .unwrap_or_else(|err| panic!("seed commerce row failed: {err}\n{sql}"));
+    }
 }
 
 #[tokio::test]
@@ -213,4 +421,32 @@ async fn cross_store_raw_sql_returns_zero() {
     }
 
     txn.commit().await.expect("commit isolation");
+}
+
+#[tokio::test]
+async fn force_rls_on_products_and_payments() {
+    require_postgres_isolation();
+    let db = TestDb::new().await;
+    for table in ["products", "payments"] {
+        let row = db
+            .db()
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT c.relrowsecurity, c.relforcerowsecurity \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'public' AND c.relname = $1",
+                [table.into()],
+            ))
+            .await
+            .expect("catalog query")
+            .unwrap_or_else(|| panic!("{table} table exists"));
+        let enabled: bool = row.try_get("", "relrowsecurity").expect("relrowsecurity");
+        let forced: bool = row
+            .try_get("", "relforcerowsecurity")
+            .expect("relforcerowsecurity");
+        assert!(enabled, "{table} must ENABLE ROW LEVEL SECURITY");
+        assert!(forced, "{table} must FORCE ROW LEVEL SECURITY");
+    }
 }

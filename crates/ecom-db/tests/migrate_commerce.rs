@@ -113,4 +113,26 @@ async fn migrate_commerce_creates_catalog_tables() {
         index_exists(&db, "carts_store_token_hash").await,
         "carts token_hash uniqueness must remain"
     );
+    if test_dialect() == Dialect::Postgres {
+        for table in ["products", "payments"] {
+            let row = db
+                .db()
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT c.relforcerowsecurity \
+                     FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = 'public' AND c.relname = $1",
+                    [table.into()],
+                ))
+                .await
+                .expect("rls catalog")
+                .unwrap_or_else(|| panic!("{table} exists"));
+            let forced: bool = row
+                .try_get("", "relforcerowsecurity")
+                .expect("relforcerowsecurity");
+            assert!(forced, "{table} must FORCE ROW LEVEL SECURITY");
+        }
+    }
 }
