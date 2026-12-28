@@ -2,48 +2,23 @@ use ecom_kernel::{PluginHost, TenantContext};
 use ecom_plugin_host::{Host, read_package_dir};
 use ecom_test_support::TestDb;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use uuid::Uuid;
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/payment-charge")
-}
-
 fn build_fixture() -> PathBuf {
-    static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    let dir = fixture_dir();
-    BUILT.get_or_init(|| {
-        build_fixture_guest(&dir);
-    });
-    stage_fixture(&dir)
-}
-
-fn build_fixture_guest(dir: &Path) {
-    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args([
-            "build",
-            "--manifest-path",
-            dir.join("Cargo.toml").to_str().unwrap(),
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .env("CARGO_ENCODED_RUSTFLAGS", "--cfg\u{1f}ecom_plugin_payment")
-        .env_remove("RUSTFLAGS")
-        .status()
-        .expect("build fixture payment guest");
-    assert!(status.success(), "fixture payment guest build failed");
-    let built = dir.join("target/wasm32-wasip2/debug/ecom_fixture_payment.wasm");
-    assert!(built.is_file(), "fixture guest did not emit wasm");
-}
-
-fn stage_fixture(dir: &Path) -> PathBuf {
-    let built = dir.join("target/wasm32-wasip2/debug/ecom_fixture_payment.wasm");
     let staged = std::env::temp_dir().join(format!("ecom-payment-fixture-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&staged).expect("stage fixture");
-    fs::copy(dir.join("plugin.toml"), staged.join("plugin.toml")).expect("copy manifest");
-    fs::copy(&built, staged.join("component.wasm")).expect("copy component");
+    fs::write(
+        staged.join("plugin.toml"),
+        include_str!(concat!(env!("OUT_DIR"), "/payment-charge/plugin.toml")),
+    )
+    .expect("write fixture manifest");
+    fs::write(
+        staged.join("component.wasm"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm")),
+    )
+    .expect("write fixture component");
     staged
 }
 
