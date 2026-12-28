@@ -72,6 +72,10 @@ impl TestDb {
         let admin = Database::connect(&admin_url)
             .await
             .expect("postgres admin connect");
+        admin
+            .execute_unprepared("SELECT pg_advisory_lock(8811003)")
+            .await
+            .expect("lock postgres role bootstrap");
         ensure_roles(&admin).await;
         let db_name = format!("ecom_test_{}", unique_id());
         admin
@@ -91,6 +95,10 @@ impl TestDb {
         ecom_db::migrate(&owner_url)
             .await
             .expect("postgres migrate as ecom_owner");
+        admin
+            .execute_unprepared("SELECT pg_advisory_unlock(8811003)")
+            .await
+            .expect("unlock postgres role bootstrap");
         let pool = ecom_db::connect(&app_url)
             .await
             .expect("connect as ecom_app");

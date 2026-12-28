@@ -57,6 +57,7 @@ pub async fn migrate(url: &str) -> Result<(), DbError> {
     let pool = connect(url).await?;
     if pool.dialect == Dialect::Postgres {
         require_owner(&pool.conn).await?;
+        require_system_membership(&pool.conn).await?;
         advisory_lock(&pool.conn).await?;
     }
     crate::migrations::Migrator::up(&pool.conn, None).await?;
@@ -96,6 +97,29 @@ pub async fn assert_app_role(pool: &Pool) -> Result<(), DbError> {
         return Err(DbError(format!(
             "application must connect as ecom_app without BYPASSRLS; refused role {role}"
         )));
+    }
+    Ok(())
+}
+
+async fn require_system_membership(conn: &DatabaseConnection) -> Result<(), DbError> {
+    let row = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_catalog.pg_has_role(current_user, oid, 'MEMBER') AS is_member \
+             FROM pg_catalog.pg_roles WHERE rolname = 'ecom_system'",
+        ))
+        .await?
+        .ok_or_else(|| {
+            DbError(
+                "ecom migrate needs role ecom_system; create it and GRANT ecom_system TO ecom_owner as a superuser"
+                    .into(),
+            )
+        })?;
+    let is_member: bool = row.try_get("", "is_member")?;
+    if !is_member {
+        return Err(DbError(
+            "ecom migrate needs GRANT ecom_system TO ecom_owner as a superuser".into(),
+        ));
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ cargo run -p ecom -- --help
 
 ## Migrate
 
-Create PostgreSQL roles `ecom_owner`, `ecom_app` (`NOSUPERUSER NOBYPASSRLS`), and `ecom_system` (`NOLOGIN BYPASSRLS`). `ecom migrate` uses `ECOM_DATABASE__MIGRATION_URL` as `ecom_owner`. The server uses `ECOM_DATABASE__URL` as `ecom_app`. Production refuses a SQLite URL.
+Create PostgreSQL roles `ecom_owner`, `ecom_app` (`NOSUPERUSER NOBYPASSRLS`), and `ecom_system` (`NOLOGIN BYPASSRLS`). As a superuser, `GRANT ecom_system TO ecom_owner` so migrate can set `claim_outbox` owner to `ecom_system`. `ecom migrate` uses `ECOM_DATABASE__MIGRATION_URL` as `ecom_owner`. The server uses `ECOM_DATABASE__URL` as `ecom_app`. Production refuses a SQLite URL.
 
 PostgreSQL 18:
 
