@@ -1,3 +1,7 @@
+mod catalog;
+
+pub use catalog::*;
+
 use crate::error::ApiError;
 use crate::state::AppState;
 use axum::Json;

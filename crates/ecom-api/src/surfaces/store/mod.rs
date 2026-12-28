@@ -101,6 +101,56 @@ pub async fn cart_create(
     Ok((StatusCode::CREATED, Json(CartCreated { id, token })))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/store/products/{id_or_slug}",
+    responses((status = 200, description = "Published product")),
+    tag = "store"
+)]
+pub async fn product_show(
+    State(state): State<crate::state::AppState>,
+    Path(id_or_slug): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = req
+        .extensions()
+        .get::<crate::middleware::RequestAuth>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    let locale = req
+        .extensions()
+        .get::<LocaleContext>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, "storefront");
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let product = ecom_catalog::store_product(&tx, &state.kernel.ports, locale.channel_id, &id_or_slug)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    let price = product
+        .variants
+        .iter()
+        .find_map(|variant| variant.price.clone());
+    Ok(Json(serde_json::json!({
+        "id": product.id,
+        "name": product.name,
+        "slug": product.slug,
+        "description": product.description,
+        "purchasable": product.purchasable,
+        "default_variant_id": product.default_variant_id,
+        "price": price.map(|price| serde_json::json!({
+            "amount": price.amount,
+            "currency": price.currency,
+        })),
+    })))
+}
+
 pub async fn cart_touch(
     Path(id): Path<String>,
     req: axum::extract::Request,

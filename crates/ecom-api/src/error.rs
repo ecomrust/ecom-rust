@@ -77,6 +77,31 @@ impl ApiError {
         )
     }
 
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "Resource was not found")
+    }
+
+    pub fn validation() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "Request is invalid",
+        )
+    }
+
+    pub fn slug_taken() -> Self {
+        Self::new(StatusCode::CONFLICT, "slug_taken", "Slug is already used")
+    }
+
+    pub fn from_workflow(err: ecom_kernel::ports::dto::WorkflowError) -> Self {
+        match err.code {
+            "not_found" => Self::not_found(),
+            "slug_taken" => Self::slug_taken(),
+            "sku_taken" | "validation_error" | "unsupported_file_type" => Self::validation(),
+            _ => Self::internal(),
+        }
+    }
+
     pub fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

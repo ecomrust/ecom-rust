@@ -1,4 +1,5 @@
 pub mod context;
+pub mod files;
 pub mod permissions;
 pub mod plugins;
 pub mod ports;

@@ -1481,9 +1481,12 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
  "axum",
+ "ecom-catalog",
  "ecom-db",
  "ecom-identity",
+ "ecom-inventory",
  "ecom-kernel",
+ "ecom-pricing",
  "ecom-stores",
  "ecom-test-support",
  "http-body-util",
@@ -1505,11 +1508,15 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ecom-api",
+ "ecom-catalog",
  "ecom-db",
  "ecom-identity",
+ "ecom-inventory",
  "ecom-jobs",
  "ecom-kernel",
  "ecom-plugin-host",
+ "ecom-pricing",
+ "ecom-stores",
  "figment",
  "serde",
  "tokio",
@@ -1519,6 +1526,7 @@ dependencies = [
 name = "ecom-catalog"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
@@ -1580,6 +1588,7 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "ecom-db",
+ "ecom-inventory",
  "ecom-kernel",
  "ecom-stores",
  "ecom-test-support",
@@ -1600,6 +1609,7 @@ dependencies = [
 name = "ecom-inventory"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
@@ -1711,9 +1721,11 @@ dependencies = [
 name = "ecom-pricing"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
+ "rust_decimal",
  "sea-orm",
  "serde_json",
  "uuid",
@@ -1723,6 +1735,7 @@ dependencies = [
 name = "ecom-stores"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
