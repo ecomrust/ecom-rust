@@ -17,5 +17,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 ecom-test-support = { path = "../ecom-test-support" }
 sea-orm = { workspace = true }
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls"] }
 tokio = { workspace = true }
 uuid = { workspace = true }

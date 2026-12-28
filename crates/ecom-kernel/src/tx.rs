@@ -75,6 +75,12 @@ impl Tx {
         self.inner.rollback().await
     }
 
+    /// Insert an outbox row in this transaction. The RED stub does not persist yet.
+    pub async fn emit(&mut self, name: &str, payload: &str) -> Result<Uuid, DbError> {
+        let _ = (name, payload);
+        Ok(Uuid::nil())
+    }
+
     /// Count channels for this tenant. Always filters `store_id` even with RLS.
     pub async fn count_channels(&self) -> Result<i64, DbError> {
         let store_id = self.store_id();

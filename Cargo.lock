@@ -1403,6 +1403,7 @@ dependencies = [
  "ecom-db",
  "ecom-test-support",
  "sea-orm",
+ "sqlx",
  "tokio",
  "uuid",
 ]
