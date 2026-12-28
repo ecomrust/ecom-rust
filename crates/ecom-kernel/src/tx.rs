@@ -28,6 +28,7 @@ impl Db {
             inner,
             ctx: ctx.clone(),
             read_only: false,
+            emitted: false,
         })
     }
 
@@ -40,6 +41,7 @@ impl Db {
             inner,
             ctx: ctx.clone(),
             read_only: true,
+            emitted: false,
         })
     }
 }
@@ -48,6 +50,7 @@ pub struct Tx {
     inner: DbTx,
     ctx: TenantContext,
     read_only: bool,
+    emitted: bool,
 }
 
 impl Tx {
@@ -68,6 +71,13 @@ impl Tx {
     }
 
     pub async fn commit(self) -> Result<(), DbError> {
+        if self.emitted && self.inner.dialect() == ecom_db::Dialect::Postgres {
+            self.inner
+                .conn()
+                .execute_unprepared("NOTIFY ecom_outbox")
+                .await
+                .map_err(|e| DbError(e.to_string()))?;
+        }
         self.inner.commit().await
     }
 
@@ -75,10 +85,59 @@ impl Tx {
         self.inner.rollback().await
     }
 
-    /// Insert an outbox row in this transaction. The RED stub does not persist yet.
+    /// Insert an outbox event in the caller transaction.
     pub async fn emit(&mut self, name: &str, payload: &str) -> Result<Uuid, DbError> {
-        let _ = (name, payload);
-        Ok(Uuid::nil())
+        if self.read_only {
+            return Err(DbError("cannot emit on a read-only transaction".into()));
+        }
+        let id = Uuid::now_v7();
+        let store_id = self.store_id();
+        let actor = format!(
+            "{{\"kind\":\"system\",\"source\":\"{}\"}}",
+            self.ctx.actor().replace('"', "")
+        );
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                self.inner
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "INSERT INTO outbox_events \
+                         (id, store_id, kind, name, version, payload, actor, context, status, attempts, available_at) \
+                         VALUES ($1::uuid, $2::uuid, 'event', $3, 1, $4::jsonb, $5::jsonb, '{}'::jsonb, 'pending', 0, now())",
+                        [
+                            id.to_string().into(),
+                            store_id.to_string().into(),
+                            name.to_string().into(),
+                            payload.to_string().into(),
+                            actor.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+            }
+            ecom_db::Dialect::Sqlite => {
+                self.inner
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO outbox_events \
+                         (id, store_id, kind, name, version, payload, actor, context, status, attempts, available_at) \
+                         VALUES (?, ?, 'event', ?, 1, ?, ?, '{}', 'pending', 0, datetime('now'))",
+                        [
+                            id.as_bytes().to_vec().into(),
+                            store_id.as_bytes().to_vec().into(),
+                            name.to_string().into(),
+                            payload.to_string().into(),
+                            actor.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+            }
+        }
+        self.emitted = true;
+        Ok(id)
     }
 
     /// Count channels for this tenant. Always filters `store_id` even with RLS.
