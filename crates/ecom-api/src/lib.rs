@@ -41,11 +41,20 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::category_show,
         )
+        .post("/auth/register", Access::Storefront, surfaces::store::auth_register)
+        .post("/auth/login", Access::Storefront, surfaces::store::auth_login)
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
-        .patch(
-            "/carts/{id}",
-            Access::Storefront,
-            surfaces::store::cart_touch,
+        .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
+        .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)
+        .post(
+            "/carts/{id}/items",
+            Access::Purchase,
+            surfaces::store::cart_add_item,
+        )
+        .post(
+            "/carts/{id}/associate",
+            Access::Customer,
+            surfaces::store::cart_associate,
         )
         .finish();
     let admin = SurfaceRouter::new(Surface::Admin, state)

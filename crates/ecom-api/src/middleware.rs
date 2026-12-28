@@ -23,6 +23,8 @@ pub struct PluginSnapshot;
 pub struct RequestAuth {
     pub store_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub cart_token: Option<String>,
     #[allow(dead_code)]
     pub api_key_id: Option<Uuid>,
     pub permissions: PermissionSet,
@@ -61,7 +63,8 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     }
     authorize(&spec, &auth)?;
 
-    let mutating = matches!(spec.method, "POST" | "PUT" | "PATCH" | "DELETE");
+    let mutating = matches!(spec.method, "POST" | "PUT" | "PATCH" | "DELETE")
+        && !(spec.surface == Surface::Store && spec.path.starts_with("/auth/"));
     let idem_key = req
         .headers()
         .get("idempotency-key")
@@ -124,6 +127,8 @@ async fn authenticate(
         return Ok(RequestAuth {
             store_id: None,
             user_id: None,
+            customer_id: None,
+            cart_token: None,
             api_key_id: None,
             permissions: PermissionSet::new(),
         });
@@ -161,9 +166,22 @@ async fn authenticate_store(
     if !kind_ok {
         return Err(ApiError::invalid_api_key());
     }
+    let mut customer_id = None;
+    if let Some(token) = bearer(headers).filter(|token| !token.starts_with("pk_")) {
+        let claims = state
+            .keys
+            .verify_access(&token, "store_api")
+            .map_err(|_| ApiError::invalid_token())?;
+        ecom_identity::session_live(&state.db, store_id, claims.sub, claims.sid, claims.cv)
+            .await
+            .map_err(|_| ApiError::invalid_token())?;
+        customer_id = Some(claims.sub);
+    }
     Ok(RequestAuth {
         store_id: Some(store_id),
         user_id: None,
+        customer_id,
+        cart_token: crate::idempotency::cart_token(headers),
         api_key_id: Some(api_key_id),
         permissions: PermissionSet::new(),
     })
@@ -185,6 +203,8 @@ async fn authenticate_admin(
     Ok(RequestAuth {
         store_id: None,
         user_id: Some(claims.sub),
+        customer_id: None,
+        cart_token: None,
         api_key_id: None,
         permissions: PermissionSet::new(),
     })
@@ -216,6 +236,8 @@ async fn authenticate_admin_secret(state: &AppState, token: &str) -> Result<Requ
     Ok(RequestAuth {
         store_id: Some(store_id),
         user_id: None,
+        customer_id: None,
+        cart_token: None,
         api_key_id: Some(api_key_id),
         permissions: PermissionSet::new(),
     })
@@ -600,6 +622,20 @@ fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
     match &spec.access {
         Access::Public => Ok(()),
         Access::Storefront => {
+            if auth.store_id.is_some() {
+                Ok(())
+            } else {
+                Err(ApiError::authentication_required())
+            }
+        }
+        Access::Customer => {
+            if auth.customer_id.is_some() {
+                Ok(())
+            } else {
+                Err(ApiError::authentication_required())
+            }
+        }
+        Access::Purchase => {
             if auth.store_id.is_some() {
                 Ok(())
             } else {

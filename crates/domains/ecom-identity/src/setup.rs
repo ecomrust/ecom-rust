@@ -187,6 +187,7 @@ pub async fn consume_setup(
     ecom_inventory::ensure_default_location(&mut tx)
         .await
         .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    seed_checkout_defaults(&tx).await?;
 
     let role_id = Uuid::now_v7();
     seed_admin_role(&tx, role_id).await?;
@@ -284,6 +285,54 @@ async fn insert_user(
                 password_hash.to_string().into(),
                 first_name.to_string().into(),
                 last_name.to_string().into(),
+            ],
+        ))
+        .await
+        .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    Ok(())
+}
+
+async fn seed_checkout_defaults(tx: &ecom_kernel::Tx) -> Result<(), IdentityError> {
+    let delivery_id = Uuid::now_v7();
+    let delivery = match tx.dialect() {
+        Dialect::Postgres => {
+            "INSERT INTO delivery_methods (id, store_id, name, code, active, storefront_visible, is_default, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'Standard', 'standard', TRUE, TRUE, TRUE, '{}'::jsonb, now(), now())"
+        }
+        Dialect::Sqlite => {
+            "INSERT INTO delivery_methods (id, store_id, name, code, active, storefront_visible, is_default, metadata, created_at, updated_at) \
+             VALUES (?, ?, 'Standard', 'standard', 1, 1, 1, '{}', datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            delivery,
+            [
+                uuid_val(tx.dialect(), delivery_id),
+                uuid_val(tx.dialect(), tx.store_id()),
+            ],
+        ))
+        .await
+        .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    let payment_id = Uuid::now_v7();
+    let payment = match tx.dialect() {
+        Dialect::Postgres => {
+            "INSERT INTO payment_methods (id, store_id, name, provider, provider_config, active, storefront_visible, position, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'Offline', 'ecom.payments', '{}'::jsonb, TRUE, TRUE, 0, '{}'::jsonb, now(), now())"
+        }
+        Dialect::Sqlite => {
+            "INSERT INTO payment_methods (id, store_id, name, provider, provider_config, active, storefront_visible, position, metadata, created_at, updated_at) \
+             VALUES (?, ?, 'Offline', 'ecom.payments', '{}', 1, 1, 0, '{}', datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            payment,
+            [
+                uuid_val(tx.dialect(), payment_id),
+                uuid_val(tx.dialect(), tx.store_id()),
             ],
         ))
         .await

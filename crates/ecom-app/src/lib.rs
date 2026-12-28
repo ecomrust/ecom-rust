@@ -82,6 +82,8 @@ pub fn commerce_ports(db: ecom_kernel::Db) -> ecom_kernel::Ports {
     ports.catalog_domain = std::sync::Arc::new(ecom_catalog::Catalog);
     ports.inventory = std::sync::Arc::new(ecom_inventory::Inventory::new(db.clone()));
     ports.pricing = std::sync::Arc::new(ecom_pricing::Pricing);
+    ports.cart = std::sync::Arc::new(ecom_checkout::Checkout);
+    ports.customer = std::sync::Arc::new(ecom_customers::Customers);
     ports.file = std::sync::Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
     ports.search = std::sync::Arc::new(ecom_platform::DatabaseSearch::new(db));
     ports

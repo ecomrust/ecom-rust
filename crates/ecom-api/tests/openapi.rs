@@ -69,6 +69,12 @@ async fn openapi_reports_3_1() {
         "/api/v1/store/products/filters",
         "/api/v1/store/categories",
         "/api/v1/store/categories/{id_or_permalink}",
+        "/api/v1/store/carts",
+        "/api/v1/store/carts/{id}",
+        "/api/v1/store/carts/{id}/items",
+        "/api/v1/store/carts/{id}/associate",
+        "/api/v1/store/auth/register",
+        "/api/v1/store/auth/login",
     ] {
         assert!(json["paths"][path].is_object(), "missing {path} in {json}");
     }

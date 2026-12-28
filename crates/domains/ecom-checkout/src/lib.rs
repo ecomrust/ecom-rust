@@ -1,4 +1,1069 @@
-/// Crate identity for workspace wiring. Workflows land in later plans.
+//! Guest and customer carts, HMAC tokens, requirements, and checkout reserve.
+
+mod sql;
+mod token;
+
+use std::str::FromStr;
+
+use ecom_db::{DbDecimal, Dialect};
+use ecom_kernel::ports::dto::{PurchaseView, Requirement, StockLine, WorkflowError};
+use ecom_kernel::ports::{CartPort, Ports};
+use ecom_kernel::Tx;
+use rand::RngCore;
+use rust_decimal::Decimal;
+use sea_orm::{ConnectionTrait, Statement};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
+
+pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
+
 pub fn name() -> &'static str {
     "ecom-checkout"
+}
+
+#[derive(Clone, Debug)]
+pub struct CreatedCart {
+    pub id: Uuid,
+    pub token: String,
+    pub cart: CartBody,
+}
+
+#[derive(Clone, Debug)]
+pub struct CartBody {
+    pub id: Uuid,
+    pub email: Option<String>,
+    pub currency: String,
+    pub item_total: String,
+    pub delivery_total: String,
+    pub total: String,
+    pub total_quantity: i32,
+    pub delivery_method_id: Option<Uuid>,
+    pub ship_address_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub current_step: String,
+    pub completed_steps: Vec<String>,
+    pub requirements: Vec<RequirementView>,
+    pub items: Vec<LineBody>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequirementView {
+    pub code: String,
+    pub step: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LineBody {
+    pub id: Uuid,
+    pub variant_id: Uuid,
+    pub quantity: i32,
+    pub price: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UpdateCart {
+    pub email: Option<String>,
+    pub shipping_address: Option<AddressInput>,
+    pub delivery_method_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AddressInput {
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub address1: Option<String>,
+    pub city: String,
+    pub postal_code: Option<String>,
+    pub country_code: String,
+}
+
+#[derive(Clone)]
+pub struct Checkout;
+
+fn db_err(err: sea_orm::DbErr) -> WorkflowError {
+    WorkflowError::new("internal_error", err.to_string())
+}
+
+fn parse_err(err: String) -> WorkflowError {
+    WorkflowError::new("internal_error", err)
+}
+
+pub async fn create(
+    tx: &mut Tx,
+    pepper: &[u8],
+    channel_id: Uuid,
+    market_id: Uuid,
+) -> Result<CreatedCart, WorkflowError> {
+    let (currency, locale) = market_locale(tx, market_id).await?;
+    let id = Uuid::now_v7();
+    let mut nonce = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let token = token::issue(pepper, tx.store_id(), id, &nonce);
+    let token_hash = token::hash(&token);
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, token_nonce, currency, locale, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6, $7, $8, '{}'::jsonb, now(), now())"
+        }
+        Dialect::Sqlite => {
+            "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, token_nonce, currency, locale, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), id),
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), channel_id),
+                uuid_val(tx.dialect(), market_id),
+                token_hash.into(),
+                nonce.to_vec().into(),
+                currency.into(),
+                locale.into(),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let cart = load_body(tx, id, false).await?;
+    Ok(CreatedCart { id, token, cart })
+}
+
+pub async fn authorize(
+    tx: &Tx,
+    cart_id: Uuid,
+    token: Option<&str>,
+    customer_id: Option<Uuid>,
+) -> Result<(), WorkflowError> {
+    let row = load_access(tx, cart_id).await?;
+    let Some(row) = row else {
+        return Err(WorkflowError::new("not_found", "cart was not found"));
+    };
+    if let Some(customer_id) = customer_id {
+        if row.customer_id == Some(customer_id) {
+            return Ok(());
+        }
+    }
+    if let Some(token) = token {
+        if token::matches(token, &row.token_hash) {
+            return Ok(());
+        }
+    }
+    Err(WorkflowError::new("not_found", "cart was not found"))
+}
+
+pub async fn get(
+    tx: &Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    completing: bool,
+) -> Result<CartBody, WorkflowError> {
+    let _ = ports;
+    load_body(tx, cart_id, completing).await
+}
+
+pub async fn add_item(
+    tx: &mut Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    channel_id: Uuid,
+    variant_id: Uuid,
+    quantity: i32,
+) -> Result<CartBody, WorkflowError> {
+    if quantity <= 0 || quantity > 1_000_000 {
+        return Err(WorkflowError::new("validation_error", "quantity is invalid"));
+    }
+    lock_cart(tx, cart_id).await?;
+    let cart = load_access(tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    let variants = ports
+        .catalog_domain
+        .variants(tx, &[variant_id])
+        .await?;
+    let Some(variant) = variants.get(&variant_id) else {
+        return Err(WorkflowError::new("not_orderable", "variant is not orderable"));
+    };
+    let visible = ports
+        .catalog_domain
+        .visible_products(tx, channel_id, &[variant.product_id])
+        .await?;
+    if !visible.contains(&variant.product_id) {
+        return Err(WorkflowError::new("not_orderable", "variant is not orderable"));
+    }
+    let prices = ports.pricing.base_prices(tx, &[variant_id]).await?;
+    let price = prices
+        .get(&variant_id)
+        .and_then(|rows| rows.iter().find(|row| row.currency == cart.currency))
+        .map(|row| row.amount.clone())
+        .ok_or_else(|| WorkflowError::new("not_orderable", "variant is not orderable"))?;
+    let existing = line_qty(tx, cart_id, variant_id).await?;
+    let wanted = existing + quantity;
+    // Availability opens its own read transaction. SQLite serializes writers, so
+    // the stock check stays on this cart transaction.
+    if stock_short(tx, cart_id, variant_id, wanted).await? {
+        return Err(WorkflowError::new("out_of_stock", "variant is out of stock"));
+    }
+    let name = product_name(tx, variant.product_id).await?;
+    if existing > 0 {
+        set_line_qty(tx, cart_id, variant_id, wanted).await?;
+    } else {
+        insert_line(tx, cart_id, variant_id, variant.product_id, quantity, &price, &cart.currency, &name, variant.sku.as_deref()).await?;
+    }
+    recalculate(tx, cart_id).await?;
+    if in_checkout(&cart) {
+        reserve_cart(tx, ports, cart_id).await?;
+    }
+    load_body(tx, cart_id, false).await
+}
+
+pub async fn update(
+    tx: &mut Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    patch: UpdateCart,
+) -> Result<CartBody, WorkflowError> {
+    lock_cart(tx, cart_id).await?;
+    if let Some(email) = patch.email.as_deref() {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() || email.len() > 254 || !email.contains('@') {
+            return Err(WorkflowError::new("validation_error", "email is invalid"));
+        }
+        let sql = match tx.dialect() {
+            Dialect::Postgres => {
+                "UPDATE carts SET email = $1, updated_at = now() WHERE store_id = $2::uuid AND id = $3::uuid"
+            }
+            Dialect::Sqlite => {
+                "UPDATE carts SET email = ?, updated_at = datetime('now') WHERE store_id = ? AND id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    email.into(),
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), cart_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    if let Some(address) = patch.shipping_address {
+        let address_id = save_address(tx, &address).await?;
+        let sql = match tx.dialect() {
+            Dialect::Postgres => {
+                "UPDATE carts SET ship_address_id = $1::uuid, updated_at = now() WHERE store_id = $2::uuid AND id = $3::uuid"
+            }
+            Dialect::Sqlite => {
+                "UPDATE carts SET ship_address_id = ?, updated_at = datetime('now') WHERE store_id = ? AND id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    uuid_val(tx.dialect(), address_id),
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), cart_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    if let Some(method_id) = patch.delivery_method_id {
+        require_delivery_method(tx, method_id).await?;
+        let sql = match tx.dialect() {
+            Dialect::Postgres => {
+                "UPDATE carts SET delivery_method_id = $1::uuid, delivery_total = 0, updated_at = now() \
+                 WHERE store_id = $2::uuid AND id = $3::uuid"
+            }
+            Dialect::Sqlite => {
+                "UPDATE carts SET delivery_method_id = ?, delivery_total = 0, updated_at = datetime('now') \
+                 WHERE store_id = ? AND id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    uuid_val(tx.dialect(), method_id),
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), cart_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    recalculate(tx, cart_id).await?;
+    let cart = load_access(tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    if in_checkout(&cart) {
+        reserve_cart(tx, ports, cart_id).await?;
+    }
+    load_body(tx, cart_id, true).await
+}
+
+pub async fn associate(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    customer_id: Uuid,
+    email: &str,
+) -> Result<CartBody, WorkflowError> {
+    lock_cart(tx, cart_id).await?;
+    let cart = load_access(tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    if let Some(existing) = cart.customer_id {
+        if existing != customer_id {
+            return Err(WorkflowError::new(
+                "cart_already_assigned",
+                "cart already belongs to another customer",
+            ));
+        }
+    }
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE carts SET customer_id = $1::uuid, email = COALESCE(email, $2), updated_at = now() \
+             WHERE store_id = $3::uuid AND id = $4::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE carts SET customer_id = ?, email = COALESCE(email, ?), updated_at = datetime('now') \
+             WHERE store_id = ? AND id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), customer_id),
+                email.to_string().into(),
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    load_body(tx, cart_id, false).await
+}
+
+struct AccessRow {
+    token_hash: Vec<u8>,
+    customer_id: Option<Uuid>,
+    email: Option<String>,
+    ship_address_id: Option<Uuid>,
+    currency: String,
+}
+
+fn in_checkout(cart: &AccessRow) -> bool {
+    cart.email.as_deref().is_some_and(|email| !email.is_empty()) || cart.ship_address_id.is_some()
+}
+
+async fn market_locale(tx: &Tx, market_id: Uuid) -> Result<(String, String), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT currency, default_locale FROM markets WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => "SELECT currency, default_locale FROM markets WHERE store_id = ? AND id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), market_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_found", "market was not found"))?;
+    Ok((
+        row.try_get("", "currency").map_err(db_err)?,
+        row.try_get("", "default_locale").unwrap_or_else(|_| "en".into()),
+    ))
+}
+
+async fn load_access(tx: &Tx, cart_id: Uuid) -> Result<Option<AccessRow>, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT token_hash, customer_id, email, ship_address_id, currency FROM carts \
+             WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT token_hash, customer_id, email, ship_address_id, currency FROM carts \
+             WHERE store_id = ? AND id = ?"
+        }
+    };
+    let Some(row) = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AccessRow {
+        token_hash: bytes(&row, "token_hash").map_err(parse_err)?,
+        customer_id: opt_uuid(tx.dialect(), &row, "customer_id").map_err(parse_err)?,
+        email: row.try_get("", "email").ok(),
+        ship_address_id: opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)?,
+        currency: row.try_get("", "currency").map_err(db_err)?,
+    }))
+}
+
+async fn lock_cart(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM carts WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE"
+        }
+        Dialect::Sqlite => "SELECT id FROM carts WHERE store_id = ? AND id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    if row.is_none() {
+        return Err(WorkflowError::new("not_found", "cart was not found"));
+    }
+    Ok(())
+}
+
+async fn line_qty(tx: &Tx, cart_id: Uuid, variant_id: Uuid) -> Result<i32, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT COALESCE(SUM(quantity), 0)::bigint AS quantity FROM line_items \
+             WHERE store_id = $1::uuid AND cart_id = $2::uuid AND variant_id = $3::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT COALESCE(SUM(quantity), 0) AS quantity FROM line_items \
+             WHERE store_id = ? AND cart_id = ? AND variant_id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+                uuid_val(tx.dialect(), variant_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("internal_error", "line quantity missing"))?;
+    let quantity: i64 = row.try_get("", "quantity").map_err(db_err)?;
+    Ok(quantity as i32)
+}
+
+async fn set_line_qty(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    variant_id: Uuid,
+    quantity: i32,
+) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE line_items SET quantity = $1, updated_at = now() \
+             WHERE store_id = $2::uuid AND cart_id = $3::uuid AND variant_id = $4::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE line_items SET quantity = ?, updated_at = datetime('now') \
+             WHERE store_id = ? AND cart_id = ? AND variant_id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                quantity.into(),
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+                uuid_val(tx.dialect(), variant_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn insert_line(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    variant_id: Uuid,
+    product_id: Uuid,
+    quantity: i32,
+    price: &str,
+    currency: &str,
+    name: &str,
+    sku: Option<&str>,
+) -> Result<(), WorkflowError> {
+    let id = Uuid::now_v7();
+    let amount = Decimal::from_str(price).unwrap_or(Decimal::ZERO);
+    let match_key = Sha256::digest(b"{}").to_vec();
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, price_source, name, sku, match_key, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8::numeric, 'provider', $9, $10, $11, '{}'::jsonb, now(), now())"
+        }
+        Dialect::Sqlite => {
+            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, price_source, name, sku, match_key, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'provider', ?, ?, ?, '{}', datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), id),
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+                uuid_val(tx.dialect(), variant_id),
+                uuid_val(tx.dialect(), product_id),
+                quantity.into(),
+                currency.to_string().into(),
+                money_bind(tx.dialect(), amount)?,
+                name.to_string().into(),
+                sku.unwrap_or("").to_string().into(),
+                match_key.into(),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn product_name(tx: &Tx, product_id: Uuid) -> Result<String, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => "SELECT name FROM products WHERE store_id = $1::uuid AND id = $2::uuid",
+        Dialect::Sqlite => "SELECT name FROM products WHERE store_id = ? AND id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), product_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_orderable", "product was not found"))?;
+    row.try_get("", "name").map_err(db_err)
+}
+
+async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT quantity, price FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+        }
+        Dialect::Sqlite => "SELECT quantity, price FROM line_items WHERE store_id = ? AND cart_id = ?",
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut quantity = 0i32;
+    let mut item_total = Decimal::ZERO;
+    for row in rows {
+        let qty: i32 = row.try_get("", "quantity").map_err(db_err)?;
+        let price = money_text(tx.dialect(), &row, "price")?;
+        let amount = Decimal::from_str(&price).unwrap_or(Decimal::ZERO);
+        quantity += qty;
+        item_total += amount * Decimal::from(qty);
+    }
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), delivery_total = 0, total = CAST($3 AS numeric), totals_stale = FALSE, updated_at = now() \
+             WHERE store_id = $4::uuid AND id = $5::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE carts SET total_quantity = ?, item_total = ?, delivery_total = 0, total = ?, totals_stale = 0, updated_at = datetime('now') \
+             WHERE store_id = ? AND id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                quantity.into(),
+                money_bind(tx.dialect(), item_total)?,
+                money_bind(tx.dialect(), item_total)?,
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, WorkflowError> {
+    if input.city.trim().is_empty() || input.country_code.trim().len() != 2 {
+        return Err(WorkflowError::new("validation_error", "address is invalid"));
+    }
+    let id = Uuid::now_v7();
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "INSERT INTO addresses (id, store_id, owner_type, first_name, last_name, address1, city, postal_code, country_code, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'none', $3, $4, $5, $6, $7, $8, '{}'::jsonb, now(), now())"
+        }
+        Dialect::Sqlite => {
+            "INSERT INTO addresses (id, store_id, owner_type, first_name, last_name, address1, city, postal_code, country_code, metadata, created_at, updated_at) \
+             VALUES (?, ?, 'none', ?, ?, ?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), id),
+                uuid_val(tx.dialect(), tx.store_id()),
+                input.first_name.clone().unwrap_or_default().into(),
+                input.last_name.clone().unwrap_or_default().into(),
+                input.address1.clone().unwrap_or_default().into(),
+                input.city.trim().to_string().into(),
+                input.postal_code.clone().unwrap_or_default().into(),
+                input.country_code.trim().to_ascii_uppercase().into(),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(id)
+}
+
+async fn require_delivery_method(tx: &Tx, method_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM delivery_methods WHERE store_id = $1::uuid AND id = $2::uuid AND active AND deleted_at IS NULL"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM delivery_methods WHERE store_id = ? AND id = ? AND active = 1 AND deleted_at IS NULL"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), method_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    if row.is_none() {
+        return Err(WorkflowError::new(
+            "delivery_method_required",
+            "delivery method is unavailable",
+        ));
+    }
+    Ok(())
+}
+
+async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND cart_id = ?"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(StockLine {
+            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
+            quantity: row.try_get("", "quantity").map_err(db_err)?,
+        });
+    }
+    ports.inventory.release(tx, cart_id).await?;
+    ports.inventory.reserve(tx, cart_id, &items).await
+}
+
+async fn load_body(tx: &Tx, cart_id: Uuid, completing: bool) -> Result<CartBody, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT email, currency, item_total, delivery_total, total, total_quantity, delivery_method_id, ship_address_id, customer_id \
+             FROM carts WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT email, currency, item_total, delivery_total, total, total_quantity, delivery_method_id, ship_address_id, customer_id \
+             FROM carts WHERE store_id = ? AND id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    let items = load_lines(tx, cart_id).await?;
+    let email: Option<String> = row.try_get("", "email").ok();
+    let ship_address_id = opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)?;
+    let delivery_method_id = opt_uuid(tx.dialect(), &row, "delivery_method_id").map_err(parse_err)?;
+    let total = money_text(tx.dialect(), &row, "total")?;
+    let requirements = evaluate(
+        tx,
+        cart_id,
+        email.as_deref(),
+        ship_address_id,
+        delivery_method_id,
+        &items,
+        &total,
+        completing,
+    )
+    .await?;
+    let current_step = current_step(&requirements);
+    let completed_steps = completed_steps(&current_step);
+    Ok(CartBody {
+        id: cart_id,
+        email,
+        currency: row.try_get("", "currency").map_err(db_err)?,
+        item_total: money_text(tx.dialect(), &row, "item_total")?,
+        delivery_total: money_text(tx.dialect(), &row, "delivery_total")?,
+        total,
+        total_quantity: row.try_get("", "total_quantity").map_err(db_err)?,
+        delivery_method_id,
+        ship_address_id,
+        customer_id: opt_uuid(tx.dialect(), &row, "customer_id").map_err(parse_err)?,
+        current_step,
+        completed_steps,
+        requirements,
+        items,
+    })
+}
+
+async fn load_lines(tx: &Tx, cart_id: Uuid) -> Result<Vec<LineBody>, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id, variant_id, quantity, price, name FROM line_items \
+             WHERE store_id = $1::uuid AND cart_id = $2::uuid ORDER BY id"
+        }
+        Dialect::Sqlite => {
+            "SELECT id, variant_id, quantity, price, name FROM line_items \
+             WHERE store_id = ? AND cart_id = ? ORDER BY id"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(LineBody {
+            id: parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?,
+            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
+            quantity: row.try_get("", "quantity").map_err(db_err)?,
+            price: money_text(tx.dialect(), &row, "price")?,
+            name: row.try_get("", "name").map_err(db_err)?,
+        });
+    }
+    Ok(items)
+}
+
+async fn evaluate(
+    tx: &Tx,
+    cart_id: Uuid,
+    email: Option<&str>,
+    ship_address_id: Option<Uuid>,
+    delivery_method_id: Option<Uuid>,
+    items: &[LineBody],
+    total: &str,
+    completing: bool,
+) -> Result<Vec<RequirementView>, WorkflowError> {
+    let mut out = Vec::new();
+    if items.is_empty() {
+        out.push(req("cart", "line_items_required"));
+    }
+    if email.is_none_or(|value| value.trim().is_empty()) {
+        out.push(req("address", "email_required"));
+    }
+    if !items.is_empty() && ship_address_id.is_none() {
+        out.push(req("address", "ship_address_required"));
+    }
+    if !items.is_empty() && delivery_method_id.is_none() {
+        out.push(req("delivery", "delivery_method_required"));
+    }
+    let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
+    if amount > Decimal::ZERO {
+        out.push(req("payment", "payment_required"));
+        if !has_payment_method(tx).await? {
+            out.push(req("payment", "payment_method_unavailable"));
+        }
+    }
+    if completing || ship_address_id.is_some() || email.is_some_and(|value| !value.is_empty()) {
+        for item in items {
+            if stock_short(tx, cart_id, item.variant_id, item.quantity).await? {
+                out.push(req("cart", "out_of_stock"));
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn req(step: &str, code: &str) -> RequirementView {
+    RequirementView {
+        code: code.into(),
+        step: step.into(),
+    }
+}
+
+fn current_step(requirements: &[RequirementView]) -> String {
+    let Some(first) = requirements.first() else {
+        return "confirm".into();
+    };
+    if first.step == "cart" {
+        "address".into()
+    } else {
+        first.step.clone()
+    }
+}
+
+fn completed_steps(current: &str) -> Vec<String> {
+    let order = ["address", "delivery", "payment", "confirm"];
+    order
+        .iter()
+        .take_while(|step| **step != current)
+        .map(|step| (*step).to_string())
+        .collect()
+}
+
+async fn has_payment_method(tx: &Tx) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM payment_methods WHERE store_id = $1::uuid AND active AND deleted_at IS NULL LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM payment_methods WHERE store_id = ? AND active = 1 AND deleted_at IS NULL LIMIT 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
+async fn stock_short(
+    tx: &Tx,
+    cart_id: Uuid,
+    variant_id: Uuid,
+    quantity: i32,
+) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT COALESCE(SUM(count_on_hand - allocated_count - reserved_count), 0)::bigint AS available \
+             FROM stock_levels WHERE store_id = $1::uuid AND variant_id = $2::uuid AND deleted_at IS NULL"
+        }
+        Dialect::Sqlite => {
+            "SELECT COALESCE(SUM(count_on_hand - allocated_count - reserved_count), 0) AS available \
+             FROM stock_levels WHERE store_id = ? AND variant_id = ? AND deleted_at IS NULL"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), variant_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("internal_error", "stock sum missing"))?;
+    let available: i64 = row.try_get("", "available").map_err(db_err)?;
+    let held = held_by_cart(tx, cart_id, variant_id).await?;
+    Ok(available + i64::from(held) < i64::from(quantity))
+}
+
+async fn held_by_cart(tx: &Tx, cart_id: Uuid, variant_id: Uuid) -> Result<i32, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT COALESCE(SUM(r.quantity), 0)::bigint AS quantity FROM stock_reservations r \
+             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+             WHERE r.store_id = $1::uuid AND r.cart_id = $2::uuid AND l.variant_id = $3::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT COALESCE(SUM(r.quantity), 0) AS quantity FROM stock_reservations r \
+             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+             WHERE r.store_id = ? AND r.cart_id = ? AND l.variant_id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+                uuid_val(tx.dialect(), variant_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("internal_error", "reservation sum missing"))?;
+    let quantity: i64 = row.try_get("", "quantity").map_err(db_err)?;
+    Ok(quantity as i32)
+}
+
+fn money_bind(dialect: Dialect, amount: Decimal) -> Result<sea_orm::Value, WorkflowError> {
+    match dialect {
+        Dialect::Postgres => Ok(amount.to_string().into()),
+        Dialect::Sqlite => {
+            let stored = DbDecimal::<4>::new(amount)
+                .and_then(|d| d.sqlite_integer())
+                .map_err(|e| WorkflowError::new("validation_error", e))?;
+            Ok(stored.into())
+        }
+    }
+}
+
+fn money_text(dialect: Dialect, row: &sea_orm::QueryResult, col: &str) -> Result<String, WorkflowError> {
+    match dialect {
+        Dialect::Postgres => {
+            let raw = row
+                .try_get::<String>("", col)
+                .or_else(|_| row.try_get::<Decimal>("", col).map(|d| d.normalize().to_string()))
+                .map_err(db_err)?;
+            Ok(trim_amount(&raw))
+        }
+        Dialect::Sqlite => {
+            let stored: i64 = row.try_get("", col).map_err(db_err)?;
+            Ok(trim_amount(
+                &DbDecimal::<4>::from_sqlite_integer(stored)
+                    .0
+                    .normalize()
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+fn trim_amount(raw: &str) -> String {
+    let parsed = Decimal::from_str(raw).unwrap_or(Decimal::ZERO);
+    let mut text = parsed.normalize().to_string();
+    if !text.contains('.') {
+        text.push_str(".00");
+    }
+    text
+}
+
+#[async_trait::async_trait]
+impl CartPort for Checkout {
+    async fn cart(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        let body = load_body(tx, id, false).await?;
+        Ok(PurchaseView {
+            id: body.id,
+            currency: body.currency,
+            email: body.email,
+            company_id: None,
+        })
+    }
+
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        lock_cart(tx, id).await?;
+        self.cart(tx, id).await
+    }
+
+    async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
+        self.lock(tx, id).await
+    }
+
+    async fn requirements(
+        &self,
+        tx: &Tx,
+        purchase: &PurchaseView,
+        completing: bool,
+    ) -> Result<Vec<Requirement>, WorkflowError> {
+        let body = load_body(tx, purchase.id, completing).await?;
+        Ok(body
+            .requirements
+            .into_iter()
+            .map(|row| Requirement { code: row.code })
+            .collect())
+    }
+
+    async fn complete_after_payment(&self, _tx: &mut Tx, _id: Uuid) -> Result<(), WorkflowError> {
+        Err(WorkflowError::unimplemented("carts.complete"))
+    }
 }
