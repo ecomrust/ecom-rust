@@ -21,9 +21,25 @@ pub fn build_router(state: AppState) -> Router {
         .layer_group(Group::Tenant)
         .get("/", Access::Storefront, surfaces::store::store_get)
         .get(
+            "/products/filters",
+            Access::Storefront,
+            surfaces::store::products_filters,
+        )
+        .get("/products", Access::Storefront, surfaces::store::products_index)
+        .get(
             "/products/{id_or_slug}",
             Access::Storefront,
             surfaces::store::product_show,
+        )
+        .get(
+            "/categories",
+            Access::Storefront,
+            surfaces::store::categories_index,
+        )
+        .get(
+            "/categories/{id_or_permalink}",
+            Access::Storefront,
+            surfaces::store::category_show,
         )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
         .patch(

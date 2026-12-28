@@ -52,6 +52,27 @@ async fn openapi_reports_3_1() {
     assert!(store.starts_with("3.1"), "store openapi {store}");
     assert!(admin.starts_with("3.1"), "admin openapi {admin}");
 
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/v1/store/openapi.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for path in [
+        "/api/v1/store/products",
+        "/api/v1/store/products/filters",
+        "/api/v1/store/categories",
+        "/api/v1/store/categories/{id_or_permalink}",
+    ] {
+        assert!(json["paths"][path].is_object(), "missing {path} in {json}");
+    }
+
     let seller = app
         .oneshot(
             axum::http::Request::builder()

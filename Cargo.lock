@@ -1486,6 +1486,7 @@ dependencies = [
  "ecom-identity",
  "ecom-inventory",
  "ecom-kernel",
+ "ecom-platform",
  "ecom-pricing",
  "ecom-stores",
  "ecom-test-support",
@@ -1514,12 +1515,16 @@ dependencies = [
  "ecom-inventory",
  "ecom-jobs",
  "ecom-kernel",
+ "ecom-platform",
  "ecom-plugin-host",
  "ecom-pricing",
  "ecom-stores",
+ "ecom-test-support",
  "figment",
  "serde",
+ "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1682,6 +1687,7 @@ dependencies = [
 name = "ecom-platform"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",

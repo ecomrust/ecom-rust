@@ -13,6 +13,7 @@ path = "src/lib.rs"
 ecom-db = { path = "../../ecom-db" }
 ecom-kernel = { path = "../../ecom-kernel" }
 ecom-types = { path = "../../ecom-types" }
+async-trait = { workspace = true }
 sea-orm = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

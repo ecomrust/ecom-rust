@@ -1,6 +1,6 @@
 mod config;
 
-pub use config::{load_config, validate_mode, Config, DatabaseConfig, PluginsConfig, ServerConfig};
+pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -78,7 +78,8 @@ pub fn commerce_ports(db: ecom_kernel::Db) -> ecom_kernel::Ports {
     ports.catalog_domain = std::sync::Arc::new(ecom_catalog::Catalog);
     ports.inventory = std::sync::Arc::new(ecom_inventory::Inventory::new(db.clone()));
     ports.pricing = std::sync::Arc::new(ecom_pricing::Pricing);
-    ports.file = std::sync::Arc::new(ecom_kernel::files::LocalFiles::new(db, files_root));
+    ports.file = std::sync::Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
+    ports.search = std::sync::Arc::new(ecom_platform::DatabaseSearch::new(db));
     ports
 }
 
@@ -105,7 +106,7 @@ async fn prepare_data_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use figment::{providers::Serialized, Figment};
+    use figment::{Figment, providers::Serialized};
 
     #[test]
     fn defaults_mode_and_bind() {

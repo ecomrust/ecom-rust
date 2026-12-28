@@ -33,6 +33,7 @@ impl AppState {
         ports.inventory = Arc::new(ecom_inventory::Inventory::new(db.clone()));
         ports.pricing = Arc::new(ecom_pricing::Pricing);
         ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
+        ports.search = Arc::new(ecom_platform::DatabaseSearch::new(db.clone()));
         let kernel = Kernel::with_ports(
             db.clone(),
             Arc::new(Plugins::new(Arc::new(EmptyPluginHost))),
