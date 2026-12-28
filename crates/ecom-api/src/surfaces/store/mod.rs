@@ -489,7 +489,7 @@ pub async fn cart_associate(
         .await
         .map_err(ApiError::from_workflow)?
         .email;
-    let cart = ecom_checkout::associate(&mut tx, cart_id, customer_id, &email)
+    let cart = ecom_checkout::associate(&mut tx, &state.kernel.ports, cart_id, customer_id, &email)
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;

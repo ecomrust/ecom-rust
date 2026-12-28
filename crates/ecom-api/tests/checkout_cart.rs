@@ -365,3 +365,193 @@ async fn customer_can_register_login_and_associate() {
     );
     let _ = shop.db;
 }
+
+async fn reserved_qty(shop: &Shop, cart_id: &str) -> i64 {
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let tx = shop.kernel_db.begin_read(&ctx).await.expect("read");
+    let cart = Uuid::parse_str(cart_id).unwrap();
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT COALESCE(SUM(quantity), 0)::bigint AS held FROM stock_reservations \
+             WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT COALESCE(SUM(quantity), 0) AS held FROM stock_reservations \
+             WHERE store_id = ? AND cart_id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            match tx.dialect() {
+                ecom_db::Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
+                ecom_db::Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
+            },
+            sql,
+            [
+                match tx.dialect() {
+                    ecom_db::Dialect::Postgres => shop.store_id.to_string().into(),
+                    ecom_db::Dialect::Sqlite => shop.store_id.as_bytes().to_vec().into(),
+                },
+                match tx.dialect() {
+                    ecom_db::Dialect::Postgres => cart.to_string().into(),
+                    ecom_db::Dialect::Sqlite => cart.as_bytes().to_vec().into(),
+                },
+            ],
+        ))
+        .await
+        .expect("reservation query")
+        .expect("reservation row");
+    let held: i64 = row.try_get("", "held").expect("held");
+    tx.commit().await.expect("commit");
+    held
+}
+
+#[tokio::test]
+async fn associate_filled_cart_reserves_last_unit() {
+    let shop = shop("assoc@example.com", "Associate Cart").await;
+    let variant = live_variant(&shop, "Last Mug", Some("12.00"), 1).await;
+    let (cart_id, token) = create_cart(&shop).await;
+    let (status, added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/items"),
+        &guest(&shop, &token),
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(reserved_qty(&shop, &cart_id).await, 0);
+
+    let (status, registered) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/register",
+        &store(&shop),
+        Some(serde_json::json!({
+            "email": "holder@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{registered}");
+    let (status, logged) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/login",
+        &store(&shop),
+        Some(serde_json::json!({
+            "email": "holder@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{logged}");
+    let access = logged["access_token"].as_str().unwrap().to_string();
+    let (status, associated) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/associate"),
+        &[
+            ("x-ecom-api-key", shop.publishable.clone()),
+            ("x-ecom-cart-token", token.clone()),
+            ("authorization", format!("Bearer {access}")),
+        ],
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{associated}");
+    assert_eq!(associated["email"], "holder@example.com");
+    assert_eq!(reserved_qty(&shop, &cart_id).await, 1);
+
+    let (other_id, other_token) = create_cart(&shop).await;
+    let (status, other_added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{other_id}/items"),
+        &guest(&shop, &other_token),
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, 422, "{other_added}");
+    assert_eq!(other_added["error"]["code"], "out_of_stock");
+}
+
+#[tokio::test]
+async fn associate_refuses_when_last_unit_already_reserved() {
+    let shop = shop("taken@example.com", "Taken Cart").await;
+    let variant = live_variant(&shop, "Taken Mug", Some("12.00"), 1).await;
+    let (first_id, first_token) = create_cart(&shop).await;
+    let (status, first_added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{first_id}/items"),
+        &guest(&shop, &first_token),
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{first_added}");
+
+    let (second_id, second_token) = create_cart(&shop).await;
+    let (status, second_added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{second_id}/items"),
+        &guest(&shop, &second_token),
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{second_added}");
+
+    let (status, reserved) = call(
+        shop.app.clone(),
+        "PATCH",
+        &format!("/api/v1/store/carts/{first_id}"),
+        &guest(&shop, &first_token),
+        Some(serde_json::json!({ "email": "first@example.com" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{reserved}");
+    assert_eq!(reserved_qty(&shop, &first_id).await, 1);
+
+    let (status, registered) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/register",
+        &store(&shop),
+        Some(serde_json::json!({
+            "email": "second@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{registered}");
+    let (status, logged) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/login",
+        &store(&shop),
+        Some(serde_json::json!({
+            "email": "second@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{logged}");
+    let access = logged["access_token"].as_str().unwrap().to_string();
+    let (status, refused) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{second_id}/associate"),
+        &[
+            ("x-ecom-api-key", shop.publishable.clone()),
+            ("x-ecom-cart-token", second_token),
+            ("authorization", format!("Bearer {access}")),
+        ],
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "out_of_stock");
+    assert_eq!(reserved_qty(&shop, &second_id).await, 0);
+}

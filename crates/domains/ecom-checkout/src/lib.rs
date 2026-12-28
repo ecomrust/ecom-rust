@@ -315,6 +315,7 @@ pub async fn update(
 
 pub async fn associate(
     tx: &mut Tx,
+    ports: &Ports,
     cart_id: Uuid,
     customer_id: Uuid,
     email: &str,
@@ -354,6 +355,12 @@ pub async fn associate(
         ))
         .await
         .map_err(db_err)?;
+    let cart = load_access(tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    if in_checkout(&cart) {
+        reserve_cart(tx, ports, cart_id).await?;
+    }
     load_body(tx, cart_id, false).await
 }
 
