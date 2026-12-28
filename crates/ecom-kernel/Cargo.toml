@@ -10,6 +10,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 ecom-db = { path = "../ecom-db" }
 sea-orm = { workspace = true }
 uuid = { workspace = true }

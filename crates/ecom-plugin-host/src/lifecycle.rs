@@ -1,0 +1,252 @@
+use crate::error::HostError;
+use crate::manifest::host_api_matches;
+use crate::package::{Package, digest_hex};
+use crate::runtime::Runtime;
+use ecom_db::Pool;
+use ecom_kernel::PluginSnapshot;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use uuid::Uuid;
+
+pub struct HostInner {
+    pub pool: Pool,
+    pub runtime: Runtime,
+    pub generation: AtomicU64,
+}
+
+impl HostInner {
+    pub fn snapshot(&self) -> PluginSnapshot {
+        PluginSnapshot::new(self.generation.load(Ordering::SeqCst))
+    }
+
+    pub async fn install(&self, package: Package, installed_by: &str) -> Result<(), HostError> {
+        host_api_matches(&package.manifest.host_api)?;
+        let pre = self.runtime.compile(&package.component)?;
+        self.runtime.self_test(&pre).await?;
+        persist_install(self, &package, installed_by).await
+    }
+}
+
+async fn persist_install(
+    host: &HostInner,
+    package: &Package,
+    installed_by: &str,
+) -> Result<(), HostError> {
+    let dialect = host.pool.dialect();
+    let tx = host.pool.begin_global().await?;
+    let plugin_id = Uuid::now_v7();
+    let version_id = Uuid::now_v7();
+    let change_id = Uuid::now_v7();
+    let digest = digest_hex(&package.component);
+    let publisher = package
+        .manifest
+        .id
+        .split('.')
+        .next()
+        .unwrap_or("ecom")
+        .to_string();
+    let table_prefix = format!(
+        "p_{}",
+        package
+            .manifest
+            .id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+    );
+    let manifest_json = serde_json::to_string(
+        &toml::from_str::<toml::Value>(&package.manifest_toml)
+            .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?,
+    )
+    .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?;
+    let kind = package
+        .manifest
+        .kind
+        .clone()
+        .unwrap_or_else(|| "extension".into());
+    let storage_key = format!(
+        "plugins/{}/{}/{digest}.ecompkg",
+        package.manifest.id, package.manifest.version
+    );
+
+    match dialect {
+        ecom_db::Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO plugin_installations \
+                     (id, key, publisher, kind, status, bundled, active_version_id, previous_version_id, table_prefix, created_at, updated_at) \
+                     VALUES ($1::uuid, $2, $3, $4, 'installed', $5, NULL, NULL, $6, now(), now()) \
+                     ON CONFLICT (key) DO UPDATE SET updated_at = now(), bundled = EXCLUDED.bundled, status = 'installed'",
+                    [
+                        plugin_id.to_string().into(),
+                        package.manifest.id.clone().into(),
+                        publisher.into(),
+                        kind.into(),
+                        package.bundled.into(),
+                        table_prefix.into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let row = tx
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT id::text AS id FROM plugin_installations WHERE key = $1",
+                    [package.manifest.id.clone().into()],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+                .ok_or_else(|| HostError::new("invalid_package", "installation missing"))?;
+            let stored_id: String = row
+                .try_get("", "id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO plugin_versions \
+                     (id, plugin_id, version, host_api, status, digest, storage_key, size_bytes, source_kind, source_ref, manifest, installed_by, approved_by, approved_at, activated_at, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3, $4, 'active', $5, $6, $7, $8, $9, $10::jsonb, $11, $11, now(), now(), now(), now())",
+                    [
+                        version_id.to_string().into(),
+                        stored_id.clone().into(),
+                        package.manifest.version.clone().into(),
+                        package.manifest.host_api.clone().into(),
+                        digest.into(),
+                        storage_key.into(),
+                        (package.component.len() as i64).into(),
+                        package.source_kind.to_string().into(),
+                        package.source_ref.clone().into(),
+                        manifest_json.into(),
+                        installed_by.to_string().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE plugin_installations SET active_version_id = $1::uuid, updated_at = now() WHERE id = $2::uuid",
+                    [version_id.to_string().into(), stored_id.clone().into()],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_unprepared(
+                    "UPDATE plugin_registry_states SET generation = generation + 1, updated_at = now() WHERE singleton",
+                )
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let gen_row = tx
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT generation FROM plugin_registry_states WHERE singleton",
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+                .ok_or_else(|| HostError::new("invalid_package", "registry state missing"))?;
+            let generation: i64 = gen_row
+                .try_get("", "generation")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO plugin_registry_changes (id, generation, kind, plugin_id, created_at, updated_at) \
+                     VALUES ($1::uuid, $2, 'plugin', $3::uuid, now(), now())",
+                    [
+                        change_id.to_string().into(),
+                        generation.into(),
+                        stored_id.into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            host.generation.store(generation as u64, Ordering::SeqCst);
+        }
+        ecom_db::Dialect::Sqlite => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO plugin_installations \
+                     (id, key, publisher, kind, status, bundled, table_prefix, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'installed', ?, ?, datetime('now'), datetime('now')) \
+                     ON CONFLICT(key) DO UPDATE SET updated_at = datetime('now'), bundled = excluded.bundled, status = 'installed'",
+                    [
+                        plugin_id.as_bytes().to_vec().into(),
+                        package.manifest.id.clone().into(),
+                        publisher.into(),
+                        kind.into(),
+                        (package.bundled as i32).into(),
+                        table_prefix.into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let row = tx
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id FROM plugin_installations WHERE key = ?",
+                    [package.manifest.id.clone().into()],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+                .ok_or_else(|| HostError::new("invalid_package", "installation missing"))?;
+            let stored_id: Vec<u8> = row
+                .try_get("", "id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO plugin_versions \
+                     (id, plugin_id, version, host_api, status, digest, storage_key, size_bytes, source_kind, source_ref, manifest, installed_by, approved_by, approved_at, activated_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now'), datetime('now'))",
+                    [
+                        version_id.as_bytes().to_vec().into(),
+                        stored_id.clone().into(),
+                        package.manifest.version.clone().into(),
+                        package.manifest.host_api.clone().into(),
+                        digest.into(),
+                        storage_key.into(),
+                        (package.component.len() as i64).into(),
+                        package.source_kind.to_string().into(),
+                        package.source_ref.clone().into(),
+                        manifest_json.into(),
+                        installed_by.to_string().into(),
+                        installed_by.to_string().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE plugin_installations SET active_version_id = ?, updated_at = datetime('now') WHERE id = ?",
+                    [version_id.as_bytes().to_vec().into(), stored_id.into()],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_unprepared(
+                    "UPDATE plugin_registry_states SET generation = generation + 1, updated_at = datetime('now') WHERE singleton = 1",
+                )
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            host.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub fn host_from_parts(pool: Pool, runtime: Runtime) -> Arc<HostInner> {
+    Arc::new(HostInner {
+        pool,
+        runtime,
+        generation: AtomicU64::new(0),
+    })
+}

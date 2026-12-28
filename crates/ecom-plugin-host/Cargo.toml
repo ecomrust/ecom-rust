@@ -10,5 +10,21 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+async-trait = { workspace = true }
+ecom-db = { path = "../ecom-db" }
+ecom-kernel = { path = "../ecom-kernel" }
+sea-orm = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
+
+[dev-dependencies]
+ecom-test-support = { path = "../ecom-test-support" }
+sea-orm = { workspace = true }
+tokio = { workspace = true }

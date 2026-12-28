@@ -16,6 +16,7 @@ ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-jobs = { path = "../ecom-jobs" }
 ecom-kernel = { path = "../ecom-kernel" }
+ecom-plugin-host = { path = "../ecom-plugin-host" }
 figment = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
