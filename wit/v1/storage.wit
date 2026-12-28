@@ -1,0 +1,56 @@
+interface storage {
+  use types.{id, decimal, json, timestamp, date, host-error};
+
+  variant value {
+    null,
+    text(string),
+    integer(s64),
+    decimal(decimal),
+    boolean(bool),
+    timestamp(timestamp),
+    date(date),
+    id(id),
+    json(json),
+    bytes(list<u8>),
+  }
+  type row = list<tuple<string, value>>;
+
+  enum op { eq, ne, lt, lte, gt, gte, %in, nin, is-null, starts-with, contains }
+  record condition { column: string, op: op, value: value, values: list<value> }
+  type predicate = list<list<condition>>;
+
+  record order-by { column: string, descending: bool }
+  record select-query {
+    table: string,
+    columns: list<string>,
+    filter: predicate,
+    order: list<order-by>,
+    limit: u32,
+    cursor: option<string>,
+  }
+  record select-result { rows: list<row>, next-cursor: option<string> }
+
+  enum aggregate-fn { count, sum, min, max, avg }
+  record aggregate { function: aggregate-fn, column: option<string>, alias: string }
+  record aggregate-query { table: string, filter: predicate, group-by: list<string>, aggregates: list<aggregate>, limit: u32 }
+
+  record assignment { column: string, value: value }
+  record increment { column: string, by: value }
+  record update-query { table: string, filter: predicate, set: list<assignment>, add: list<increment>, limit: u32 }
+  record upsert-query { table: string, conflict: list<string>, rows: list<row>, update: list<string> }
+
+  variant statement {
+    insert(tuple<string, list<row>>),
+    upsert(upsert-query),
+    update(update-query),
+    delete(tuple<string, predicate, u32>),
+  }
+
+  select: func(query: select-query) -> result<select-result, host-error>;
+  aggregate-rows: func(query: aggregate-query) -> result<list<row>, host-error>;
+  insert: func(table: string, rows: list<row>) -> result<list<row>, host-error>;
+  upsert: func(query: upsert-query) -> result<list<row>, host-error>;
+  update: func(query: update-query) -> result<u64, host-error>;
+  delete: func(table: string, filter: predicate, limit: u32) -> result<u64, host-error>;
+  batch: func(statements: list<statement>) -> result<list<u64>, host-error>;
+}

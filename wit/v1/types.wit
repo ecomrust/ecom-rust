@@ -1,0 +1,148 @@
+package ecom:plugin@1.0.0;
+
+interface types {
+  type id = string;
+  type decimal = string;
+  type json = string;
+  type timestamp = s64;
+  type date = string;
+  type currency = string;
+  type kv = list<tuple<string, string>>;
+
+  record money { amount: decimal, currency: currency }
+
+  enum surface { store, admin, seller, webhook, job, cli, plugin }
+  enum actor-kind { anonymous, guest, customer, staff, seller-user, api-key, plugin, system }
+
+  record actor {
+    kind: actor-kind,
+    id: option<id>,
+    seller-id: option<id>,
+    company-id: option<id>,
+  }
+
+  record call-context {
+    store-id: id,
+    surface: surface,
+    actor: actor,
+    locale: string,
+    currency: currency,
+    channel-id: option<id>,
+    market-id: option<id>,
+    trace-id: string,
+    idempotency-key: string,
+    deadline: timestamp,
+    attempt: u32,
+  }
+
+  record field-error { field: string, code: string, message: string }
+  record refusal { code: string, message: string, details: json }
+
+  variant plugin-error {
+    invalid(list<field-error>),
+    refused(refusal),
+    unavailable(string),
+    rate-limited(u32),
+    ambiguous(string),
+    unsupported,
+    internal(string),
+  }
+
+  variant host-error {
+    denied(string),
+    not-found,
+    invalid(list<field-error>),
+    conflict(string),
+    limit-exceeded(string),
+    unavailable(string),
+    timeout,
+  }
+
+  record address {
+    first-name: option<string>,
+    last-name: option<string>,
+    company: option<string>,
+    line1: string,
+    line2: option<string>,
+    city: string,
+    region: option<string>,
+    postal-code: option<string>,
+    country: string,
+    phone: option<string>,
+  }
+
+  record binding {
+    key: string,
+    owner-id: option<id>,
+    config: json,
+  }
+
+  record page-request { limit: u32, cursor: option<string> }
+
+  record line-item {
+    id: id,
+    variant-id: id,
+    product-id: id,
+    sku: option<string>,
+    name: string,
+    quantity: u32,
+    unit-price: money,
+    subtotal: money,
+    discount: money,
+    tax-category-id: option<id>,
+    tax-code: option<string>,
+    seller-id: option<id>,
+    custom-fields: json,
+    metadata: json,
+  }
+
+  record purchase {
+    id: id,
+    kind: purchase-kind,
+    number: option<string>,
+    customer-id: option<id>,
+    company-id: option<id>,
+    email: option<string>,
+    currency: currency,
+    market-id: option<id>,
+    channel-id: option<id>,
+    billing-address: option<address>,
+    shipping-address: option<address>,
+    lines: list<line-item>,
+    item-total: money,
+    discount-total: money,
+    shipping-total: money,
+    tax-total: money,
+    total: money,
+    custom-fields: json,
+    metadata: json,
+  }
+  enum purchase-kind { cart, order }
+
+  record dimensions { length: decimal, width: decimal, height: decimal, unit: string }
+  record weight { value: decimal, unit: string }
+
+  record package-item {
+    line-item-id: id,
+    variant-id: id,
+    quantity: u32,
+    weight: option<weight>,
+    dimensions: option<dimensions>,
+    value: money,
+    hs-code: option<string>,
+    country-of-origin: option<string>,
+    customs-description: option<string>,
+  }
+
+  record parcel {
+    key: string,
+    stock-location-id: id,
+    origin: address,
+    destination: option<address>,
+    items: list<package-item>,
+    weight: option<weight>,
+    dimensions: option<dimensions>,
+    currency: currency,
+    seller-id: option<id>,
+  }
+}

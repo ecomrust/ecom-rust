@@ -1,0 +1,25 @@
+world host {
+  import types;
+  import context;
+  import config;
+  import data;
+  import storage;
+  import http;
+  import events;
+  import jobs;
+  import cache;
+  import files;
+  import crypto;
+  import telemetry;
+  import core-services;
+}
+
+world plugin-base {
+  include host;
+  export lifecycle;
+}
+
+world tax {
+  include plugin-base;
+  export tax-provider;
+}

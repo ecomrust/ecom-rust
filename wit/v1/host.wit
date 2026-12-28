@@ -1,0 +1,137 @@
+interface context {
+  use types.{call-context, timestamp, id};
+  current: func() -> call-context;
+  now: func() -> timestamp;
+  new-uuid: func() -> string;
+  has-permission: func(key: string) -> bool;
+}
+
+interface config {
+  use types.{json, host-error};
+  get: func() -> json;
+  secret: func(key: string) -> result<option<string>, host-error>;
+  binding-secret: func(key: string) -> result<option<string>, host-error>;
+  set-internal: func(key: string, value: json) -> result<_, host-error>;
+  set-secret: func(key: string, value: string) -> result<_, host-error>;
+  webhook-url: func(name: string) -> result<string, host-error>;
+}
+
+interface data {
+  use types.{id, json, host-error, page-request};
+
+  record filter { field: string, op: string, value: json }
+  record query {
+    filters: list<filter>,
+    sort: option<string>,
+    fields: list<string>,
+    expand: list<string>,
+    page: page-request,
+  }
+  record page { items: list<json>, next-cursor: option<string> }
+
+  get: func(resource-type: string, id: id) -> result<json, host-error>;
+  get-many: func(resource-type: string, ids: list<id>) -> result<list<json>, host-error>;
+  %list: func(resource-type: string, query: query) -> result<page, host-error>;
+  create: func(resource-type: string, body: json) -> result<json, host-error>;
+  update: func(resource-type: string, id: id, patch: json) -> result<json, host-error>;
+  delete: func(resource-type: string, id: id) -> result<_, host-error>;
+  invoke: func(workflow: string, input: json) -> result<json, host-error>;
+
+  get-custom-fields: func(resource-type: string, ids: list<id>) -> result<list<tuple<id, json>>, host-error>;
+  set-custom-field: func(resource-type: string, id: id, key: string, value: option<json>) -> result<_, host-error>;
+  get-external-ref: func(resource-type: string, id: id) -> result<option<string>, host-error>;
+  find-by-external-ref: func(resource-type: string, external-id: string) -> result<option<id>, host-error>;
+  set-external-ref: func(resource-type: string, id: id, external-id: option<string>) -> result<_, host-error>;
+}
+
+interface http {
+  use types.{kv, host-error};
+  record request {
+    method: string,
+    url: string,
+    headers: kv,
+    body: option<list<u8>>,
+    timeout-ms: option<u32>,
+  }
+  record response { status: u16, headers: kv, body: list<u8> }
+  send: func(request: request) -> result<response, host-error>;
+  send-all: func(requests: list<request>) -> list<result<response, host-error>>;
+}
+
+interface events {
+  use types.{json, id, host-error};
+  publish: func(name: string, subject: option<id>, payload: json) -> result<id, host-error>;
+}
+
+interface jobs {
+  use types.{json, id, timestamp, host-error};
+  record enqueue-request {
+    job: string,
+    payload: json,
+    run-at: option<timestamp>,
+    dedupe-key: option<string>,
+  }
+  enqueue: func(request: enqueue-request) -> result<id, host-error>;
+  cancel: func(id: id) -> result<bool, host-error>;
+  checkpoint: func(value: json) -> result<_, host-error>;
+}
+
+interface cache {
+  use types.{host-error};
+  get: func(key: string) -> result<option<list<u8>>, host-error>;
+  set: func(key: string, value: list<u8>, ttl-seconds: u32) -> result<_, host-error>;
+  delete: func(key: string) -> result<_, host-error>;
+  request-get: func(key: string) -> option<list<u8>>;
+  request-set: func(key: string, value: list<u8>) -> result<_, host-error>;
+}
+
+interface files {
+  use types.{id, host-error};
+  record stored-file { id: id, size: u64, content-type: string }
+  put: func(filename: string, content-type: string, body: list<u8>) -> result<stored-file, host-error>;
+  get: func(id: id) -> result<list<u8>, host-error>;
+  delete: func(id: id) -> result<_, host-error>;
+  signed-url: func(id: id, expires-in-seconds: u32) -> result<string, host-error>;
+}
+
+interface crypto {
+  use types.{host-error};
+  enum digest { sha256, sha512 }
+  hash: func(alg: digest, data: list<u8>) -> list<u8>;
+  hmac: func(alg: digest, key: list<u8>, data: list<u8>) -> list<u8>;
+  hmac-with-secret: func(alg: digest, secret-key: string, data: list<u8>) -> result<list<u8>, host-error>;
+  constant-time-eq: func(a: list<u8>, b: list<u8>) -> bool;
+  random-bytes: func(len: u32) -> result<list<u8>, host-error>;
+}
+
+interface telemetry {
+  use types.{kv};
+  enum level { trace, debug, info, warn, error }
+  log: func(level: level, message: string, fields: kv);
+  counter: func(name: string, value: u64, labels: kv);
+  histogram: func(name: string, value: f64, labels: kv);
+}
+
+interface core-services {
+  use types.{id, json, money, decimal, address, currency, host-error};
+
+  search-products: func(request: json) -> result<json, host-error>;
+  search-facets: func(request: json) -> result<json, host-error>;
+
+  record price-lookup { variant-id: id, quantity: u32 }
+  record price-row { variant-id: id, amount: money, compare-at: option<money>, price-list-id: option<id> }
+  resolve-prices: func(context: json, items: list<price-lookup>) -> result<list<price-row>, host-error>;
+
+  record stock-row { variant-id: id, stock-location-id: id, on-hand: s64, reserved: s64, backorderable: bool }
+  stock-levels: func(variant-ids: list<id>, location: option<id>) -> result<list<stock-row>, host-error>;
+
+  record tax-rate-row { id: id, name: string, rate: decimal, tax-category-id: option<id>, included-in-price: bool, country: string, region: option<string> }
+  tax-rates: func(destination: address, category-ids: list<id>) -> result<list<tax-rate-row>, host-error>;
+
+  file-url: func(file-id: id, expires-in-seconds: u32) -> result<string, host-error>;
+
+  verify-password: func(email: string, password: string) -> result<option<id>, host-error>;
+
+  record smtp-message { host: string, port: u16, username: option<string>, password-secret: option<string>, %from: string, to: list<string>, mime: list<u8> }
+  smtp-send: func(message: smtp-message) -> result<string, host-error>;
+}

@@ -1,0 +1,10 @@
+interface lifecycle {
+  use types.{call-context, plugin-error, json};
+  record setup-issue { key: string, label: string, description: string, blocking: bool }
+  self-test: func() -> result<_, plugin-error>;
+  check-connection: func(ctx: call-context, candidate: json) -> result<_, plugin-error>;
+  setup-issues: func(ctx: call-context) -> result<list<setup-issue>, plugin-error>;
+  on-enable: func(ctx: call-context) -> result<_, plugin-error>;
+  on-disable: func(ctx: call-context) -> result<_, plugin-error>;
+  on-config-change: func(ctx: call-context, changed-keys: list<string>) -> result<_, plugin-error>;
+}
