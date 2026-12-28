@@ -184,6 +184,9 @@ pub async fn consume_setup(
     )
     .await
     .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    ecom_inventory::ensure_default_location(&mut tx)
+        .await
+        .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
 
     let role_id = Uuid::now_v7();
     seed_admin_role(&tx, role_id).await?;
