@@ -55,9 +55,11 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
         let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
-        let kernel = ecom_kernel::Kernel::new(
-            ecom_kernel::Db::new(pool.clone()),
+        let db = ecom_kernel::Db::new(pool.clone());
+        let kernel = ecom_kernel::Kernel::with_ports(
+            db.clone(),
             std::sync::Arc::new(host.plugins()),
+            commerce_ports(db),
         );
         let _ = kernel.plugins.snapshot();
         let state = ecom_api::AppState::new(kernel.db.clone(), keys, kernel);
@@ -66,6 +68,18 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+pub fn commerce_ports(db: ecom_kernel::Db) -> ecom_kernel::Ports {
+    let mut ports = ecom_kernel::Ports::unimplemented();
+    let files_root = std::env::var("ECOM_FILES_ROOT").unwrap_or_else(|_| "var/files".into());
+    ports.store = std::sync::Arc::new(ecom_stores::Stores);
+    ports.publication = std::sync::Arc::new(ecom_stores::Stores);
+    ports.catalog_domain = std::sync::Arc::new(ecom_catalog::Catalog);
+    ports.inventory = std::sync::Arc::new(ecom_inventory::Inventory::new(db.clone()));
+    ports.pricing = std::sync::Arc::new(ecom_pricing::Pricing);
+    ports.file = std::sync::Arc::new(ecom_kernel::files::LocalFiles::new(db, files_root));
+    ports
 }
 
 async fn prepare_data_plane(

@@ -11,9 +11,12 @@ path = "src/lib.rs"
 
 [dependencies]
 axum = { workspace = true }
+ecom-catalog = { path = "../domains/ecom-catalog" }
 ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
+ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-kernel = { path = "../ecom-kernel" }
+ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
 sea-orm = { workspace = true }
 aes-gcm-siv = { workspace = true }
@@ -27,8 +30,12 @@ utoipa-axum = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ecom-catalog = { path = "../domains/ecom-catalog" }
 ecom-identity = { path = "../domains/ecom-identity" }
+ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-kernel = { path = "../ecom-kernel" }
+ecom-pricing = { path = "../domains/ecom-pricing" }
+ecom-stores = { path = "../domains/ecom-stores" }
 ecom-test-support = { path = "../ecom-test-support" }
 http-body-util = { workspace = true }
 sea-orm = { workspace = true }

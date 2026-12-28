@@ -8,14 +8,32 @@ use utoipa_axum::routes;
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Ecom Store API", version = "0.1.0"),
-    paths(crate::surfaces::store::store_get)
+    paths(
+        crate::surfaces::store::store_get,
+        crate::surfaces::store::product_show
+    )
 )]
 struct StoreApiDoc;
 
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Ecom Admin API", version = "0.1.0"),
-    paths(crate::surfaces::admin::admin_get)
+    paths(
+        crate::surfaces::admin::admin_get,
+        crate::surfaces::admin::products_index,
+        crate::surfaces::admin::products_create,
+        crate::surfaces::admin::products_show,
+        crate::surfaces::admin::products_update,
+        crate::surfaces::admin::variants_create,
+        crate::surfaces::admin::products_activate,
+        crate::surfaces::admin::option_types_index,
+        crate::surfaces::admin::option_types_create,
+        crate::surfaces::admin::categories_index,
+        crate::surfaces::admin::categories_create,
+        crate::surfaces::admin::files_upload,
+        crate::surfaces::admin::media_create,
+        crate::surfaces::admin::media_show
+    )
 )]
 struct AdminApiDoc;
 

@@ -23,4 +23,21 @@ impl AppState {
         );
         Self { db, keys, kernel }
     }
+
+    /// Catalog tests and the running server share the first-slice port assembly.
+    pub fn commerce(db: Db, keys: AuthKeys, files_root: impl Into<std::path::PathBuf>) -> Self {
+        let mut ports = ecom_kernel::Ports::unimplemented();
+        ports.store = Arc::new(ecom_stores::Stores);
+        ports.publication = Arc::new(ecom_stores::Stores);
+        ports.catalog_domain = Arc::new(ecom_catalog::Catalog);
+        ports.inventory = Arc::new(ecom_inventory::Inventory::new(db.clone()));
+        ports.pricing = Arc::new(ecom_pricing::Pricing);
+        ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
+        let kernel = Kernel::with_ports(
+            db.clone(),
+            Arc::new(Plugins::new(Arc::new(EmptyPluginHost))),
+            ports,
+        );
+        Self { db, keys, kernel }
+    }
 }

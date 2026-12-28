@@ -1,0 +1,580 @@
+use crate::error::ApiError;
+use crate::middleware::{LocaleContext, RequestAuth};
+use crate::state::AppState;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use ecom_catalog::{
+    activate_product, attach_media, create_category, create_option_type, create_product,
+    create_variant, get_product, list_categories, list_option_types, list_products, update_product,
+    CreateProduct, CreateVariant, UpdateProduct,
+};
+use ecom_kernel::ports::dto::FileMeta;
+use ecom_kernel::TenantContext;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct ProductInput {
+    pub name: String,
+    pub slug: Option<String>,
+    pub description: Option<String>,
+    pub sku: Option<String>,
+    pub price: Option<MoneyInput>,
+    pub stock: Option<i32>,
+    pub category_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct MoneyInput {
+    pub amount: String,
+    pub currency: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ProductPatch {
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    pub description: Option<String>,
+    pub category_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Deserialize)]
+pub struct VariantInput {
+    pub sku: Option<String>,
+    pub price: Option<MoneyInput>,
+    pub stock: Option<i32>,
+    pub options: Option<Vec<OptionPick>>,
+}
+
+#[derive(Deserialize)]
+pub struct OptionPick {
+    pub option_type_id: Uuid,
+    pub option_value_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct OptionTypeInput {
+    pub label: String,
+    pub values: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct CategoryInput {
+    pub name: String,
+    pub parent_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+pub struct MediaInput {
+    pub file_id: Uuid,
+    pub alt: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ProductBody {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub default_variant_id: Option<Uuid>,
+    pub category_ids: Vec<Uuid>,
+    pub purchasable: bool,
+    pub variants: Vec<VariantBody>,
+}
+
+#[derive(Serialize)]
+pub struct VariantBody {
+    pub id: Uuid,
+    pub sku: Option<String>,
+    pub price: Option<MoneyBody>,
+    pub stock: i32,
+    pub option_value_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+pub struct MoneyBody {
+    pub amount: String,
+    pub currency: String,
+}
+
+#[derive(Serialize)]
+pub struct ListBody<T> {
+    pub data: Vec<T>,
+}
+
+fn tenant(req: &axum::extract::Request) -> Result<TenantContext, ApiError> {
+    let auth = req
+        .extensions()
+        .get::<RequestAuth>()
+        .ok_or_else(ApiError::internal)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::store_required)?;
+    let actor = auth
+        .user_id
+        .map(|id| format!("user:{id}"))
+        .unwrap_or_else(|| "staff".into());
+    Ok(TenantContext::new(store_id, actor))
+}
+
+fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
+    ProductBody {
+        id: view.id,
+        name: view.name,
+        slug: view.slug,
+        description: view.description,
+        status: view.status,
+        default_variant_id: view.default_variant_id,
+        category_ids: view.category_ids,
+        purchasable: view.purchasable,
+        variants: view
+            .variants
+            .into_iter()
+            .map(|variant| VariantBody {
+                id: variant.id,
+                sku: variant.sku,
+                price: variant.price.map(|price| MoneyBody {
+                    amount: price.amount,
+                    currency: price.currency,
+                }),
+                stock: variant.stock,
+                option_value_ids: variant.option_value_ids,
+            })
+            .collect(),
+    }
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/products", responses((status = 200, description = "Product list")), tag = "admin")]
+pub async fn products_index(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<ListBody<ProductBody>>, ApiError> {
+    let ctx = tenant(&req)?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let rows = list_products(&tx, &state.kernel.ports)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(ListBody {
+        data: rows.into_iter().map(product_body).collect(),
+    }))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/products", responses((status = 201, description = "Product created")), tag = "admin")]
+pub async fn products_create(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    let ctx = tenant(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: ProductInput =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let created = create_product(
+        &mut tx,
+        &state.kernel.ports,
+        CreateProduct {
+            name: input.name,
+            slug: input.slug,
+            description: input.description,
+            sku: input.sku,
+            price: input.price.map(|price| price.amount),
+            stock: input.stock,
+            category_ids: input.category_ids.unwrap_or_default(),
+        },
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok((StatusCode::CREATED, Json(product_body(created))))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/products/{id}", responses((status = 200, description = "Product")), tag = "admin")]
+pub async fn products_show(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<ProductBody>, ApiError> {
+    let ctx = tenant(&req)?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let product = get_product(&tx, &state.kernel.ports, id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(product_body(product)))
+}
+
+#[utoipa::path(patch, path = "/api/v1/admin/products/{id}", responses((status = 200, description = "Product updated")), tag = "admin")]
+pub async fn products_update(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<ProductBody>, ApiError> {
+    let ctx = tenant(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: ProductPatch = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let product = update_product(
+        &mut tx,
+        &state.kernel.ports,
+        id,
+        UpdateProduct {
+            name: input.name,
+            slug: input.slug,
+            description: input.description,
+            category_ids: input.category_ids,
+        },
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(product_body(product)))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/products/{id}/variants", responses((status = 201, description = "Variant created")), tag = "admin")]
+pub async fn variants_create(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    let ctx = tenant(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: VariantInput = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let variant = create_variant(
+        &mut tx,
+        &state.kernel.ports,
+        id,
+        CreateVariant {
+            sku: input.sku,
+            price: input.price.map(|price| price.amount),
+            stock: input.stock,
+            options: input
+                .options
+                .unwrap_or_default()
+                .into_iter()
+                .map(|pick| (pick.option_type_id, pick.option_value_id))
+                .collect(),
+        },
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(VariantBody {
+            id: variant.id,
+            sku: variant.sku,
+            price: variant.price.map(|price| MoneyBody {
+                amount: price.amount,
+                currency: price.currency,
+            }),
+            stock: variant.stock,
+            option_value_ids: variant.option_value_ids,
+        }),
+    ))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/products/{id}/activate", responses((status = 200, description = "Product activated")), tag = "admin")]
+pub async fn products_activate(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<ProductBody>, ApiError> {
+    let ctx = tenant(&req)?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let product = activate_product(&mut tx, &state.kernel.ports, id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(product_body(product)))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/option_types", responses((status = 200, description = "Option types")), tag = "admin")]
+pub async fn option_types_index(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = tenant(&req)?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let rows = list_option_types(&tx)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(serde_json::json!({ "data": rows.iter().map(|row| serde_json::json!({
+        "id": row.id,
+        "name": row.name,
+        "label": row.label,
+        "values": row.values.iter().map(|value| serde_json::json!({
+            "id": value.id,
+            "name": value.name,
+            "label": value.label,
+        })).collect::<Vec<_>>()
+    })).collect::<Vec<_>>() })))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/option_types", responses((status = 201, description = "Option type created")), tag = "admin")]
+pub async fn option_types_create(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    let ctx = tenant(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: OptionTypeInput =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let created = create_option_type(&mut tx, &input.label, &input.values.unwrap_or_default())
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": created.id,
+            "name": created.name,
+            "label": created.label,
+            "values": created.values.iter().map(|value| serde_json::json!({
+                "id": value.id,
+                "name": value.name,
+                "label": value.label,
+            })).collect::<Vec<_>>()
+        })),
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/categories", responses((status = 200, description = "Categories")), tag = "admin")]
+pub async fn categories_index(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = tenant(&req)?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let rows = list_categories(&tx)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(serde_json::json!({ "data": rows.iter().map(|row| serde_json::json!({
+        "id": row.id,
+        "name": row.name,
+        "permalink": row.permalink,
+        "parent_id": row.parent_id,
+    })).collect::<Vec<_>>() })))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/categories", responses((status = 201, description = "Category created")), tag = "admin")]
+pub async fn categories_create(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    let ctx = tenant(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: CategoryInput = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let created = create_category(&mut tx, &input.name, input.parent_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": created.id,
+            "name": created.name,
+            "permalink": created.permalink,
+            "parent_id": created.parent_id,
+        })),
+    ))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/files", responses((status = 201, description = "File uploaded")), tag = "admin")]
+pub async fn files_upload(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    let ctx = tenant(&req)?;
+    let content_type = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = axum::body::to_bytes(req.into_body(), 6 * 1024 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let (filename, declared, file_bytes) = parse_multipart(&content_type, &bytes)?;
+    let stored = state
+        .kernel
+        .ports
+        .file
+        .put(
+            &ctx,
+            &file_bytes,
+            FileMeta {
+                filename,
+                content_type: declared,
+            },
+        )
+        .await
+        .map_err(ApiError::from_workflow)?;
+    state
+        .kernel
+        .ports
+        .file
+        .verify(&ctx, stored.id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": stored.id,
+            "filename": stored.filename,
+            "content_type": stored.content_type,
+            "byte_size": stored.byte_size,
+        })),
+    ))
+}
+
+fn parse_multipart(content_type: &str, body: &[u8]) -> Result<(String, String, Vec<u8>), ApiError> {
+    let boundary = content_type
+        .split("boundary=")
+        .nth(1)
+        .map(|value| value.trim().trim_matches('"'))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(ApiError::validation)?;
+    let marker = format!("--{boundary}");
+    let text_boundary = marker.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = find_subslice(&body[start..], text_boundary) {
+        let abs = start + pos;
+        if start != 0 {
+            parts.push(&body[start..abs]);
+        }
+        start = abs + text_boundary.len();
+        if body.get(start..start + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(start..start + 2) == Some(b"\r\n") {
+            start += 2;
+        }
+    }
+    for part in parts {
+        let Some(split) = find_subslice(part, b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&part[..split]);
+        let mut data = &part[split + 4..];
+        if data.ends_with(b"\r\n") {
+            data = &data[..data.len() - 2];
+        }
+        if !headers.contains("filename=") {
+            continue;
+        }
+        let filename = headers
+            .split("filename=")
+            .nth(1)
+            .and_then(|rest| rest.split('"').nth(1))
+            .unwrap_or("upload")
+            .to_string();
+        let declared = headers
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+            .and_then(|line| line.split(':').nth(1))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        return Ok((filename, declared, data.to_vec()));
+    }
+    Err(ApiError::validation())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/products/{id}/media", responses((status = 201, description = "Media attached")), tag = "admin")]
+pub async fn media_create(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    let ctx = tenant(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 256 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: MediaInput = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    state
+        .kernel
+        .ports
+        .file
+        .verify(&ctx, input.file_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let media = attach_media(&mut tx, &state.kernel.ports, id, input.file_id, input.alt)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": media.id,
+            "product_id": media.product_id,
+            "file_id": media.file_id,
+            "alt": media.alt,
+        })),
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/media/{id}", responses((status = 200, description = "Media")), tag = "admin")]
+pub async fn media_show(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = tenant(&req)?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let media = ecom_catalog::media_for_file(&tx, id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(serde_json::json!({
+        "id": media.id,
+        "product_id": media.product_id,
+        "file_id": media.file_id,
+        "alt": media.alt,
+    })))
+}
+
+// LocaleContext is read by store handlers; admin catalog writes stay on the tenant tx.
+#[allow(dead_code)]
+fn _locale(_: Option<LocaleContext>) {}
