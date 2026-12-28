@@ -10,10 +10,17 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+ecom-types = { path = "../ecom-types" }
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
+rust_decimal = { workspace = true }
 
 [dev-dependencies]
 ecom-test-support = { path = "../ecom-test-support" }
+ecom-types = { path = "../ecom-types" }
+sea-orm = { workspace = true }
 tokio = { workspace = true }
+rust_decimal = { workspace = true }
+uuid = { workspace = true }

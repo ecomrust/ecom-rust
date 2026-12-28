@@ -14,3 +14,4 @@ ecom-db = { path = "../ecom-db" }
 ecom-kernel = { path = "../ecom-kernel" }
 sea-orm = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }

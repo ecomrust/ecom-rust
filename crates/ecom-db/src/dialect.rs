@@ -1,3 +1,4 @@
+use rust_decimal::Decimal;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,3 +47,50 @@ pub const SQLITE_PRAGMAS: &[&str] = &[
     "PRAGMA busy_timeout=5000;",
     "PRAGMA synchronous=NORMAL;",
 ];
+
+/// Entity column type for scaled decimals. Scale 4 is money storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbDecimal<const SCALE: u32>(pub Decimal);
+
+impl<const SCALE: u32> DbDecimal<SCALE> {
+    pub fn new(value: Decimal) -> Result<Self, String> {
+        if value.scale() > SCALE {
+            return Err("too_many_decimals".into());
+        }
+        Ok(Self(value))
+    }
+
+    pub fn sqlite_integer(self) -> Result<i64, String> {
+        let factor = Decimal::from(10i64.pow(SCALE));
+        let scaled = (self.0 * factor).round();
+        scaled
+            .to_string()
+            .parse::<i64>()
+            .or_else(|_| {
+                scaled
+                    .trunc()
+                    .to_string()
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn from_sqlite_integer(value: i64) -> Self {
+        Self(Decimal::new(value, SCALE))
+    }
+}
+
+pub fn money_amount_column(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "numeric(19,4)",
+        Dialect::Sqlite => "INTEGER",
+    }
+}
+
+pub fn money_currency_column(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "char(3)",
+        Dialect::Sqlite => "TEXT CHECK (length(currency) = 3)",
+    }
+}

@@ -1,6 +1,7 @@
 pub use ecom_db::Dialect;
 use ecom_db::Pool;
-use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
+use uuid::Uuid;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -136,6 +137,94 @@ impl Drop for TestDb {
             .join();
         }
     }
+}
+
+pub struct TwoStores {
+    pub store_a: Uuid,
+    pub store_b: Uuid,
+}
+
+/// Insert two stores and one default channel each. Later plans reuse this fixture.
+pub async fn seed_two_stores(pool: &Pool) -> Result<TwoStores, ecom_db::DbError> {
+    let store_a = Uuid::now_v7();
+    let store_b = Uuid::now_v7();
+    seed_store(pool, store_a, "a").await?;
+    seed_store(pool, store_b, "b").await?;
+    Ok(TwoStores { store_a, store_b })
+}
+
+async fn seed_store(pool: &Pool, store_id: Uuid, code: &str) -> Result<(), ecom_db::DbError> {
+    let conn = pool.conn();
+    let txn = conn.begin().await.map_err(|e| ecom_db::DbError(e.to_string()))?;
+    match pool.dialect() {
+        Dialect::Postgres => {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT set_config('app.store_id', $1, true)",
+                [store_id.to_string().into()],
+            ))
+            .await
+            .map_err(|e| ecom_db::DbError(e.to_string()))?;
+            txn.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO stores (id, name, code, content_locale, settings, lock_version, created_at, updated_at) \
+                 VALUES ($1::uuid, $2, $3, 'en', '{}'::jsonb, 0, now(), now())",
+                [
+                    store_id.to_string().into(),
+                    format!("Store {code}").into(),
+                    code.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| ecom_db::DbError(e.to_string()))?;
+            let channel_id = Uuid::now_v7();
+            txn.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO channels (id, store_id, name, code, kind, active, is_default, settings, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, $3, $4, 'retail', true, true, '{}'::jsonb, now(), now())",
+                [
+                    channel_id.to_string().into(),
+                    store_id.to_string().into(),
+                    format!("Channel {code}").into(),
+                    format!("ch-{code}").into(),
+                ],
+            ))
+            .await
+            .map_err(|e| ecom_db::DbError(e.to_string()))?;
+        }
+        Dialect::Sqlite => {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO stores (id, name, code, content_locale, settings, lock_version, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'en', '{}', 0, datetime('now'), datetime('now'))",
+                [
+                    store_id.as_bytes().to_vec().into(),
+                    format!("Store {code}").into(),
+                    code.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| ecom_db::DbError(e.to_string()))?;
+            let channel_id = Uuid::now_v7();
+            txn.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO channels (id, store_id, name, code, kind, active, is_default, settings, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 'retail', 1, 1, '{}', datetime('now'), datetime('now'))",
+                [
+                    channel_id.as_bytes().to_vec().into(),
+                    store_id.as_bytes().to_vec().into(),
+                    format!("Channel {code}").into(),
+                    format!("ch-{code}").into(),
+                ],
+            ))
+            .await
+            .map_err(|e| ecom_db::DbError(e.to_string()))?;
+        }
+    }
+    txn.commit()
+        .await
+        .map_err(|e| ecom_db::DbError(e.to_string()))?;
+    Ok(())
 }
 
 pub fn test_dialect() -> Dialect {

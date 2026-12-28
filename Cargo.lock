@@ -1370,9 +1370,12 @@ name = "ecom-db"
 version = "0.1.0"
 dependencies = [
  "ecom-test-support",
+ "ecom-types",
+ "rust_decimal",
  "sea-orm",
  "sea-orm-migration",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1432,11 +1435,17 @@ dependencies = [
  "ecom-kernel",
  "sea-orm",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "ecom-types"
 version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "either"
