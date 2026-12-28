@@ -34,9 +34,40 @@ impl DbTx {
             .await
             .map_err(|e| DbError(e.to_string()))
     }
+
+    pub async fn into_tenant(self, store_id: Uuid, actor: &str) -> Result<Self, DbError> {
+        apply_tenant_locals(&self.inner, self.dialect, store_id, actor).await?;
+        Ok(self)
+    }
 }
 
 impl Pool {
+    pub async fn begin_global(&self) -> Result<DbTx, DbError> {
+        let inner = self
+            .conn()
+            .begin()
+            .await
+            .map_err(|e| DbError(e.to_string()))?;
+        if self.dialect() == Dialect::Postgres {
+            inner
+                .execute_unprepared(&format!(
+                    "SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"
+                ))
+                .await
+                .map_err(|e| DbError(e.to_string()))?;
+            inner
+                .execute_unprepared(&format!(
+                    "SET LOCAL statement_timeout = '{DEFAULT_STATEMENT_TIMEOUT}'"
+                ))
+                .await
+                .map_err(|e| DbError(e.to_string()))?;
+        }
+        Ok(DbTx {
+            inner,
+            dialect: self.dialect(),
+        })
+    }
+
     pub async fn begin_tenant(
         &self,
         store_id: Uuid,

@@ -44,6 +44,102 @@ impl Db {
             emitted: false,
         })
     }
+
+    pub async fn begin_global(&self) -> Result<GlobalTx, DbError> {
+        let inner = self.pool.begin_global().await?;
+        Ok(GlobalTx {
+            inner,
+            emitted: false,
+        })
+    }
+}
+
+pub struct GlobalTx {
+    inner: DbTx,
+    emitted: bool,
+}
+
+impl GlobalTx {
+    pub fn dialect(&self) -> ecom_db::Dialect {
+        self.inner.dialect()
+    }
+
+    pub fn conn(&self) -> &impl ConnectionTrait {
+        self.inner.conn()
+    }
+
+    pub async fn into_tenant(self, ctx: &TenantContext) -> Result<Tx, DbError> {
+        let inner = self
+            .inner
+            .into_tenant(ctx.store_id(), ctx.actor())
+            .await?;
+        Ok(Tx {
+            inner,
+            ctx: ctx.clone(),
+            read_only: false,
+            emitted: self.emitted,
+        })
+    }
+
+    pub async fn commit(self) -> Result<(), DbError> {
+        if self.emitted && self.inner.dialect() == ecom_db::Dialect::Postgres {
+            self.inner
+                .conn()
+                .execute_unprepared("NOTIFY ecom_outbox")
+                .await
+                .map_err(|e| DbError(e.to_string()))?;
+        }
+        self.inner.commit().await
+    }
+
+    pub async fn rollback(self) -> Result<(), DbError> {
+        self.inner.rollback().await
+    }
+
+    pub async fn emit(&mut self, name: &str, payload: &str) -> Result<Uuid, DbError> {
+        let id = Uuid::now_v7();
+        let actor = "{\"kind\":\"system\",\"source\":\"identity\"}";
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                self.inner
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "INSERT INTO system_outbox_events \
+                         (id, kind, name, version, payload, actor, context, status, attempts, available_at) \
+                         VALUES ($1::uuid, 'event', $2, 1, $3::jsonb, $4::jsonb, '{}'::jsonb, 'pending', 0, now())",
+                        [
+                            id.to_string().into(),
+                            name.to_string().into(),
+                            payload.to_string().into(),
+                            actor.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+            }
+            ecom_db::Dialect::Sqlite => {
+                self.inner
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO system_outbox_events \
+                         (id, kind, name, version, payload, actor, context, status, attempts, available_at) \
+                         VALUES (?, 'event', ?, 1, ?, ?, '{}', 'pending', 0, datetime('now'))",
+                        [
+                            id.as_bytes().to_vec().into(),
+                            name.to_string().into(),
+                            payload.to_string().into(),
+                            actor.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+            }
+        }
+        self.emitted = true;
+        Ok(id)
+    }
 }
 
 pub struct Tx {
@@ -64,6 +160,10 @@ impl Tx {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub fn dialect(&self) -> ecom_db::Dialect {
+        self.inner.dialect()
     }
 
     pub fn conn(&self) -> &impl ConnectionTrait {

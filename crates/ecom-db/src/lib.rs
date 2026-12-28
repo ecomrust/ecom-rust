@@ -5,6 +5,7 @@ pub mod migrations;
 pub mod pool;
 pub mod rls;
 pub mod schema;
+pub mod system;
 pub mod tx;
 
 pub use dialect::{DbDecimal, Dialect};
