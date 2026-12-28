@@ -1,0 +1,223 @@
+use crate::context::TenantContext;
+use ecom_db::Pool;
+use ecom_db::pool::DbError;
+use ecom_db::tx::DbTx;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Db {
+    pool: Pool,
+}
+
+impl Db {
+    pub fn new(pool: Pool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub async fn begin(&self, ctx: &TenantContext) -> Result<Tx, DbError> {
+        let inner = self
+            .pool
+            .begin_tenant(ctx.store_id(), ctx.actor(), false)
+            .await?;
+        Ok(Tx {
+            inner,
+            ctx: ctx.clone(),
+            read_only: false,
+            emitted: false,
+        })
+    }
+
+    pub async fn begin_read(&self, ctx: &TenantContext) -> Result<Tx, DbError> {
+        let inner = self
+            .pool
+            .begin_tenant(ctx.store_id(), ctx.actor(), true)
+            .await?;
+        Ok(Tx {
+            inner,
+            ctx: ctx.clone(),
+            read_only: true,
+            emitted: false,
+        })
+    }
+}
+
+pub struct Tx {
+    inner: DbTx,
+    ctx: TenantContext,
+    read_only: bool,
+    emitted: bool,
+}
+
+impl Tx {
+    pub fn ctx(&self) -> &TenantContext {
+        &self.ctx
+    }
+
+    pub fn store_id(&self) -> Uuid {
+        self.ctx.store_id()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn conn(&self) -> &impl ConnectionTrait {
+        self.inner.conn()
+    }
+
+    pub async fn commit(self) -> Result<(), DbError> {
+        if self.emitted && self.inner.dialect() == ecom_db::Dialect::Postgres {
+            self.inner
+                .conn()
+                .execute_unprepared("NOTIFY ecom_outbox")
+                .await
+                .map_err(|e| DbError(e.to_string()))?;
+        }
+        self.inner.commit().await
+    }
+
+    pub async fn rollback(self) -> Result<(), DbError> {
+        self.inner.rollback().await
+    }
+
+    /// Insert an outbox event in the caller transaction.
+    pub async fn emit(&mut self, name: &str, payload: &str) -> Result<Uuid, DbError> {
+        if self.read_only {
+            return Err(DbError("cannot emit on a read-only transaction".into()));
+        }
+        let id = Uuid::now_v7();
+        let store_id = self.store_id();
+        let actor = format!(
+            "{{\"kind\":\"system\",\"source\":\"{}\"}}",
+            self.ctx.actor().replace('"', "")
+        );
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                self.inner
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "INSERT INTO outbox_events \
+                         (id, store_id, kind, name, version, payload, actor, context, status, attempts, available_at) \
+                         VALUES ($1::uuid, $2::uuid, 'event', $3, 1, $4::jsonb, $5::jsonb, '{}'::jsonb, 'pending', 0, now())",
+                        [
+                            id.to_string().into(),
+                            store_id.to_string().into(),
+                            name.to_string().into(),
+                            payload.to_string().into(),
+                            actor.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+            }
+            ecom_db::Dialect::Sqlite => {
+                self.inner
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO outbox_events \
+                         (id, store_id, kind, name, version, payload, actor, context, status, attempts, available_at) \
+                         VALUES (?, ?, 'event', ?, 1, ?, ?, '{}', 'pending', 0, datetime('now'))",
+                        [
+                            id.as_bytes().to_vec().into(),
+                            store_id.as_bytes().to_vec().into(),
+                            name.to_string().into(),
+                            payload.to_string().into(),
+                            actor.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+            }
+        }
+        self.emitted = true;
+        Ok(id)
+    }
+
+    /// Count channels for this tenant. Always filters `store_id` even with RLS.
+    pub async fn count_channels(&self) -> Result<i64, DbError> {
+        let store_id = self.store_id();
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                let row = self
+                    .inner
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*)::bigint AS n FROM channels WHERE store_id = $1::uuid",
+                        [store_id.to_string().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?
+                    .ok_or_else(|| DbError("count channels returned no row".into()))?;
+                row.try_get("", "n").map_err(|e| DbError(e.to_string()))
+            }
+            ecom_db::Dialect::Sqlite => {
+                let row = self
+                    .inner
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT count(*) AS n FROM channels WHERE store_id = ?",
+                        [store_id.as_bytes().to_vec().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?
+                    .ok_or_else(|| DbError("count channels returned no row".into()))?;
+                row.try_get("", "n").map_err(|e| DbError(e.to_string()))
+            }
+        }
+    }
+
+    pub async fn channel_store_ids(&self) -> Result<Vec<Uuid>, DbError> {
+        let store_id = self.store_id();
+        match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => {
+                let rows = self
+                    .inner
+                    .conn()
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT store_id::text AS store_id FROM channels WHERE store_id = $1::uuid",
+                        [store_id.to_string().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    let raw: String = row
+                        .try_get("", "store_id")
+                        .map_err(|e| DbError(e.to_string()))?;
+                    ids.push(Uuid::parse_str(&raw).map_err(|e| DbError(e.to_string()))?);
+                }
+                Ok(ids)
+            }
+            ecom_db::Dialect::Sqlite => {
+                let rows = self
+                    .inner
+                    .conn()
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT store_id FROM channels WHERE store_id = ?",
+                        [store_id.as_bytes().to_vec().into()],
+                    ))
+                    .await
+                    .map_err(|e| DbError(e.to_string()))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    let raw: Vec<u8> = row
+                        .try_get("", "store_id")
+                        .map_err(|e| DbError(e.to_string()))?;
+                    ids.push(Uuid::from_slice(&raw).map_err(|e| DbError(e.to_string()))?);
+                }
+                Ok(ids)
+            }
+        }
+    }
+}

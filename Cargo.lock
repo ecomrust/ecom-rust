@@ -1351,6 +1351,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ecom-db",
+ "ecom-jobs",
  "figment",
  "serde",
  "tokio",
@@ -1393,12 +1394,26 @@ dependencies = [
  "apalis",
  "apalis-postgres",
  "apalis-sqlite",
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-test-support",
+ "sea-orm",
  "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "ecom-kernel"
 version = "0.1.0"
+dependencies = [
+ "ecom-db",
+ "ecom-test-support",
+ "sea-orm",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "ecom-leptos-pin"
