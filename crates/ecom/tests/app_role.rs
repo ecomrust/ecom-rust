@@ -20,7 +20,7 @@ fn free_port() -> u16 {
 fn spawn_server(url: &str, port: u16) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_ecom"))
         .arg("server")
-        .env("ECOM_MODE", "test")
+        .env("ECOM_MODE", "development")
         .env("ECOM_DATABASE__URL", url)
         .env("ECOM_SERVER__BIND", format!("127.0.0.1:{port}"))
         .stdout(Stdio::null())
