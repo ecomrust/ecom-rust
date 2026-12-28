@@ -10,5 +10,9 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+ecom-db = { path = "../../ecom-db" }
 ecom-kernel = { path = "../../ecom-kernel" }
 ecom-types = { path = "../../ecom-types" }
+sea-orm = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
