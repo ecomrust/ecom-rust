@@ -11,8 +11,11 @@ path = "src/lib.rs"
 
 [dependencies]
 axum = { workspace = true }
+ecom-api = { path = "../ecom-api" }
 ecom-db = { path = "../ecom-db" }
+ecom-identity = { path = "../domains/ecom-identity" }
 ecom-jobs = { path = "../ecom-jobs" }
+ecom-kernel = { path = "../ecom-kernel" }
 figment = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
