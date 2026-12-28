@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ecom_kernel::permissions::catalog_contains;
 use ecom_kernel::{Db, EmptyPluginHost, Kernel, Plugins, TenantContext};
 use ecom_test_support::TestDb;
 use uuid::Uuid;
@@ -25,4 +26,11 @@ async fn kernel_holds_unimplemented_ports_and_marketplace_ports_stay_none() {
         .expect_err("store port starts unimplemented");
     assert_eq!(err.code, "port_unimplemented");
     tx.commit().await.expect("commit");
+}
+
+#[test]
+fn catalog_accepts_product_and_order_keys_and_rejects_unknown() {
+    assert!(catalog_contains("write_products"));
+    assert!(catalog_contains("write_orders"));
+    assert!(!catalog_contains("write_unknown_slice_key"));
 }
