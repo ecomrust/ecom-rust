@@ -11,8 +11,8 @@ use std::sync::Arc;
 pub use error::HostError;
 pub use manifest::{HOST_API_VERSION, host_api_matches, parse_manifest};
 pub use package::{
-    BUNDLED_TAX_MANIFEST, BUNDLED_TAX_WASM, Package, bundled_package, digest_hex, read_package_dir,
-    resolve_source,
+    BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_TAX_MANIFEST, BUNDLED_TAX_WASM,
+    Package, bundled_package, digest_hex, read_package_dir, resolve_source,
 };
 pub use runtime::Runtime;
 
@@ -35,7 +35,10 @@ impl Host {
 
     pub async fn install(&self, source: &str) -> Result<(), HostError> {
         let source = source.trim();
-        if source != "ecom.tax" && source != "bundled:ecom.tax" {
+        if !matches!(
+            source,
+            "ecom.tax" | "bundled:ecom.tax" | "ecom.payments" | "bundled:ecom.payments"
+        ) {
             return Err(HostError::new(
                 "untrusted_publisher",
                 "unsigned plugin packages load only in development with plugins.allow_unsigned",

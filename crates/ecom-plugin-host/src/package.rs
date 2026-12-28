@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 pub const BUNDLED_TAX_MANIFEST: &str = include_str!("../../../plugins/ecom.tax/plugin.toml");
 pub const BUNDLED_TAX_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ecom.tax/component.wasm"));
+pub const BUNDLED_PAYMENTS_MANIFEST: &str =
+    include_str!("../../../plugins/ecom.payments/plugin.toml");
+pub const BUNDLED_PAYMENTS_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ecom.payments/component.wasm"));
 
 #[derive(Debug, Clone)]
 pub struct Package {
@@ -19,19 +23,26 @@ pub struct Package {
 }
 
 pub fn bundled_package(id: &str) -> Result<Package, HostError> {
-    if id != "ecom.tax" {
-        return Err(HostError::new(
+    match id {
+        "ecom.tax" => package_from_parts(
+            BUNDLED_TAX_MANIFEST,
+            BUNDLED_TAX_WASM.to_vec(),
+            "bundled",
+            "bundled:ecom.tax".into(),
+            true,
+        ),
+        "ecom.payments" => package_from_parts(
+            BUNDLED_PAYMENTS_MANIFEST,
+            BUNDLED_PAYMENTS_WASM.to_vec(),
+            "bundled",
+            "bundled:ecom.payments".into(),
+            true,
+        ),
+        _ => Err(HostError::new(
             "invalid_package",
             format!("unknown bundled package {id}"),
-        ));
+        )),
     }
-    package_from_parts(
-        BUNDLED_TAX_MANIFEST,
-        BUNDLED_TAX_WASM.to_vec(),
-        "bundled",
-        "bundled:ecom.tax".into(),
-        true,
-    )
 }
 
 pub fn read_package_dir(dir: &Path) -> Result<Package, HostError> {
@@ -89,6 +100,9 @@ pub fn resolve_source(source: &str) -> Result<Package, HostError> {
     let source = source.trim();
     if source == "ecom.tax" || source == "bundled:ecom.tax" {
         return bundled_package("ecom.tax");
+    }
+    if source == "ecom.payments" || source == "bundled:ecom.payments" {
+        return bundled_package("ecom.payments");
     }
     let path = PathBuf::from(source);
     if path.is_dir() {

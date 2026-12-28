@@ -1,6 +1,6 @@
 mod config;
 
-pub use config::{load_config, validate_mode, Config, DatabaseConfig, PluginsConfig, ServerConfig};
+pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -32,7 +32,10 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         std::sync::Arc::new(host.plugins()),
     );
     let _ = kernel.plugins.snapshot();
-    let bundled = matches!(source.trim(), "ecom.tax" | "bundled:ecom.tax");
+    let bundled = matches!(
+        source.trim(),
+        "ecom.tax" | "bundled:ecom.tax" | "ecom.payments" | "bundled:ecom.payments"
+    );
     if bundled {
         host.install(source).await?;
         return Ok(());
@@ -105,7 +108,7 @@ async fn prepare_data_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use figment::{providers::Serialized, Figment};
+    use figment::{Figment, providers::Serialized};
 
     #[test]
     fn defaults_mode_and_bind() {
