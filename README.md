@@ -14,4 +14,26 @@ cargo run -p ecom -- --help
 
 `rust-toolchain.toml` pins Rust 1.101.0.
 
-Migrate and the full server runtime land in later plans. A development `ecom server` currently serves `GET /health/live` on `0.0.0.0:8080` before migrate.
+## Migrate
+
+Create PostgreSQL roles `ecom_owner`, `ecom_app` (`NOSUPERUSER NOBYPASSRLS`), and `ecom_system` (`NOLOGIN BYPASSRLS`). `ecom migrate` uses `ECOM_DATABASE__MIGRATION_URL` as `ecom_owner`. The server uses `ECOM_DATABASE__URL` as `ecom_app`. Production refuses a SQLite URL.
+
+PostgreSQL 18:
+
+```bash
+export ECOM_DATABASE__MIGRATION_URL='postgres://ecom_owner@127.0.0.1:5432/ecom'
+export ECOM_DATABASE__URL='postgres://ecom_app@127.0.0.1:5432/ecom'
+cargo run -p ecom -- migrate
+cargo run -p ecom -- server
+```
+
+SQLite, development only:
+
+```bash
+export ECOM_DATABASE__MIGRATION_URL='sqlite://ecom.sqlite?mode=rwc'
+export ECOM_DATABASE__URL='sqlite://ecom.sqlite?mode=rwc'
+cargo run -p ecom -- migrate
+cargo run -p ecom -- server
+```
+
+A development `ecom server` still serves `GET /health/live` on `0.0.0.0:8080` when no database URL is set. A data-plane start needs a migrated database and the `ecom_app` URL.
