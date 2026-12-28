@@ -10,6 +10,8 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub database: DatabaseConfig,
+    #[serde(default)]
+    pub plugins: PluginsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +25,12 @@ pub struct DatabaseConfig {
     pub migration_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginsConfig {
+    #[serde(default)]
+    pub allow_unsigned: bool,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -31,6 +39,7 @@ impl Default for Config {
                 bind: "0.0.0.0:8080".into(),
             },
             database: DatabaseConfig::default(),
+            plugins: PluginsConfig::default(),
         }
     }
 }

@@ -1,6 +1,6 @@
 mod config;
 
-pub use config::{Config, DatabaseConfig, ServerConfig, load_config};
+pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -32,7 +32,18 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         std::sync::Arc::new(host.plugins()),
     );
     let _ = kernel.plugins.snapshot();
-    host.install(source).await?;
+    let bundled = matches!(source.trim(), "ecom.tax" | "bundled:ecom.tax");
+    if bundled {
+        host.install(source).await?;
+        return Ok(());
+    }
+    if config.mode != "development" || !config.plugins.allow_unsigned {
+        return Err(
+            "unsigned plugin packages load only in development with plugins.allow_unsigned".into(),
+        );
+    }
+    let package = ecom_plugin_host::resolve_source(source)?;
+    host.install_package(package).await?;
     Ok(())
 }
 

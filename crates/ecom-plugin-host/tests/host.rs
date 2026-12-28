@@ -40,10 +40,8 @@ async fn install_bundled_ecom_tax() {
 }
 
 fn fixture_package(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ecom-plugin-fixture-{name}-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("ecom-plugin-fixture-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("fixture dir");
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -76,4 +74,17 @@ async fn incompatible_host_api_is_rejected() {
 
     let _ = fs::remove_dir_all(&compatible);
     let _ = fs::remove_dir_all(&incompatible);
+}
+
+#[tokio::test]
+async fn unsigned_directory_install_is_rejected() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let dir = fixture_package("compatible-host-api");
+    let err = host
+        .install(dir.to_str().expect("fixture path"))
+        .await
+        .expect_err("directory install must refuse unsigned packages");
+    assert_eq!(err.code, "untrusted_publisher");
+    let _ = fs::remove_dir_all(&dir);
 }

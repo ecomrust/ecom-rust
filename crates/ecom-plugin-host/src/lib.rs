@@ -34,6 +34,13 @@ impl Host {
     }
 
     pub async fn install(&self, source: &str) -> Result<(), HostError> {
+        let source = source.trim();
+        if source != "ecom.tax" && source != "bundled:ecom.tax" {
+            return Err(HostError::new(
+                "untrusted_publisher",
+                "unsigned plugin packages load only in development with plugins.allow_unsigned",
+            ));
+        }
         let package = resolve_source(source)?;
         self.inner.install(package, "cli").await
     }
