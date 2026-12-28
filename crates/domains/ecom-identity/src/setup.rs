@@ -292,11 +292,11 @@ async fn seed_admin_role(tx: &ecom_kernel::Tx, role_id: Uuid) -> Result<(), Iden
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "INSERT INTO roles (id, store_id, audience, name, permissions, is_owner, mutable, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'store', 'admin', '[]'::jsonb, true, false, now(), now())"
+             VALUES ($1::uuid, $2::uuid, 'store', 'admin', $3::jsonb, true, false, now(), now())"
         }
         Dialect::Sqlite => {
             "INSERT INTO roles (id, store_id, audience, name, permissions, is_owner, mutable, created_at, updated_at) \
-             VALUES (?, ?, 'store', 'admin', '[]', 1, 0, datetime('now'), datetime('now'))"
+             VALUES (?, ?, 'store', 'admin', ?, 1, 0, datetime('now'), datetime('now'))"
         }
     };
     tx.conn()
@@ -306,6 +306,9 @@ async fn seed_admin_role(tx: &ecom_kernel::Tx, role_id: Uuid) -> Result<(), Iden
             [
                 uuid_val(tx.dialect(), role_id),
                 uuid_val(tx.dialect(), tx.store_id()),
+                serde_json::to_string(ecom_kernel::permissions::FOUNDATION_ADMIN_KEYS)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
             ],
         ))
         .await

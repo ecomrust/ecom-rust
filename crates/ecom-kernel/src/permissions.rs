@@ -1,0 +1,96 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PermissionKey(Cow<'static, str>);
+
+impl PermissionKey {
+    pub const fn from_static(key: &'static str) -> Self {
+        Self(Cow::Borrowed(key))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionSet {
+    keys: BTreeSet<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Forbidden {
+    pub code: &'static str,
+    pub required_permission: String,
+}
+
+impl std::fmt::Display for Forbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "missing permission {}", self.required_permission)
+    }
+}
+
+impl std::error::Error for Forbidden {}
+
+impl PermissionSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_keys<I, S>(keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = Self::new();
+        for key in keys {
+            set.insert(key.as_ref());
+        }
+        set
+    }
+
+    pub fn insert(&mut self, key: &str) {
+        self.keys.insert(key.to_string());
+        if let Some(scope) = key.strip_prefix("write_") {
+            self.keys.insert(format!("read_{scope}"));
+        }
+    }
+
+    pub fn contains(&self, key: &PermissionKey) -> bool {
+        self.keys.contains(key.as_str())
+    }
+
+    pub fn require(&self, key: &PermissionKey) -> Result<(), Forbidden> {
+        if self.contains(key) {
+            Ok(())
+        } else {
+            Err(Forbidden {
+                code: "access_denied",
+                required_permission: key.as_str().to_string(),
+            })
+        }
+    }
+}
+
+/// Store-audience keys needed by foundation skeleton routes. Seller and company keys stay later.
+pub const FOUNDATION_ADMIN_KEYS: &[&str] = &[
+    "read_dashboard",
+    "read_settings",
+    "write_settings",
+    "read_staff",
+    "write_staff",
+    "read_api_keys",
+    "write_api_keys",
+];
+
+pub fn admin_role_permissions() -> PermissionSet {
+    PermissionSet::from_keys(FOUNDATION_ADMIN_KEYS.iter().copied())
+}
+
+pub fn catalog_contains(key: &str) -> bool {
+    FOUNDATION_ADMIN_KEYS.contains(&key)
+        || key
+            .strip_prefix("read_")
+            .is_some_and(|scope| FOUNDATION_ADMIN_KEYS.contains(&format!("write_{scope}").as_str()))
+}

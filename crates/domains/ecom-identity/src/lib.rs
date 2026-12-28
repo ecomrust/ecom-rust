@@ -1,3 +1,4 @@
+pub mod access;
 pub mod credentials;
 pub mod setup;
 pub mod sql;
