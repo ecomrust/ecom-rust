@@ -7,7 +7,7 @@ pub mod tx;
 use std::sync::Arc;
 
 pub use context::TenantContext;
-pub use plugins::{EmptyPluginHost, PluginHost, PluginSnapshot, Plugins};
+pub use plugins::{EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
 pub use ports::Ports;
 pub use tx::{Db, GlobalTx, Tx};
 

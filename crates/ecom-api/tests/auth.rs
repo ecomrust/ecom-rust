@@ -35,10 +35,7 @@ async fn seeded() -> Fixture {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState {
-        db: db.clone(),
-        keys: keys.clone(),
-    });
+    let app = build_router(AppState::foundation(db.clone(), keys.clone()));
     Fixture {
         test_db,
         db,

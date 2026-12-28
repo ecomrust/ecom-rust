@@ -1,5 +1,5 @@
-use ecom_api::{AppState, build_router};
-use ecom_identity::{AuthKeys, SetupInput, consume_setup, create_secret_key, issue_setup_token};
+use ecom_api::{build_router, AppState};
+use ecom_identity::{consume_setup, create_secret_key, issue_setup_token, AuthKeys, SetupInput};
 use ecom_kernel::{Db, TenantContext};
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
@@ -35,10 +35,7 @@ async fn seeded() -> Fixture {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState {
-        db: db.clone(),
-        keys: keys.clone(),
-    });
+    let app = build_router(AppState::foundation(db.clone(), keys.clone()));
     Fixture {
         test_db,
         db,

@@ -1,7 +1,7 @@
-use ecom_api::{AppState, build_router};
-use ecom_identity::{AuthKeys, SetupInput, consume_setup, issue_setup_token};
+use ecom_api::{build_router, AppState};
+use ecom_identity::{consume_setup, issue_setup_token, AuthKeys, SetupInput};
 use ecom_kernel::Db;
-use ecom_test_support::{TestDb, test_dialect};
+use ecom_test_support::{test_dialect, TestDb};
 use http_body_util::BodyExt;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ async fn seeded() -> Seed {
     )
     .await
     .expect("setup");
-    let app = build_router(AppState { db, keys });
+    let app = build_router(AppState::foundation(db, keys));
     Seed {
         db: test_db,
         app,
