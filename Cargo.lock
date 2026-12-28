@@ -1515,12 +1515,16 @@ dependencies = [
  "ecom-inventory",
  "ecom-jobs",
  "ecom-kernel",
+ "ecom-platform",
  "ecom-plugin-host",
  "ecom-pricing",
  "ecom-stores",
+ "ecom-test-support",
  "figment",
  "serde",
+ "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

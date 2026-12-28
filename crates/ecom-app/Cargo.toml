@@ -19,8 +19,14 @@ ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-jobs = { path = "../ecom-jobs" }
 ecom-kernel = { path = "../ecom-kernel" }
 ecom-plugin-host = { path = "../ecom-plugin-host" }
+ecom-platform = { path = "../domains/ecom-platform" }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
 figment = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+ecom-test-support = { path = "../ecom-test-support" }
+serde_json = { workspace = true }
+uuid = { workspace = true }
