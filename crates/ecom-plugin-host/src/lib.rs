@@ -5,7 +5,7 @@ mod package;
 mod runtime;
 
 use ecom_db::Pool;
-use ecom_kernel::{PluginHost, PluginSnapshot, Plugins};
+use ecom_kernel::{PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
 use std::sync::Arc;
 
 pub use error::HostError;
@@ -54,5 +54,53 @@ impl Host {
 impl PluginHost for Host {
     fn snapshot(&self) -> PluginSnapshot {
         self.inner.snapshot()
+    }
+
+    async fn invoke_payment_provider(
+        &self,
+        provider: &str,
+        operation: &str,
+        input: &str,
+    ) -> Result<String, PluginInvokeError> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(input).map_err(|e| PluginInvokeError {
+                code: "tenant_required",
+                message: e.to_string(),
+            })?;
+        let store_id = parsed
+            .get("store_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .ok_or(PluginInvokeError {
+                code: "tenant_required",
+                message: "payment invoke requires a tenant store id".into(),
+            })?;
+        let component = self
+            .inner
+            .payment_component(provider)
+            .ok_or(PluginInvokeError {
+                code: "plugin_unavailable",
+                message: "payment provider is unavailable".into(),
+            })?;
+        let pre = self
+            .inner
+            .runtime
+            .compile(&component)
+            .map_err(|err| PluginInvokeError {
+                code: "plugin_unavailable",
+                message: err.message,
+            })?;
+        self.inner
+            .runtime
+            .invoke_payment(&pre, store_id, provider, operation, &parsed)
+            .await
+            .map_err(|err| PluginInvokeError {
+                code: if err.code == "tenant_required" {
+                    "tenant_required"
+                } else {
+                    "plugin_unavailable"
+                },
+                message: err.message,
+            })
     }
 }
