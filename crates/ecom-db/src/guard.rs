@@ -7,6 +7,38 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "markets",
         "foundation_money_probes",
         "outbox_events",
+        "carts",
+        "files",
+        "products",
+        "variants",
+        "option_types",
+        "option_values",
+        "product_option_types",
+        "variant_option_values",
+        "categories",
+        "category_paths",
+        "product_categories",
+        "media_items",
+        "variant_media_items",
+        "slug_histories",
+        "product_publications",
+        "category_publications",
+        "search_documents",
+        "search_documents_fts",
+        "prices",
+        "stock_locations",
+        "stock_levels",
+        "customers",
+        "addresses",
+        "delivery_methods",
+        "orders",
+        "line_items",
+        "stock_reservations",
+        "payment_methods",
+        "payments",
+        "customer_credentials",
+        "customer_sessions",
+        "number_sequences",
     ];
     let touches_tenant = TABLES.iter().any(|table| {
         lower.contains(&format!(" {table} "))
@@ -37,5 +69,26 @@ pub fn development_guard_enabled() -> bool {
     match std::env::var("ECOM_MODE").ok().as_deref() {
         Some("production") => false,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tenant_sql_is_scoped;
+
+    #[test]
+    fn new_tenant_tables_require_store_id() {
+        assert!(!tenant_sql_is_scoped("SELECT id FROM products"));
+        assert!(tenant_sql_is_scoped(
+            "SELECT id FROM products WHERE store_id = $1"
+        ));
+        assert!(!tenant_sql_is_scoped("SELECT id FROM payments"));
+        assert!(tenant_sql_is_scoped(
+            "SELECT id FROM payments WHERE store_id = $1"
+        ));
+        assert!(!tenant_sql_is_scoped("SELECT id FROM carts"));
+        assert!(tenant_sql_is_scoped(
+            "SELECT id FROM carts WHERE store_id = $1"
+        ));
     }
 }
