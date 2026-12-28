@@ -25,6 +25,13 @@ pub mod dto {
                 message: format!("{port} is not implemented"),
             }
         }
+
+        pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+            Self {
+                code,
+                message: message.into(),
+            }
+        }
     }
 
     impl std::fmt::Display for WorkflowError {
@@ -87,6 +94,14 @@ pub mod dto {
     pub struct StockLine {
         pub variant_id: Uuid,
         pub quantity: i32,
+    }
+
+    /// First-slice stock write. `count_on_hand` replaces the default-location count.
+    #[derive(Clone, Debug)]
+    pub struct LevelUpsert {
+        pub variant_id: Uuid,
+        pub location_id: Uuid,
+        pub count_on_hand: i32,
     }
 
     #[derive(Clone, Debug)]
@@ -262,6 +277,11 @@ pub trait InventoryPort: Send + Sync {
         items: &[StockLine],
     ) -> Result<(), WorkflowError>;
     async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError>;
+    async fn upsert_levels(
+        &self,
+        tx: &mut Tx,
+        rows: &[LevelUpsert],
+    ) -> Result<u32, WorkflowError>;
 }
 
 #[async_trait::async_trait]
@@ -376,6 +396,7 @@ pub trait FilePort: Send + Sync {
         tx: &Tx,
         ids: &[Uuid],
     ) -> Result<HashMap<Uuid, FileInfo>, WorkflowError>;
+    async fn verify(&self, tenant: &TenantContext, id: Uuid) -> Result<FileInfo, WorkflowError>;
     async fn claim(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError>;
 }
 
@@ -535,6 +556,13 @@ impl InventoryPort for Unimplemented {
         Err(missing("InventoryPort"))
     }
     async fn ensure_default_location(&self, _tx: &mut Tx) -> Result<Uuid, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn upsert_levels(
+        &self,
+        _tx: &mut Tx,
+        _rows: &[LevelUpsert],
+    ) -> Result<u32, WorkflowError> {
         Err(missing("InventoryPort"))
     }
 }
@@ -708,6 +736,9 @@ impl FilePort for Unimplemented {
         _tx: &Tx,
         _ids: &[Uuid],
     ) -> Result<HashMap<Uuid, FileInfo>, WorkflowError> {
+        Err(missing("FilePort"))
+    }
+    async fn verify(&self, _tenant: &TenantContext, _id: Uuid) -> Result<FileInfo, WorkflowError> {
         Err(missing("FilePort"))
     }
     async fn claim(&self, _tx: &mut Tx, _id: Uuid) -> Result<FileInfo, WorkflowError> {
