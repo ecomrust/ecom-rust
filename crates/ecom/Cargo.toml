@@ -12,3 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 ecom-cli = { path = "../ecom-cli" }
+
+[dev-dependencies]
+ecom-test-support = { path = "../ecom-test-support" }
+tokio = { workspace = true }

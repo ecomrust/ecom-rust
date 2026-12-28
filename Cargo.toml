@@ -36,6 +36,11 @@ sea-orm = { version = "=2.0.4", features = [
     "with-json",
     "with-time",
 ] }
+sea-orm-migration = { version = "=2.0.4", features = [
+    "sqlx-postgres",
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+] }
 sqlx = { version = "=0.9.1", default-features = false }
 tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "net"] }
 clap = { version = "=4.6.10", features = ["derive"] }
