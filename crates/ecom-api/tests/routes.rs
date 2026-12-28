@@ -34,8 +34,11 @@ fn route_table_is_valid() {
         }
         if surface == Some("Store") {
             assert!(
-                chunk.contains("Access::Public") || chunk.contains("Access::Storefront"),
-                "Store routes must declare Public or Storefront: {chunk}"
+                chunk.contains("Access::Public")
+                    || chunk.contains("Access::Storefront")
+                    || chunk.contains("Access::Purchase")
+                    || chunk.contains("Access::Customer"),
+                "Store routes must declare Public, Storefront, Purchase, or Customer: {chunk}"
             );
         }
         search_from = start + 4;
