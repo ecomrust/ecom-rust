@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ecom",
+    "crates/ecom-cli",
+    "crates/ecom-app",
+    "crates/ecom-types",
+    "crates/ecom-kernel",
+    "crates/ecom-db",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ecomrust/ecom-rust"
+publish = false
+
+[workspace.dependencies]
+axum = "=0.8.9"
+sea-orm = { version = "=2.0.4", features = [
+    "sqlx-postgres",
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+    "macros",
+    "with-uuid",
+    "with-rust_decimal",
+    "with-json",
+    "with-time",
+] }
+sqlx = { version = "=0.9.1", default-features = false }
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread"] }
