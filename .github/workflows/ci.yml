@@ -1,0 +1,148 @@
+name: ci
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.101.0 and wasm targets
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          rustup target add wasm32-unknown-unknown wasm32-wasip2
+          rustc --version
+      - name: Install cargo-nextest 0.9.154
+        run: cargo install cargo-nextest --locked --version 0.9.154
+      - name: Unit tests
+        run: cargo nextest run --workspace --lib --profile ci
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: local-ecom-test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      ECOM_TEST_PG_PASSWORD: local-ecom-test
+      ECOM_TEST_PG_ADMIN: postgres://postgres:local-ecom-test@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.101.0 and wasm targets
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          rustup target add wasm32-unknown-unknown wasm32-wasip2
+          rustc --version
+      - name: Install cargo-nextest 0.9.154
+        run: cargo install cargo-nextest --locked --version 0.9.154
+      - name: Require PostgreSQL 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          version="$(PGPASSWORD=local-ecom-test psql -h 127.0.0.1 -U postgres -d postgres -tAc 'SHOW server_version')"
+          echo "server_version=${version}"
+          case "${version}" in
+            18*) ;;
+            *)
+              echo "PostgreSQL 18 failed to start: ${version}"
+              exit 1
+              ;;
+          esac
+      - name: Create database roles
+        run: |
+          PGPASSWORD=local-ecom-test psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE ecom_owner LOGIN PASSWORD 'local-ecom-test' NOSUPERUSER NOBYPASSRLS CREATEDB;
+          CREATE ROLE ecom_app LOGIN PASSWORD 'local-ecom-test' NOSUPERUSER NOBYPASSRLS;
+          CREATE ROLE ecom_system NOLOGIN BYPASSRLS NOSUPERUSER;
+          GRANT ecom_system TO ecom_owner;
+          SQL
+      - name: PostgreSQL integration tests
+        run: ECOM_TEST_DB=postgres cargo nextest run --workspace --profile ci -E 'not binary(isolation)'
+
+  sqlite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.101.0 and wasm targets
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          rustup target add wasm32-unknown-unknown wasm32-wasip2
+          rustc --version
+      - name: Install cargo-nextest 0.9.154
+        run: cargo install cargo-nextest --locked --version 0.9.154
+      - name: SQLite integration tests
+        run: ECOM_TEST_DB=sqlite cargo nextest run --workspace --profile ci -E 'not binary(isolation)'
+
+  isolation:
+    needs: postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: local-ecom-test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      ECOM_TEST_PG_PASSWORD: local-ecom-test
+      ECOM_TEST_PG_ADMIN: postgres://postgres:local-ecom-test@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.101.0 and wasm targets
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          rustup target add wasm32-unknown-unknown wasm32-wasip2
+          rustc --version
+      - name: Install cargo-nextest 0.9.154
+        run: cargo install cargo-nextest --locked --version 0.9.154
+      - name: Require PostgreSQL 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          version="$(PGPASSWORD=local-ecom-test psql -h 127.0.0.1 -U postgres -d postgres -tAc 'SHOW server_version')"
+          echo "server_version=${version}"
+          case "${version}" in
+            18*) ;;
+            *)
+              echo "PostgreSQL 18 failed to start: ${version}"
+              exit 1
+              ;;
+          esac
+      - name: Create database roles
+        run: |
+          PGPASSWORD=local-ecom-test psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE ecom_owner LOGIN PASSWORD 'local-ecom-test' NOSUPERUSER NOBYPASSRLS CREATEDB;
+          CREATE ROLE ecom_app LOGIN PASSWORD 'local-ecom-test' NOSUPERUSER NOBYPASSRLS;
+          CREATE ROLE ecom_system NOLOGIN BYPASSRLS NOSUPERUSER;
+          GRANT ecom_system TO ecom_owner;
+          SQL
+      - name: Tenant isolation tests
+        run: ECOM_TEST_DB=postgres cargo nextest run -p ecom-db --test isolation --profile ci
