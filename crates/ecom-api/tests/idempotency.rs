@@ -240,6 +240,55 @@ async fn idempotency_key_in_progress() {
 }
 
 #[tokio::test]
+async fn expired_lease_takeover_creates_one_cart() {
+    let seed = seeded().await;
+    for i in 0..8 {
+        let key = format!("expired-lease-{i}");
+        insert_expired_claim(&seed, &key, b"{}").await;
+        let app_a = seed.app.clone();
+        let app_b = seed.app.clone();
+        let pk_a = seed.publishable_key.clone();
+        let pk_b = seed.publishable_key.clone();
+        let key_a = key.clone();
+        let key_b = key.clone();
+        let (a, b) = tokio::join!(
+            send(
+                app_a,
+                "POST",
+                "/api/v1/store/carts",
+                &pk_a,
+                Some(&key_a),
+                None,
+                "{}"
+            ),
+            send(
+                app_b,
+                "POST",
+                "/api/v1/store/carts",
+                &pk_b,
+                Some(&key_b),
+                None,
+                "{}"
+            ),
+        );
+        let created = [a, b]
+            .into_iter()
+            .filter(|(status, _, json)| *status == 201 && json["id"].as_str().is_some())
+            .map(|(_, _, json)| json["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            created.len() <= 1 || created[0] == created[1],
+            "expired lease race created two carts: {created:?}"
+        );
+        assert!(
+            !created.is_empty(),
+            "one retry must create or replay a cart"
+        );
+    }
+    assert_eq!(cart_count(&seed).await, 8);
+}
+
+#[tokio::test]
 async fn invalid_idempotency_key() {
     let seed = seeded().await;
     let (status, _, json) = send(
@@ -256,7 +305,15 @@ async fn invalid_idempotency_key() {
     assert_eq!(json["error"]["code"], "invalid_idempotency_key");
 }
 
+async fn insert_expired_claim(seed: &Seed, key: &str, body: &[u8]) {
+    insert_claim_row(seed, key, body, true).await;
+}
+
 async fn insert_live_claim(seed: &Seed, key: &str, body: &[u8]) {
+    insert_claim_row(seed, key, body, false).await;
+}
+
+async fn insert_claim_row(seed: &Seed, key: &str, body: &[u8], expired: bool) {
     let dialect = seed.db.db().dialect();
     let api_key_id = lookup_key_id(seed).await;
     let identity = format!("api_key:{api_key_id}");
@@ -277,10 +334,20 @@ async fn insert_live_claim(seed: &Seed, key: &str, body: &[u8]) {
         .expect("set store");
     }
     let sql = match dialect {
+        ecom_db::Dialect::Postgres if expired => {
+            "INSERT INTO idempotency_keys \
+             (id, store_id, surface, caller_hash, key, fingerprint, status, lease_expires_at, expires_at, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'store', $3, $4, $5, 'in_progress', now() - interval '1 second', now() + interval '24 hours', now(), now())"
+        }
         ecom_db::Dialect::Postgres => {
             "INSERT INTO idempotency_keys \
              (id, store_id, surface, caller_hash, key, fingerprint, status, lease_expires_at, expires_at, created_at, updated_at) \
              VALUES ($1::uuid, $2::uuid, 'store', $3, $4, $5, 'in_progress', now() + interval '60 seconds', now() + interval '24 hours', now(), now())"
+        }
+        ecom_db::Dialect::Sqlite if expired => {
+            "INSERT INTO idempotency_keys \
+             (id, store_id, surface, caller_hash, key, fingerprint, status, lease_expires_at, expires_at, created_at, updated_at) \
+             VALUES (?, ?, 'store', ?, ?, ?, 'in_progress', datetime('now', '-1 second'), datetime('now', '+24 hours'), datetime('now'), datetime('now'))"
         }
         ecom_db::Dialect::Sqlite => {
             "INSERT INTO idempotency_keys \
@@ -342,6 +409,37 @@ async fn lookup_key_id(seed: &Seed) -> Uuid {
     }
     let bytes: Vec<u8> = row.try_get("", "id").expect("id bytes");
     Uuid::from_slice(&bytes).expect("uuid bytes")
+}
+
+async fn cart_count(seed: &Seed) -> i64 {
+    let dialect = seed.db.db().dialect();
+    let txn = seed.db.db().conn().begin().await.expect("begin");
+    if dialect == ecom_db::Dialect::Postgres {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT set_config('app.store_id', $1, true)",
+            [seed.store_id.to_string().into()],
+        ))
+        .await
+        .expect("set store");
+    }
+    let sql = match dialect {
+        ecom_db::Dialect::Postgres => {
+            "SELECT count(*)::bigint AS n FROM carts WHERE store_id = $1::uuid"
+        }
+        ecom_db::Dialect::Sqlite => "SELECT count(*) AS n FROM carts WHERE store_id = ?",
+    };
+    let row = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(dialect),
+            sql,
+            [uuid_val(dialect, seed.store_id)],
+        ))
+        .await
+        .expect("count carts")
+        .expect("count row");
+    txn.commit().await.expect("commit");
+    row.try_get("", "n").expect("n")
 }
 
 fn backend(dialect: ecom_db::Dialect) -> DatabaseBackend {

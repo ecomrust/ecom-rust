@@ -178,8 +178,10 @@ async fn decide(
         return Ok(Decision::Error(ApiError::idempotency_in_progress()));
     }
     if row.status == "in_progress" && !row.lease_live {
-        take_lease(tx, row.id).await?;
-        return Ok(Decision::Taken(row.id));
+        if take_lease(tx, row.id).await? {
+            return Ok(Decision::Taken(row.id));
+        }
+        return Ok(Decision::Error(ApiError::idempotency_in_progress()));
     }
     if row.status == "committed" && !row.lease_live {
         return Ok(Decision::Error(ApiError::idempotency_unknown()));
@@ -432,7 +434,7 @@ async fn delete_row(tx: &ecom_kernel::Tx, id: Uuid) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn take_lease(tx: &ecom_kernel::Tx, id: Uuid) -> Result<(), ApiError> {
+async fn take_lease(tx: &ecom_kernel::Tx, id: Uuid) -> Result<bool, ApiError> {
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
             "UPDATE idempotency_keys SET lease_expires_at = now() + interval '60 seconds', updated_at = now() \
@@ -443,7 +445,8 @@ async fn take_lease(tx: &ecom_kernel::Tx, id: Uuid) -> Result<(), ApiError> {
              WHERE store_id = ? AND id = ? AND status = 'in_progress' AND lease_expires_at <= datetime('now')"
         }
     };
-    tx.conn()
+    let result = tx
+        .conn()
         .execute_raw(Statement::from_sql_and_values(
             backend(tx.dialect()),
             sql,
@@ -454,7 +457,7 @@ async fn take_lease(tx: &ecom_kernel::Tx, id: Uuid) -> Result<(), ApiError> {
         ))
         .await
         .map_err(|_| ApiError::internal())?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 async fn store_response(
