@@ -37,7 +37,10 @@ sea-orm = { version = "=2.0.4", features = [
     "with-time",
 ] }
 sqlx = { version = "=0.9.1", default-features = false }
-tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "net"] }
+clap = { version = "=4.6.10", features = ["derive"] }
+figment = { version = "=0.11.0", features = ["toml", "env"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 wasmtime = "=52.0.1"
 wasmtime-wasi = "=52.0.1"
 apalis = "=1.5.0"

@@ -8,3 +8,9 @@ publish.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+axum = { workspace = true }
+figment = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }

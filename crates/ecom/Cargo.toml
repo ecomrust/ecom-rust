@@ -9,3 +9,6 @@ publish.workspace = true
 [[bin]]
 name = "ecom"
 path = "src/main.rs"
+
+[dependencies]
+ecom-cli = { path = "../ecom-cli" }
