@@ -1373,6 +1373,7 @@ dependencies = [
  "sea-orm",
  "sea-orm-migration",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1432,6 +1433,7 @@ dependencies = [
  "ecom-kernel",
  "sea-orm",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,55 +1,9 @@
 use ecom_db::Dialect;
-use ecom_test_support::{TestDb, test_dialect};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
+use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 
 fn require_postgres() -> bool {
     test_dialect() != Dialect::Postgres
-}
-
-async fn new_uuid(conn: &DatabaseConnection) -> String {
-    conn.query_one_raw(Statement::from_string(
-        DatabaseBackend::Postgres,
-        "SELECT gen_random_uuid()::text AS id",
-    ))
-    .await
-    .expect("uuid")
-    .expect("uuid row")
-    .try_get("", "id")
-    .expect("id")
-}
-
-async fn seed_store_channel(conn: &DatabaseConnection, store_id: &str, code: &str) {
-    let txn = conn.begin().await.expect("begin seed");
-    txn.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT set_config('app.store_id', $1, true)",
-        [store_id.into()],
-    ))
-    .await
-    .expect("set store");
-    txn.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "INSERT INTO stores (id, name, code, content_locale, settings, lock_version, created_at, updated_at) \
-         VALUES ($1::uuid, $2, $3, 'en', '{}'::jsonb, 0, now(), now())",
-        [store_id.into(), format!("Store {code}").into(), code.into()],
-    ))
-    .await
-    .expect("insert store");
-    let channel_id = new_uuid(conn).await;
-    txn.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "INSERT INTO channels (id, store_id, name, code, kind, active, is_default, settings, created_at, updated_at) \
-         VALUES ($1::uuid, $2::uuid, $3, $4, 'retail', true, true, '{}'::jsonb, now(), now())",
-        [
-            channel_id.into(),
-            store_id.into(),
-            format!("Channel {code}").into(),
-            format!("ch-{code}").into(),
-        ],
-    ))
-    .await
-    .expect("insert channel");
-    txn.commit().await.expect("commit seed");
 }
 
 #[tokio::test]
@@ -119,10 +73,7 @@ async fn missing_store_id_returns_no_channel_rows() {
         return;
     }
     let db = TestDb::new().await;
-    let store_a = new_uuid(db.db().conn()).await;
-    let store_b = new_uuid(db.db().conn()).await;
-    seed_store_channel(db.db().conn(), &store_a, "a").await;
-    seed_store_channel(db.db().conn(), &store_b, "b").await;
+    seed_two_stores(db.db()).await.expect("seed two stores");
     let count: i64 = db
         .db()
         .conn()
@@ -144,15 +95,12 @@ async fn cross_store_select_returns_zero() {
         return;
     }
     let db = TestDb::new().await;
-    let store_a = new_uuid(db.db().conn()).await;
-    let store_b = new_uuid(db.db().conn()).await;
-    seed_store_channel(db.db().conn(), &store_a, "a").await;
-    seed_store_channel(db.db().conn(), &store_b, "b").await;
+    let seeded = seed_two_stores(db.db()).await.expect("seed two stores");
     let txn = db.db().conn().begin().await.expect("begin");
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "SELECT set_config('app.store_id', $1, true)",
-        [store_a.into()],
+        [seeded.store_a.to_string().into()],
     ))
     .await
     .expect("set store A");
@@ -160,7 +108,7 @@ async fn cross_store_select_returns_zero() {
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT count(*)::bigint AS n FROM channels WHERE store_id = $1::uuid",
-            [store_b.into()],
+            [seeded.store_b.to_string().into()],
         ))
         .await
         .expect("cross-store select")
