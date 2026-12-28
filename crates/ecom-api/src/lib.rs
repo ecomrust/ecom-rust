@@ -23,6 +23,7 @@ pub fn build_router(state: AppState) -> Router {
     let admin = SurfaceRouter::new(Surface::Admin, state)
         .layer_group(Group::Public)
         .get("/openapi.json", Access::Public, openapi::admin_openapi)
+        .post("/auth/login", Access::Public, surfaces::admin::login)
         .layer_group(Group::Tenant)
         .get(
             "/",

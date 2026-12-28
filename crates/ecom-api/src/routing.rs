@@ -24,7 +24,9 @@ pub struct RouteSpec {
     pub surface: Surface,
     pub group: Group,
     pub access: Access,
+    #[allow(dead_code)]
     pub method: &'static str,
+    #[allow(dead_code)]
     pub path: &'static str,
 }
 
@@ -96,11 +98,6 @@ impl SurfaceRouter {
             }));
         // SurfaceRouter is the only registrar; Access is required on every call.
         self.router = self.router.route(path, method_router);
-        self
-    }
-
-    pub fn merge(mut self, other: Self) -> Self {
-        self.router = self.router.merge(other.router);
         self
     }
 

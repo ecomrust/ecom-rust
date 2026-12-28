@@ -23,6 +23,7 @@ pub struct PluginSnapshot;
 pub struct RequestAuth {
     pub store_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
+    #[allow(dead_code)]
     pub api_key_id: Option<Uuid>,
     pub permissions: PermissionSet,
 }
@@ -175,12 +176,65 @@ async fn load_permissions(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let set = ecom_identity::access::effective_permissions(&tx, user_id)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let set = load_store_permissions(&tx, user_id).await?;
     tx.rollback().await.map_err(|_| ApiError::internal())?;
     auth.permissions = set;
     Ok(())
+}
+
+async fn load_store_permissions(
+    tx: &ecom_kernel::Tx,
+    user_id: Uuid,
+) -> Result<PermissionSet, ApiError> {
+    // Identity's permissions column is jsonb on PostgreSQL; read it as text here.
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT r.permissions::text AS permissions, r.is_owner FROM roles r \
+             JOIN role_assignments a ON a.store_id = r.store_id AND a.role_id = r.id \
+             WHERE a.store_id = $1::uuid AND a.user_id = $2::uuid AND r.audience = 'store'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT r.permissions, r.is_owner FROM roles r \
+             JOIN role_assignments a ON a.store_id = r.store_id AND a.role_id = r.id \
+             WHERE a.store_id = ? AND a.user_id = ? AND r.audience = 'store'"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), user_id),
+            ],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let mut set = PermissionSet::new();
+    for row in rows {
+        let owner = match tx.dialect() {
+            ecom_db::Dialect::Postgres => row
+                .try_get::<bool>("", "is_owner")
+                .map_err(|_| ApiError::internal())?,
+            ecom_db::Dialect::Sqlite => {
+                let n: i32 = row.try_get("", "is_owner").map_err(|_| ApiError::internal())?;
+                n != 0
+            }
+        };
+        if owner {
+            set = ecom_kernel::permissions::admin_role_permissions();
+            continue;
+        }
+        let raw: String = row
+            .try_get("", "permissions")
+            .map_err(|_| ApiError::internal())?;
+        let keys: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        for key in keys {
+            set.insert(&key);
+        }
+    }
+    Ok(set)
 }
 
 fn locale_context() {}
