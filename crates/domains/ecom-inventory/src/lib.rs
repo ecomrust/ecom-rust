@@ -2,6 +2,7 @@
 
 pub mod admin;
 mod ledger;
+mod ship;
 mod sql;
 
 use ecom_db::Dialect;
@@ -1132,6 +1133,26 @@ impl InventoryPort for Inventory {
         items: &[StockLine],
     ) -> Result<(), WorkflowError> {
         allocate(tx, order, items).await
+    }
+
+    async fn ship(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        fulfillment: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        ship::consume(tx, order, fulfillment, items, true).await
+    }
+
+    async fn deallocate(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        fulfillment: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        ship::consume(tx, order, fulfillment, items, false).await
     }
 
     async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError> {

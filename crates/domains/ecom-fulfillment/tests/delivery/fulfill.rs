@@ -282,3 +282,336 @@ async fn fulfillment_created_once() {
     assert_eq!(seen[0][0].stock_location_id, o.location);
     assert_eq!(o.status(old.order).await.as_deref(), Some("unfulfilled"));
 }
+
+use ecom_fulfillment::{FulfillInput, OrderFulfillment, TrackingInput};
+use ecom_kernel::ports::dto::WorkflowError;
+
+impl Orders {
+    async fn placed(&self, quantity: i32, stock: i32) -> (Placed, Uuid) {
+        let p = self.draft(quantity, stock).await;
+        self.place(&p, quantity).await;
+        let id = self.list(p.order).await[0].id;
+        (p, id)
+    }
+
+    async fn fulfill(
+        &self,
+        order: Uuid,
+        id: Uuid,
+        input: FulfillInput,
+    ) -> Result<OrderFulfillment, WorkflowError> {
+        let mut tx = self.tx().await;
+        let done = ecom_fulfillment::fulfill(&mut tx, &self.ports, order, id, input).await;
+        match done {
+            Ok(done) => {
+                tx.commit().await.unwrap();
+                Ok(done)
+            }
+            Err(err) => {
+                tx.rollback().await.unwrap();
+                Err(err)
+            }
+        }
+    }
+
+    async fn cancel(&self, order: Uuid, id: Uuid) -> Result<OrderFulfillment, WorkflowError> {
+        let mut tx = self.tx().await;
+        let done = ecom_fulfillment::cancel_fulfillment(&mut tx, &self.ports, order, id).await?;
+        tx.commit().await.unwrap();
+        Ok(done)
+    }
+
+    /// (on hand, allocated)
+    async fn stock(&self, variant: Uuid) -> (i32, i32) {
+        let tx = self.tx().await;
+        let levels = self.ports.inventory.levels(&tx, &[variant]).await.unwrap();
+        tx.commit().await.unwrap();
+        let level = &levels[&variant][0];
+        (level.count_on_hand, level.allocated_count)
+    }
+
+    async fn shipped(&self, id: Uuid) -> i32 {
+        let tx = self.tx().await;
+        let page = ecom_inventory::admin::list_movements(
+            &tx,
+            None,
+            ecom_inventory::admin::Paging {
+                cursor: None,
+                limit: 100,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        page.data
+            .iter()
+            .filter(|m| m.kind == "shipped" && m.fulfillment_id == Some(id))
+            .map(|m| m.quantity)
+            .sum()
+    }
+}
+
+fn units(line: Uuid, quantity: i32) -> FulfillInput {
+    FulfillInput {
+        items: Some(vec![(line, quantity)]),
+        ..FulfillInput::default()
+    }
+}
+
+#[tokio::test]
+async fn partial_fulfill_leaves_remainder() {
+    let o = orders().await;
+    let (p, id) = o.placed(3, 5).await;
+    let shipped = o
+        .fulfill(
+            p.order,
+            id,
+            FulfillInput {
+                tracking_number: Some("  1z999aa ".into()),
+                carrier: Some(" UPS ".into()),
+                ..units(p.line, 2)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(shipped.id, id);
+    assert_eq!(shipped.status, "fulfilled");
+    assert_eq!(
+        (shipped.items[0].quantity, shipped.items[0].status.as_str()),
+        (2, "shipped")
+    );
+    assert_eq!(shipped.deliveries[0].tracking_number, "1Z999AA");
+    assert_eq!(shipped.deliveries[0].carrier.as_deref(), Some("UPS"));
+    assert!(shipped.fulfilled_at.is_some());
+    assert_eq!(o.stock(p.variant).await, (3, 1));
+    assert_eq!(o.shipped(id).await, 2);
+    assert_eq!(o.status(p.order).await.as_deref(), Some("partial"));
+
+    let all = o.list(p.order).await;
+    assert_eq!(all.len(), 2);
+    let rest = &all[1];
+    assert_eq!(
+        (rest.status.as_str(), rest.items[0].quantity),
+        ("unfulfilled", 1)
+    );
+    assert_eq!(rest.number, format!("R{}-F2", p.order));
+    assert_eq!(rest.cost, "0.00");
+    assert!(rest.deliveries.is_empty());
+
+    let mut tx = o.tx().await;
+    let err = ecom_orders::cancel_order(&mut tx, &o.ports, p.order)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "not_cancellable");
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        o.cancel(p.order, id).await.unwrap_err().code,
+        "not_cancellable"
+    );
+
+    let mut tx = o.tx().await;
+    let edited = ecom_fulfillment::update_tracking(
+        &mut tx,
+        &o.ports,
+        p.order,
+        id,
+        TrackingInput {
+            tracking_number: Some("new-1".into()),
+            carrier: Some(None),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited.deliveries.len(), 1);
+    assert_eq!(edited.deliveries[0].tracking_number, "NEW-1");
+    assert_eq!(edited.deliveries[0].carrier, None);
+    let err = ecom_fulfillment::mark_delivered(&mut tx, &o.ports, p.order, rest.id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_transition");
+    tx.commit().await.unwrap();
+
+    o.fulfill(p.order, rest.id, FulfillInput::default())
+        .await
+        .unwrap();
+    assert_eq!(o.stock(p.variant).await, (2, 0));
+    assert_eq!(o.status(p.order).await.as_deref(), Some("fulfilled"));
+    let mut tx = o.tx().await;
+    for f in [id, rest.id, id] {
+        let done = ecom_fulfillment::mark_delivered(&mut tx, &o.ports, p.order, f)
+            .await
+            .unwrap();
+        assert_eq!(done.status, "delivered");
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(o.status(p.order).await.as_deref(), Some("delivered"));
+    assert_eq!(o.list(p.order).await[0].deliveries[0].status, "delivered");
+}
+
+#[tokio::test]
+async fn fulfill_refuses_unpaid_short_and_invalid_requests() {
+    let o = orders().await;
+    let (p, id) = o.placed(3, 3).await;
+    let code = |r: Result<OrderFulfillment, WorkflowError>| r.unwrap_err().code;
+    assert_eq!(
+        code(o.fulfill(p.order, id, units(p.line, 4)).await),
+        "insufficient_quantity"
+    );
+    assert_eq!(
+        code(o.fulfill(p.order, id, units(p.line, 0)).await),
+        "validation_error"
+    );
+    assert_eq!(
+        code(o.fulfill(p.order, id, units(Uuid::now_v7(), 1)).await),
+        "not_in_fulfillment"
+    );
+    assert_eq!(
+        code(
+            o.fulfill(p.order, Uuid::now_v7(), FulfillInput::default())
+                .await
+        ),
+        "not_found"
+    );
+
+    o.sql(
+        "UPDATE payments SET status = 'failed' WHERE order_id = $1",
+        &[p.order],
+    )
+    .await;
+    assert_eq!(
+        code(o.fulfill(p.order, id, FulfillInput::default()).await),
+        "order_not_paid"
+    );
+    o.sql(
+        "UPDATE payments SET status = 'pending' WHERE order_id = $1",
+        &[p.order],
+    )
+    .await;
+
+    o.sql(
+        "UPDATE fulfillment_items SET status = 'backordered' WHERE fulfillment_id = $1",
+        &[id],
+    )
+    .await;
+    assert_eq!(
+        code(o.fulfill(p.order, id, FulfillInput::default()).await),
+        "backordered_units"
+    );
+    o.sql(
+        "UPDATE fulfillment_items SET status = 'on_hand' WHERE fulfillment_id = $1",
+        &[id],
+    )
+    .await;
+
+    o.sql(
+        "UPDATE fulfillments SET dispatch_claimed_at = now() WHERE id = $1",
+        &[id],
+    )
+    .await;
+    assert_eq!(
+        code(o.fulfill(p.order, id, FulfillInput::default()).await),
+        "dispatch_in_progress"
+    );
+    o.sql(
+        "UPDATE fulfillments SET dispatch_claimed_at = NULL WHERE id = $1",
+        &[id],
+    )
+    .await;
+
+    o.sql(
+        "UPDATE stock_levels SET count_on_hand = 1 WHERE variant_id = $1",
+        &[p.variant],
+    )
+    .await;
+    assert_eq!(
+        code(o.fulfill(p.order, id, units(p.line, 2)).await),
+        "insufficient_stock"
+    );
+    assert_eq!(o.list(p.order).await.len(), 1);
+    o.fulfill(p.order, id, units(p.line, 1)).await.unwrap();
+    assert_eq!(o.stock(p.variant).await, (0, 2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fulfill_concurrent_once() {
+    let o = Arc::new(orders().await);
+    let (p, id) = o.placed(4, 4).await;
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let (o, order, line) = (o.clone(), p.order, p.line);
+        tasks.push(tokio::spawn(async move {
+            o.fulfill(order, id, units(line, 2)).await.unwrap()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().id, id);
+    }
+    assert_eq!(o.stock(p.variant).await, (2, 2));
+    assert_eq!(o.shipped(id).await, 2);
+    let all = o.list(p.order).await;
+    assert_eq!(all.len(), 2);
+
+    let rest = all[1].id;
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let (o, order) = (o.clone(), p.order);
+        tasks.push(tokio::spawn(
+            async move { o.cancel(order, rest).await.unwrap() },
+        ));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().status, "canceled");
+    }
+    assert_eq!(o.stock(p.variant).await, (2, 0));
+    assert_eq!(o.status(p.order).await.as_deref(), Some("fulfilled"));
+}
+
+#[tokio::test]
+async fn fulfill_replay() {
+    let o = orders().await;
+    let (p, id) = o.placed(2, 2).await;
+    let first = o
+        .fulfill(p.order, id, FulfillInput::default())
+        .await
+        .unwrap();
+    let again = o
+        .fulfill(p.order, id, FulfillInput::default())
+        .await
+        .unwrap();
+    assert_eq!(first, again);
+    assert_eq!(o.stock(p.variant).await, (0, 0));
+    assert_eq!(
+        o.fulfill(p.order, id, units(p.line, 1))
+            .await
+            .unwrap_err()
+            .code,
+        "cannot_fulfill"
+    );
+
+    let (q, other) = o.placed(2, 2).await;
+    let canceled = o.cancel(q.order, other).await.unwrap();
+    assert_eq!(o.cancel(q.order, other).await.unwrap(), canceled);
+    assert_eq!(o.stock(q.variant).await, (2, 0));
+    assert_eq!(o.status(q.order).await.as_deref(), Some("unfulfilled"));
+    assert_eq!(
+        o.fulfill(q.order, other, FulfillInput::default())
+            .await
+            .unwrap_err()
+            .code,
+        "cannot_fulfill"
+    );
+}
+
+#[tokio::test]
+async fn fulfillment_cost_keeps_currency_decimals() {
+    let o = orders().await;
+    let p = o.draft(1, 1).await;
+    o.sql(
+        "UPDATE orders SET currency = 'JPY', delivery_total = PRICE WHERE id = $1",
+        &[p.order],
+    )
+    .await;
+    o.place(&p, 1).await;
+    let f = &o.list(p.order).await[0];
+    assert_eq!((f.cost.as_str(), f.total.as_str()), ("10", "10"));
+}

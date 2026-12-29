@@ -464,6 +464,28 @@ pub trait InventoryPort: Send + Sync {
     ) -> Result<HashMap<Uuid, dto::LocationInfo>, WorkflowError> {
         Err(missing("InventoryPort"))
     }
+    /// Take shipped units off hand and release the order's allocation for them.
+    async fn ship(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        fulfillment: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, order, fulfillment, items);
+        Err(missing("InventoryPort"))
+    }
+    /// Release part of the order's allocation.
+    async fn deallocate(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        fulfillment: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, order, fulfillment, items);
+        Err(missing("InventoryPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -618,6 +640,11 @@ pub trait FulfillmentPort: Send + Sync {
     /// Undo `transfer_owner` before a draft order is deleted.
     async fn return_to_cart(&self, tx: &mut Tx, order: Uuid, cart: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, order, cart);
+        Ok(())
+    }
+    /// Cancel the order's unfulfilled fulfillments. The caller releases the order's stock.
+    async fn cancel_for_order(&self, tx: &mut Tx, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, order);
         Ok(())
     }
     /// The order's fulfillment statuses and whether a live item is backordered.

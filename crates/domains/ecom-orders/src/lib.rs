@@ -600,6 +600,10 @@ pub async fn cancel_order(
     if status != "placed" {
         return Err(WorkflowError::new("not_cancellable", "order cannot be canceled"));
     }
+    let shipped = ports.fulfillment.status_summary(tx, order_id).await?;
+    if shipped.statuses.iter().any(|s| s == "fulfilled" || s == "delivered") {
+        return Err(WorkflowError::new("not_cancellable", "a fulfilled order cannot be canceled"));
+    }
     // Checkout edits lock payments before stock levels, so cancel takes them in that order too.
     ports.payment.void_pending(tx, order_id).await?;
     ports.inventory.release(tx, order_id).await?;
@@ -624,6 +628,8 @@ pub async fn cancel_order(
         ))
         .await
         .map_err(db_err)?;
+    ports.fulfillment.cancel_for_order(tx, order_id).await?;
+    ports.order.refresh_status(tx, ports, order_id).await?;
     load_order(tx, order_id).await
 }
 

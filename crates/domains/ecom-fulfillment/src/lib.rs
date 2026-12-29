@@ -90,6 +90,10 @@ impl FulfillmentPort for Fulfillment {
         fulfill::return_to_cart(tx, order, cart).await
     }
 
+    async fn cancel_for_order(&self, tx: &mut Tx, order: Uuid) -> Result<()> {
+        fulfill::cancel_for_order(tx, order).await
+    }
+
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<FulfillmentSummary> {
         fulfill::status_summary(tx, order).await
     }
