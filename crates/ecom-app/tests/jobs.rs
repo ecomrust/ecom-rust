@@ -59,3 +59,15 @@ async fn enabled_jobs_relay_outbox_rows() {
     }
     panic!("relay did not dispatch the outbox row");
 }
+
+#[tokio::test]
+async fn server_handlers_run_schedules_without_feature_jobs() {
+    let test = TestDb::new().await;
+    seed_two_stores(test.db()).await.unwrap();
+    let db = Db::new(test.db().clone());
+    let kernel = Kernel::new(db, Arc::new(Plugins::new(Arc::new(EmptyPluginHost))));
+    let config = Config::default().jobs;
+    assert_eq!(config.outbox_retention_days, 7);
+    let jobs = ecom_app::job_handlers(&kernel, &config);
+    assert!(jobs.run_once().await.unwrap() >= 1);
+}

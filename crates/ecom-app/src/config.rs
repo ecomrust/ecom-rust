@@ -197,10 +197,25 @@ pub struct PluginsConfig {
     pub dev_http_overrides: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobsConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_outbox_retention_days")]
+    pub outbox_retention_days: u32,
+}
+
+fn default_outbox_retention_days() -> u32 {
+    7
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            outbox_retention_days: default_outbox_retention_days(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -246,6 +261,11 @@ pub fn load_config() -> Result<Config, figment::Error> {
     )?;
     validate_mode(&config.mode)?;
     trusted_proxies(&config.server)?;
+    if config.jobs.outbox_retention_days == 0 {
+        return Err(figment::Error::from(
+            "invalid configuration at jobs.outbox_retention_days: must be at least 1",
+        ));
+    }
     if config.mode == "production" && config.plugins.dev_http_overrides {
         return Err(figment::Error::from(
             "invalid configuration at plugins.dev_http_overrides: refused in production",

@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::backend;
 use crate::relay::{OutboxRow, RELAY_BATCH, relay};
+use crate::schedules::{self, SCHEDULES};
 use crate::sql::{self, id, stmt, text};
 
 const MAX_ATTEMPTS: u32 = 8;
@@ -148,7 +149,30 @@ impl Jobs {
 
     /// Run every due outbox row inline, without background workers or queue tables.
     pub async fn run_once(&self) -> Result<usize, DbError> {
+        let pool = self.db.pool();
+        schedules::register(pool).await?;
         let mut total = 0;
+        for schedule in SCHEDULES {
+            let Some(claimed) = schedules::claim(pool, schedule).await? else {
+                continue;
+            };
+            let mut failure = None;
+            if self.handlers.contains_key(schedule.name) {
+                for job in claimed.jobs(pool).await? {
+                    if let Err(err) = self.perform(&job).await {
+                        failure.get_or_insert(err);
+                    }
+                    total += 1;
+                }
+            }
+            claimed.finish(pool).await?;
+            if let Some(err) = failure {
+                return Err(DbError(format!(
+                    "scheduled job {} failed: {err}",
+                    schedule.name
+                )));
+            }
+        }
         loop {
             let count = relay(self.db.pool(), "run_once", RELAY_BATCH, |row| async move {
                 for job in self.expand(&row) {
@@ -167,8 +191,18 @@ impl Jobs {
     /// Start the background relay and apalis workers. Dropping the handle stops them.
     pub async fn start(self) -> Result<Workers, DbError> {
         backend::require_tables(self.db.pool()).await?;
+        schedules::register(self.db.pool()).await?;
         let runner = Arc::new(Runner { jobs: self });
         let mut tasks = Vec::new();
+        let scheduler = runner.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                if let Err(err) = scheduler.schedule().await {
+                    eprintln!("job scheduler failed: {err}");
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }));
         let worker = runner.clone();
         tasks.push(tokio::spawn(async move {
             loop {
@@ -340,6 +374,22 @@ pub(crate) struct Runner {
 impl Runner {
     pub(crate) fn pool(&self) -> &Pool {
         self.jobs.db.pool()
+    }
+
+    async fn schedule(&self) -> Result<(), DbError> {
+        for schedule in SCHEDULES {
+            let Some(claimed) = schedules::claim(self.pool(), schedule).await? else {
+                continue;
+            };
+            // Schedules without a handler stay recorded and skip this run.
+            if self.jobs.handlers.contains_key(schedule.name) {
+                for job in claimed.jobs(self.pool()).await? {
+                    backend::push(self.pool(), job, Duration::ZERO).await?;
+                }
+            }
+            claimed.finish(self.pool()).await?;
+        }
+        Ok(())
     }
 
     async fn relay(&self) -> Result<i32, DbError> {

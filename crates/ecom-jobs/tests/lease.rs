@@ -1,8 +1,9 @@
 use ecom_db::{Dialect, Pool};
-use ecom_jobs::{finish_outbox, lease_outbox, relay};
+use ecom_jobs::{JobCtx, JobError, Jobs, finish_outbox, lease_outbox, relay};
 use ecom_kernel::{Db, TenantContext};
 use ecom_test_support::{TestDb, seed_two_stores};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 fn backend(pool: &Pool) -> DatabaseBackend {
@@ -191,9 +192,6 @@ async fn enqueue_writes_a_job_with_the_transaction() {
     assert!(row.payload.contains("\"n\""));
 }
 
-use ecom_jobs::{JobCtx, JobError, Jobs};
-use std::sync::{Arc, Mutex};
-
 type Seen = Arc<Mutex<Vec<(Uuid, String)>>>;
 
 fn recorder(seen: &Seen) -> impl Fn(JobCtx) -> std::future::Ready<Result<(), JobError>> + use<> {
@@ -292,4 +290,128 @@ async fn wait_for(seen: &Seen, count: usize) {
         "timed out waiting for {count} jobs: {:?}",
         seen.lock().unwrap()
     );
+}
+
+async fn global_count(pool: &Pool, sql: &str) -> i64 {
+    pool.conn()
+        .query_one_raw(Statement::from_string(backend(pool), sql))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "n")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn schedule_missing_handler_does_not_crash() {
+    let (test, db, _ctx) = fixture().await;
+    let jobs = Jobs::new(db.clone());
+    assert_eq!(jobs.run_once().await.unwrap(), 0);
+    let pool = test.db();
+    for name in [
+        "inventory.expire_reservations",
+        "inventory.recount_levels",
+        "payments.expire_sessions",
+        "payments.flag_stale_operations",
+        "orders.finalize_stale_drafts",
+        ecom_jobs::PRUNE_OUTBOX,
+    ] {
+        let sql = format!(
+            "SELECT CAST(count(*) AS BIGINT) AS n FROM job_schedules WHERE name = '{name}' AND last_run_at IS NOT NULL AND lease_owner IS NULL"
+        );
+        assert_eq!(global_count(pool, &sql).await, 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn per_store_schedules_visit_every_store_once() {
+    let (test, db, ctx) = fixture().await;
+    let stores = ecom_db::system::list_store_ids(test.db().conn(), test.db().dialect(), None, 10)
+        .await
+        .unwrap();
+    assert!(stores.contains(&ctx.store_id()));
+    let seen = Seen::default();
+    let mut a = Jobs::new(db.clone());
+    a.handle("inventory.expire_reservations", recorder(&seen));
+    let mut b = Jobs::new(db.clone());
+    b.handle("inventory.expire_reservations", recorder(&seen));
+    let (first, second) = tokio::join!(a.run_once(), b.run_once());
+    assert_eq!(first.unwrap() + second.unwrap(), 2);
+    assert_eq!(a.run_once().await.unwrap(), 0);
+    let mut visited: Vec<Uuid> = seen.lock().unwrap().iter().map(|(s, _)| *s).collect();
+    visited.sort();
+    assert_eq!(visited, stores);
+}
+
+#[tokio::test]
+async fn prune_dispatched_rows() {
+    let (test, db, ctx) = fixture().await;
+    let pool = test.db();
+    let old = emit(&db, &ctx, "store.updated").await;
+    relay(pool, "a", 10, |_| async { Ok(()) }).await.unwrap();
+    update(
+        &db,
+        &ctx,
+        "dispatched_at = now() - interval '8 days'",
+        "dispatched_at = datetime('now', '-8 days')",
+    )
+    .await;
+    let recent = emit(&db, &ctx, "store.updated").await;
+    relay(pool, "a", 10, |_| async { Ok(()) }).await.unwrap();
+    let pending = emit(&db, &ctx, "store.updated").await;
+
+    assert!(ecom_jobs::prune_outbox(pool, 0).await.is_err());
+    let mut jobs = Jobs::new(db.clone());
+    jobs.handle(ecom_jobs::PRUNE_OUTBOX, |ctx| async move {
+        ecom_jobs::prune_outbox(ctx.db.pool(), 7 * 86_400).await?;
+        Ok(())
+    });
+    jobs.run_once().await.unwrap();
+
+    let tx = db.begin_read(&ctx).await.unwrap();
+    let sql = pick(
+        pool,
+        "SELECT id FROM outbox_events WHERE store_id = $1::uuid ORDER BY id",
+        "SELECT id FROM outbox_events WHERE store_id = ? ORDER BY id",
+    );
+    let left: Vec<Uuid> = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(pool),
+            sql,
+            [uuid(pool, ctx.store_id())],
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("", "id").unwrap())
+        .collect();
+    tx.commit().await.unwrap();
+    assert!(!left.contains(&old));
+    assert_eq!(left, [recent, pending]);
+    assert_eq!(ecom_jobs::prune_outbox(pool, 7 * 86_400).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn background_workers_retry_failed_jobs() {
+    let (test, db, ctx) = fixture().await;
+    ecom_jobs::setup(test.owner_url()).await.unwrap();
+    let seen = Seen::default();
+    let attempts = seen.clone();
+    let mut jobs = Jobs::new(db.clone());
+    jobs.handle("orders.settle", move |ctx| {
+        let mut attempts = attempts.lock().unwrap();
+        attempts.push((ctx.tenant().unwrap().store_id(), ctx.name.clone()));
+        let result = if attempts.len() == 1 {
+            Err(JobError::retry("later"))
+        } else {
+            Ok(())
+        };
+        std::future::ready(result)
+    });
+    let _workers = jobs.start().await.unwrap();
+    let mut tx = db.begin(&ctx).await.unwrap();
+    tx.enqueue("orders.settle", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+    wait_for(&seen, 2).await;
 }

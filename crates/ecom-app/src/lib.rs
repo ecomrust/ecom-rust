@@ -107,8 +107,14 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 /// Job handlers and event subscribers the server runs, wired to the kernel ports.
-pub fn job_handlers(kernel: &ecom_kernel::Kernel, _config: &JobsConfig) -> ecom_jobs::Jobs {
-    ecom_jobs::Jobs::new(kernel.db.clone())
+pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_jobs::Jobs {
+    let mut jobs = ecom_jobs::Jobs::new(kernel.db.clone());
+    let retention = i64::from(config.outbox_retention_days) * 86_400;
+    jobs.handle(ecom_jobs::PRUNE_OUTBOX, move |ctx| async move {
+        ecom_jobs::prune_outbox(ctx.db.pool(), retention).await?;
+        Ok(())
+    });
+    jobs
 }
 
 /// Start the relay and workers when `jobs.enabled` is set.
