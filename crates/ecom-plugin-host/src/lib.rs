@@ -55,6 +55,41 @@ impl Host {
     pub async fn reload_installed(&self) -> Result<(), HostError> {
         self.inner.reload_installed().await
     }
+
+    /// Installs a bundled plugin unless an installation of it is already active.
+    pub async fn ensure_bundled(&self, key: &str) -> Result<(), HostError> {
+        let package = bundled_package(key)?;
+        if self.is_active(key).await? {
+            return Ok(());
+        }
+        match self.inner.install(package, "system").await {
+            Err(err) if self.is_active(key).await.map_err(|_| err.clone())? => {
+                self.reload_installed().await
+            }
+            other => other,
+        }
+    }
+
+    async fn is_active(&self, key: &str) -> Result<bool, HostError> {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let tx = self.inner.pool.begin_global().await?;
+        let (backend, slot) = match tx.dialect() {
+            ecom_db::Dialect::Postgres => (DatabaseBackend::Postgres, "$1"),
+            ecom_db::Dialect::Sqlite => (DatabaseBackend::Sqlite, "?"),
+        };
+        let sql = format!(
+            "SELECT i.key FROM plugin_installations i \
+             JOIN plugin_versions v ON v.plugin_id = i.id \
+             WHERE i.status = 'installed' AND v.status = 'active' AND i.key = {slot}"
+        );
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(backend, sql, [key.into()]))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        tx.rollback().await?;
+        Ok(row.is_some())
+    }
 }
 
 #[async_trait::async_trait]

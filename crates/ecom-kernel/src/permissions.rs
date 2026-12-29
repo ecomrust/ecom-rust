@@ -57,6 +57,11 @@ impl PermissionSet {
         }
     }
 
+    /// Keys in ascending order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.keys.iter().map(String::as_str)
+    }
+
     pub fn contains(&self, key: &PermissionKey) -> bool {
         self.keys.contains(key.as_str())
     }

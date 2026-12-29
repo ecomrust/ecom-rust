@@ -1,10 +1,15 @@
 mod config;
+pub mod operator;
 mod portals;
+pub mod secrets;
 
 pub use config::PortalsConfig;
 pub use portals::router;
 
-pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
+pub use config::{
+    AuthConfig, Config, DatabaseConfig, KeyEntry, PluginsConfig, SecretsConfig, ServerConfig,
+    load_config, validate_mode,
+};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -59,18 +64,26 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = prepare_data_plane(&config).await?;
     let mut api = None;
     if let Some(pool) = pool {
-        // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
-        let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
+        let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
+        host.ensure_bundled("ecom.payments").await?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
+        if ecom_identity::setup_required(&db).await? {
+            match operator::print_setup_url(&db, &secrets).await {
+                // Another node may finish setup between the check and the issue.
+                Err(_) if !ecom_identity::setup_required(&db).await? => {}
+                result => result?,
+            }
+        }
         let kernel = ecom_kernel::Kernel::with_ports(
             db.clone(),
             std::sync::Arc::new(host.plugins()),
             commerce_ports(db, std::sync::Arc::new(host.plugins())),
         );
         let _ = kernel.plugins.snapshot();
-        let state = ecom_api::AppState::new(kernel.db.clone(), keys, kernel);
+        let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys, kernel)
+            .with_settings(secrets.settings);
         api = Some(state);
     }
     let app = router(&config, api)?;

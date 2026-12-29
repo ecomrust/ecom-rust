@@ -31,6 +31,48 @@ pub async fn store_get(req: axum::extract::Request) -> Json<StoreSkeleton> {
     Json(StoreSkeleton { ok: true, channel })
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct StorefrontStore {
+    pub id: String,
+    pub name: String,
+    pub default_currency: String,
+    pub default_locale: String,
+    pub default_country_code: String,
+    pub server_side_key: bool,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/store/store",
+    responses((status = 200, description = "Storefront store", body = StorefrontStore)),
+    tag = "store"
+)]
+pub async fn store_show(
+    State(state): State<crate::state::AppState>,
+    axum::Extension(auth): axum::Extension<RequestAuth>,
+) -> Result<Json<StorefrontStore>, ApiError> {
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let api_key_id = auth.api_key_id.ok_or_else(ApiError::invalid_api_key)?;
+    let ctx = TenantContext::new(store_id, format!("api_key:{api_key_id}"));
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let store = ecom_stores::store_context(&tx)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(ApiError::not_found)?;
+    let server_side_key = ecom_identity::api_keys::is_server_side(&tx, api_key_id)
+        .await
+        .map_err(ApiError::from_identity)?;
+    tx.rollback().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(StorefrontStore {
+        id: store_id.to_string(),
+        name: store.name,
+        default_currency: store.default_currency,
+        default_locale: store.content_locale,
+        default_country_code: store.default_country,
+        server_side_key,
+    }))
+}
+
 #[utoipa::path(post, path = "/api/v1/store/carts", responses((status = 201, description = "Cart created")), tag = "store")]
 pub async fn cart_create(
     State(state): State<crate::state::AppState>,

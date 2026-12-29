@@ -23,6 +23,7 @@ ecom-payments = { path = "../domains/ecom-payments" }
 ecom-platform = { path = "../domains/ecom-platform" }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
+ecom-types = { path = "../ecom-types" }
 sea-orm = { workspace = true }
 aes-gcm-siv = { workspace = true }
 rand = { workspace = true }

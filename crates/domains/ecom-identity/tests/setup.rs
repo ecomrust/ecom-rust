@@ -124,3 +124,73 @@ async fn password_hash<C: ConnectionTrait>(conn: &C, backend: DatabaseBackend) -
         .expect("row");
     row.try_get("", "password_hash").expect("password_hash")
 }
+
+fn input(token: &str) -> SetupInput {
+    SetupInput {
+        setup_token: token.into(),
+        email: "owner@example.com".into(),
+        password: "correct-horse".into(),
+        first_name: "Ada".into(),
+        last_name: "Lovelace".into(),
+        store_name: "Northwind".into(),
+        country_code: "JP".into(),
+    }
+}
+
+#[tokio::test]
+async fn setup_rejects_blank_names_and_unknown_countries() {
+    let test_db = TestDb::new().await;
+    let db = Db::new(test_db.db().clone());
+    let keys = AuthKeys::generate().unwrap();
+    let token = issue_setup_token(&db, &keys).await.unwrap();
+    let edits: [fn(&mut SetupInput); 4] = [
+        |i| i.first_name = " ".into(),
+        |i| i.last_name.clear(),
+        |i| i.store_name = "  ".into(),
+        |i| i.country_code = "XX".into(),
+    ];
+    for edit in edits {
+        let mut candidate = input(&token);
+        edit(&mut candidate);
+        let err = consume_setup(&db, &keys, candidate).await.unwrap_err();
+        assert_eq!(err.code, "validation_error");
+    }
+    let result = consume_setup(&db, &keys, input(&token)).await.unwrap();
+    let tx = db
+        .begin_read(&ecom_kernel::TenantContext::new(result.store_id, "system:test"))
+        .await
+        .unwrap();
+    let store = ecom_stores::store_context(&tx).await.unwrap().unwrap();
+    assert_eq!((store.default_currency.as_str(), store.content_locale.as_str()), ("JPY", "ja"));
+    tx.rollback().await.unwrap();
+    ecom_identity::sessions::refresh(&db, &keys, &result.refresh_token)
+        .await
+        .expect("setup session refreshes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_setup_token_issues_leave_one_pending_token() {
+    let test_db = TestDb::new().await;
+    let db = Db::new(test_db.db().clone());
+    let keys = AuthKeys::generate().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (db, keys) = (db.clone(), keys.clone());
+        tasks.spawn(async move { issue_setup_token(&db, &keys).await });
+    }
+    while let Some(issued) = tasks.join_next().await {
+        issued.unwrap().expect("issue");
+    }
+    let dialect = test_db.db().dialect();
+    let backend = match dialect {
+        ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
+        ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
+    };
+    let pending = count(
+        test_db.db().conn(),
+        backend,
+        "SELECT count(*) AS n FROM setup_tokens WHERE status = 'pending'",
+    )
+    .await;
+    assert_eq!(pending, 1);
+}

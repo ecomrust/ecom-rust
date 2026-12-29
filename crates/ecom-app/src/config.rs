@@ -1,30 +1,149 @@
+use std::fmt;
+
 use figment::{
     Figment,
     providers::{Env, Format, Serialized, Toml},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub mode: String,
     pub server: ServerConfig,
     #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub secrets: SecretsConfig,
+    #[serde(default)]
     pub plugins: PluginsConfig,
     #[serde(default)]
     pub portals: PortalsConfig,
 }
 
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("mode", &self.mode)
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("auth", &self.auth)
+            .field("secrets", &self.secrets)
+            .field("plugins", &self.plugins)
+            .field("portals", &self.portals)
+            .finish()
+    }
+}
+
+fn redacted(set: bool) -> Option<&'static str> {
+    set.then_some("[redacted]")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub bind: String,
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     pub url: Option<String>,
     pub migration_url: Option<String>,
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &redacted(self.url.is_some()))
+            .field("migration_url", &redacted(self.migration_url.is_some()))
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default, deserialize_with = "key_list")]
+    pub jwt_keys: Vec<KeyEntry>,
+    pub token_pepper: Option<String>,
+}
+
+impl fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("jwt_keys", &self.jwt_keys)
+            .field("token_pepper", &redacted(self.token_pepper.is_some()))
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct SecretsConfig {
+    #[serde(default, deserialize_with = "key_list")]
+    pub keys: Vec<KeyEntry>,
+    pub signing_key: Option<String>,
+}
+
+impl fmt::Debug for SecretsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretsConfig")
+            .field("keys", &self.keys)
+            .field("signing_key", &redacted(self.signing_key.is_some()))
+            .finish()
+    }
+}
+
+/// One named key: `{kid, key}` for JWT signing, `{id, key}` for secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEntry {
+    #[serde(alias = "kid")]
+    pub id: String,
+    pub key: String,
+}
+
+impl fmt::Debug for KeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEntry")
+            .field("id", &self.id)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Accepts a TOML list of tables or the environment form `id:base64,id2:base64`.
+pub(crate) fn key_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<KeyEntry>, D::Error> {
+    // figment wraps values; a Value round trip keeps serde untagged enums out of the provider path.
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let (id, key) = part
+                    .split_once(':')
+                    .ok_or_else(|| D::Error::custom("key list must be id:base64,id:base64"))?;
+                Ok(KeyEntry {
+                    id: id.trim().to_string(),
+                    key: key.trim().to_string(),
+                })
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(|item| {
+                serde_json::from_value(item)
+                    .map_err(|_| D::Error::custom("key entry needs an id or kid and a key"))
+            })
+            .collect(),
+        _ => Err(D::Error::custom(
+            "key list must be a list or id:base64 string",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,8 +163,11 @@ impl Default for Config {
             mode: "development".into(),
             server: ServerConfig {
                 bind: "0.0.0.0:8080".into(),
+                public_url: None,
             },
             database: DatabaseConfig::default(),
+            auth: AuthConfig::default(),
+            secrets: SecretsConfig::default(),
             plugins: PluginsConfig::default(),
             portals: PortalsConfig::default(),
         }
@@ -68,4 +190,33 @@ pub fn validate_mode(mode: &str) -> Result<(), figment::Error> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract(figment: Figment) -> Config {
+        Figment::from(Serialized::defaults(Config::default()))
+            .merge(figment)
+            .extract()
+            .unwrap()
+    }
+
+    #[test]
+    fn key_lists_accept_tables_and_strings() {
+        let tables = extract(Figment::from(Toml::string(
+            "[[auth.jwt_keys]]\nkid = \"a\"\nkey = \"one\"\n[[secrets.keys]]\nid = \"b\"\nkey = \"two\"\n",
+        )));
+        assert_eq!(tables.auth.jwt_keys[0].id, "a");
+        assert_eq!(tables.secrets.keys[0].key, "two");
+
+        let strings = extract(Figment::from(Serialized::default(
+            "secrets.keys",
+            "a:AbC=,b:dEf=",
+        )));
+        let ids: Vec<_> = strings.secrets.keys.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(strings.secrets.keys[1].key, "dEf=");
+    }
 }

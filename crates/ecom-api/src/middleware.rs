@@ -13,6 +13,8 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Public,
+    /// Authenticated, with an optional tenant.
+    Account,
     Tenant,
 }
 
@@ -38,10 +40,21 @@ pub struct LocaleContext {
 }
 
 pub async fn pipeline(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    match run(state, req, next).await {
+    let admin_auth = req
+        .extensions()
+        .get::<RouteSpec>()
+        .is_some_and(|spec| spec.surface == Surface::Admin && spec.path.starts_with("/auth/"));
+    let mut response = match run(state, req, next).await {
         Ok(response) => response,
         Err(err) => err.into_response(),
+    };
+    if admin_auth {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
     }
+    response
 }
 
 async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, ApiError> {
@@ -50,6 +63,14 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         .get::<RouteSpec>()
         .cloned()
         .ok_or_else(ApiError::internal)?;
+
+    if spec.surface == Surface::Admin
+        && spec.method == "POST"
+        && spec.path.starts_with("/auth/")
+        && !trusted_origin(&state.settings, req.headers(), req.uri())
+    {
+        return Err(ApiError::origin_not_allowed());
+    }
 
     // Authenticate → ResolveTenant → PluginSnapshot → RateLimit →
     // LoadPermissions → LocaleContext → Authorize → Idempotency.
@@ -71,7 +92,7 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         .and_then(|value| value.to_str().ok())
         .map(ToOwned::to_owned);
     let mut body_bytes = Vec::new();
-    if mutating {
+    if mutating && !spec.path.starts_with("/auth/") {
         let (parts, body) = req.into_parts();
         body_bytes = axum::body::to_bytes(body, 256 * 1024)
             .await
@@ -81,7 +102,7 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     }
 
     let mut claim = None;
-    if mutating {
+    if mutating && !spec.path.starts_with("/auth/") {
         if let Some(key) = idem_key.as_deref() {
             if !crate::idempotency::key_is_valid(key) {
                 return Err(ApiError::invalid_idempotency_key());
@@ -124,6 +145,38 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     })
     .await
     .map_err(|_| ApiError::internal())?
+}
+
+fn trusted_origin(
+    settings: &crate::state::ServerSettings,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return !headers.contains_key("sec-fetch-site");
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    if let Some((scheme, rest)) = settings.public_url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if origin.eq_ignore_ascii_case(&format!("{scheme}://{authority}")) {
+            return true;
+        }
+    }
+    if !settings.development {
+        return false;
+    }
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| uri.authority().map(|authority| authority.as_str()));
+    match (origin.split_once("://"), host) {
+        (Some(("http" | "https", authority)), Some(host)) => {
+            !authority.is_empty() && authority.eq_ignore_ascii_case(host)
+        }
+        _ => false,
+    }
 }
 
 async fn authenticate(
@@ -268,6 +321,9 @@ async fn resolve_tenant(
             Ok(())
         }
         Surface::Admin => {
+            if spec.group == Group::Account && !headers.contains_key("x-ecom-store-id") {
+                return Ok(());
+            }
             if auth.api_key_id.is_some() {
                 let key_store = auth.store_id.ok_or_else(ApiError::invalid_api_key)?;
                 if let Some(header_store) = store_header(headers) {
@@ -312,6 +368,9 @@ async fn load_permissions(
     auth: &mut RequestAuth,
 ) -> Result<(), ApiError> {
     if spec.group == Group::Public || spec.surface != Surface::Admin {
+        return Ok(());
+    }
+    if spec.group == Group::Account && auth.store_id.is_none() {
         return Ok(());
     }
     let store_id = auth.store_id.ok_or_else(ApiError::store_required)?;
@@ -629,6 +688,14 @@ fn flag(row: &sea_orm::QueryResult, col: &str) -> Result<bool, ApiError> {
 fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
     match &spec.access {
         Access::Public => Ok(()),
+        Access::Authenticated => {
+            if auth.user_id.is_some() || (spec.surface == Surface::Admin && auth.api_key_id.is_some())
+            {
+                Ok(())
+            } else {
+                Err(ApiError::authentication_required())
+            }
+        }
         Access::Storefront => {
             if auth.store_id.is_some() {
                 Ok(())
@@ -664,7 +731,7 @@ fn publishable_key(headers: &HeaderMap) -> Option<String> {
     bearer(headers).filter(|token| token.starts_with("pk_"))
 }
 
-fn bearer(headers: &HeaderMap) -> Option<String> {
+pub fn bearer(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()

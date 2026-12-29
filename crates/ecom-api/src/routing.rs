@@ -15,6 +15,7 @@ pub enum Surface {
 #[derive(Clone, Debug)]
 pub enum Access {
     Public,
+    Authenticated,
     Permission(PermissionKey),
     Storefront,
     Customer,

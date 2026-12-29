@@ -292,11 +292,11 @@ async fn insert_login_session(
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
             "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'admin', 'password', $3, 'body', now(), now() + interval '30 days', now(), now())"
+             VALUES ($1::uuid, $2::uuid, 'admin', 'password', $3, 'cookie', now(), now() + interval '30 days', now(), now())"
         }
         ecom_db::Dialect::Sqlite => {
             "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
-             VALUES (?, ?, 'admin', 'password', ?, 'body', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
+             VALUES (?, ?, 'admin', 'password', ?, 'cookie', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
         }
     };
     tx.conn()

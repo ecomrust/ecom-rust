@@ -50,6 +50,33 @@ pub async fn list_user_stores<C: ConnectionTrait>(
     }
 }
 
+/// Up to `limit` live store IDs after `after`, in ID order.
+pub async fn list_store_ids<C: ConnectionTrait>(
+    conn: &C,
+    dialect: Dialect,
+    after: Option<Uuid>,
+    limit: i32,
+) -> Result<Vec<Uuid>, DbError> {
+    let statement = match dialect {
+        Dialect::Postgres => Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT store_id FROM list_store_ids($1::uuid, $2::integer)",
+            [after.map(|id| id.to_string()).into(), limit.into()],
+        ),
+        Dialect::Sqlite => Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT id AS store_id FROM stores \
+             WHERE deleted_at IS NULL AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
+            [after.map(|id| id.as_bytes().to_vec()).into(), limit.into()],
+        ),
+    };
+    conn.query_all_raw(statement)
+        .await?
+        .iter()
+        .map(|row| Ok(row.try_get::<Uuid>("", "store_id")?))
+        .collect()
+}
+
 /// Resolve an API key digest before a tenant GUC is set.
 /// PostgreSQL uses the `resolve_api_key` SECURITY DEFINER function so `ecom_app`
 /// never reads `api_keys` under FORCE RLS without `app.store_id`.
