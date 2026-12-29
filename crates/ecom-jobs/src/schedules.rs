@@ -29,12 +29,14 @@ const fn per_store(name: &'static str, cron: &'static str) -> Schedule {
     }
 }
 
-pub const SCHEDULES: [Schedule; 6] = [
+pub const SCHEDULES: [Schedule; 8] = [
     per_store("inventory.expire_reservations", "* * * * *"),
     per_store("inventory.recount_levels", "10 3 * * *"),
     per_store("payments.expire_sessions", "*/5 * * * *"),
     per_store("payments.flag_stale_operations", "*/5 * * * *"),
     per_store("orders.finalize_stale_drafts", "*/5 * * * *"),
+    per_store("platform.recover_deliveries", "* * * * *"),
+    per_store("platform.prune_logs", "10 4 * * *"),
     Schedule {
         name: PRUNE_OUTBOX,
         cron: "15 * * * *",

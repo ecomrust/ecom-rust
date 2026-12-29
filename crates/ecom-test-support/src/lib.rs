@@ -22,6 +22,7 @@ pub struct TestDb {
 
 impl TestDb {
     pub async fn new() -> Self {
+        sinks().0 += 1;
         let dialect = test_dialect();
         match dialect {
             Dialect::Sqlite => Self::sqlite().await,
@@ -120,6 +121,13 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
+        {
+            let mut held = sinks();
+            held.0 -= 1;
+            if held.0 == 0 {
+                held.1.clear();
+            }
+        }
         if let Some(path) = &self.sqlite_path {
             let _ = std::fs::remove_file(path);
             let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -302,34 +310,98 @@ async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
         .await;
 }
 
-/// A real plugin host with the bundled plugins the server loads at boot.
+/// A temporary mail sink directory, removed when dropped.
+pub struct MailSink(std::path::PathBuf);
+
+impl MailSink {
+    pub fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7())))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// The messages written so far, oldest first.
+    pub fn messages(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.0) else { return Vec::new() };
+        let mut paths: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+        paths.sort();
+        paths.iter().map(|p| std::fs::read_to_string(p).expect("mail")).collect()
+    }
+}
+
+impl Default for MailSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MailSink {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Fixture sinks live until the last `TestDb` drops, because the host and its ports hold each other.
+static SINKS: std::sync::Mutex<(usize, Vec<MailSink>)> = std::sync::Mutex::new((0, Vec::new()));
+
+fn sinks() -> std::sync::MutexGuard<'static, (usize, Vec<MailSink>)> {
+    SINKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(feature = "plugin-host")]
-pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
+async fn fixture_host(
+    db: &ecom_kernel::Db,
+    sink: Option<&std::path::Path>,
+    stripe: Option<&stripe_mock::StripeMock>,
+) -> std::sync::Arc<ecom_kernel::Plugins> {
     let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
+    let dir = match sink {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            let own = MailSink::new();
+            let dir = own.path().to_path_buf();
+            sinks().1.push(own);
+            dir
+        }
+    };
     host.configure(ecom_plugin_host::HostConfig {
         development: true,
-        mail_sink_dir: Some(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7()))),
+        dev_http_overrides: stripe
+            .map(|mock| ("api.stripe.com".into(), mock.url()))
+            .into_iter()
+            .collect(),
+        mail_sink_dir: Some(dir),
         ..Default::default()
     });
     host.ensure_default_bundled()
         .await
         .expect("install bundled plugins");
+    if stripe.is_some() {
+        host.install("bundled:ecom.stripe").await.expect("install stripe");
+    }
     host.reload_installed().await.expect("reload plugins");
     std::sync::Arc::new(host.plugins())
+}
+
+/// A real plugin host with the bundled plugins the server loads at boot.
+#[cfg(feature = "plugin-host")]
+pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
+    fixture_host(db, None, None).await
+}
+
+/// [`fixture_plugins`] writing its mail into the caller's `sink` directory.
+#[cfg(feature = "plugin-host")]
+pub async fn fixture_plugins_with_mail(
+    db: &ecom_kernel::Db,
+    sink: &std::path::Path,
+) -> std::sync::Arc<ecom_kernel::Plugins> {
+    fixture_host(db, Some(sink), None).await
 }
 
 /// A real plugin host with the bundled Stripe plugin installed and its API sent to `mock`.
 #[cfg(feature = "plugin-host")]
 pub async fn stripe_plugins(db: &ecom_kernel::Db, mock: &stripe_mock::StripeMock) -> std::sync::Arc<ecom_kernel::Plugins> {
-    let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
-    host.configure(ecom_plugin_host::HostConfig {
-        development: true,
-        dev_http_overrides: [("api.stripe.com".into(), mock.url())].into(),
-        mail_sink_dir: Some(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7()))),
-        ..Default::default()
-    });
-    host.ensure_default_bundled().await.expect("install bundled plugins");
-    host.install("bundled:ecom.stripe").await.expect("install stripe");
-    host.reload_installed().await.expect("reload plugins");
-    std::sync::Arc::new(host.plugins())
+    fixture_host(db, None, Some(mock)).await
 }

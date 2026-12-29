@@ -50,6 +50,11 @@ pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
         manifest: include_str!("../../../plugins/ecom.stripe/plugin.toml"),
         component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.stripe/component.wasm")),
     },
+    BundledPlugin {
+        id: "ecom.email",
+        manifest: include_str!("../../../plugins/ecom.email/plugin.toml"),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.email/component.wasm")),
+    },
 ];
 
 /// The bundled plugin an install source names, with or without the `bundled:` prefix.

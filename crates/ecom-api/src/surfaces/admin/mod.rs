@@ -6,6 +6,7 @@ mod inventory;
 pub mod payments;
 pub mod pricing;
 mod settings;
+pub mod webhooks;
 
 pub use catalog::*;
 pub use inventory::*;

@@ -17,8 +17,15 @@ pub fn commerce_ports(db: Db, plugins: Arc<Plugins>) -> Ports {
         fulfillment: ports.fulfillment.clone(),
         pricing: ports.pricing.clone(),
     });
-    ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins));
+    ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins.clone()));
     ports.customer = Arc::new(ecom_customers::Customers);
+    ports.email = Arc::new(ecom_platform::email::Email::new(
+        db.clone(),
+        plugins,
+        ports.order.clone(),
+        ports.fulfillment.clone(),
+        ports.customer.clone(),
+    ));
     ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
     ports.provider_binding = Arc::new(ecom_payments::bindings::Bindings::new(db.clone()));
     ports.search = Arc::new(ecom_platform::DatabaseSearch::new(db));

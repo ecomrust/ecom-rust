@@ -591,3 +591,42 @@ async fn prune_deletes_old_finished_queue_rows() {
     assert_eq!(queued(pool, "recent-done", "Done").await, 1);
     assert_eq!(queued(pool, "pending", "Pending").await, 1);
 }
+
+#[tokio::test]
+async fn blocked_webhooks_leave_other_queues_running() {
+    let (test, db, ctx) = fixture().await;
+    ecom_jobs::setup(test.owner_url()).await.unwrap();
+    let seen = Seen::default();
+    let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut jobs = Jobs::new(db.clone());
+    let count = blocked.clone();
+    jobs.handle("webhooks.deliver", move |_ctx| {
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    })
+    .handle("orders.settle", recorder(&seen))
+    .subscribe("orders.send_email", &["order.placed"], recorder(&seen));
+    let mut tx = db.begin(&ctx).await.unwrap();
+    for _ in 0..12 {
+        tx.enqueue("webhooks.deliver", "{}").await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let workers = jobs.start().await.unwrap();
+    for _ in 0..200 {
+        if blocked.load(std::sync::atomic::Ordering::SeqCst) >= 10 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(blocked.load(std::sync::atomic::Ordering::SeqCst), 10);
+    let mut tx = db.begin(&ctx).await.unwrap();
+    tx.enqueue("orders.settle", "{}").await.unwrap();
+    tx.emit("order.placed", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+    wait_for(&seen, 2).await;
+    drop(workers);
+}

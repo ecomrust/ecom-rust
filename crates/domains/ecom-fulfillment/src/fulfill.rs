@@ -405,6 +405,8 @@ pub struct FulfillInput {
     pub items: Option<Vec<(Uuid, i32)>>,
     pub tracking_number: Option<String>,
     pub carrier: Option<String>,
+    /// Whether the customer is emailed about the shipment. `None` means yes.
+    pub notify_customer: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -679,8 +681,9 @@ async fn repeats(
     carrier: Option<&str>,
 ) -> Result<bool> {
     let delivery = f.deliveries.first();
-    if delivery.map(|d| d.tracking_number.as_str()) != number
-        || delivery.and_then(|d| d.carrier.as_deref()) != carrier
+    // Tracking recorded before shipping stays when the request leaves it out.
+    if (number.is_some() && delivery.map(|d| d.tracking_number.as_str()) != number)
+        || (carrier.is_some() && delivery.and_then(|d| d.carrier.as_deref()) != carrier)
     {
         return Ok(false);
     }
@@ -775,7 +778,44 @@ pub async fn fulfill(
     .await?;
     set_status(tx, id, "fulfilled", "fulfilled_at").await?;
     ports.order.refresh_status(tx, ports, order).await?;
-    load(tx, order, id).await
+    let f = load(tx, order, id).await?;
+    let payload = serde_json::json!({
+        "fulfillment_id": f.id,
+        "order_id": order,
+        "number": f.number,
+        "fulfillment_type": f.fulfillment_type,
+        "notify_customer": input.notify_customer.unwrap_or(true),
+    });
+    tx.emit(ecom_kernel::ports::FULFILLMENT_FULFILLED, &payload.to_string())
+        .await
+        .map_err(sql::db_err)?;
+    Ok(f)
+}
+
+pub(crate) async fn email_data(tx: &Tx, id: Uuid) -> Result<Option<ecom_kernel::ports::dto::FulfillmentEmail>> {
+    let Some(row) = one(
+        tx,
+        "SELECT order_id FROM fulfillments WHERE store_id = $1 AND id = $2 AND order_id IS NOT NULL",
+        vec![id.into()],
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let order = sql::id(&row, "order_id")?;
+    let f = match load(tx, order, id).await {
+        Err(err) if err.code == "not_found" => return Ok(None),
+        found => found?,
+    };
+    let delivery = f.deliveries.into_iter().next();
+    Ok(Some(ecom_kernel::ports::dto::FulfillmentEmail {
+        order_id: order,
+        number: f.number,
+        fulfillment_type: f.fulfillment_type,
+        carrier: delivery.as_ref().and_then(|d| d.carrier.clone()),
+        tracking_number: delivery.map(|d| d.tracking_number),
+        items: f.items.into_iter().map(|i| (i.name, i.quantity)).collect(),
+    }))
 }
 
 pub async fn update_tracking(

@@ -173,10 +173,8 @@ impl PluginHost for Host {
 
     async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
         let Some(contract) = runtime::contract_name(contract) else { return Vec::new() };
-        // Pick up plugins installed by another process.
-        if self.inner.reload_installed().await.is_err() {
-            return Vec::new();
-        }
+        // Pick up plugins installed by another process; a failed reload keeps the loaded ones.
+        let _ = self.inner.reload_installed().await;
         self.inner.providers(contract)
     }
 
@@ -310,6 +308,8 @@ mod tests {
             .await
             .expect("tax info");
         assert_eq!(info.plugin_id, "ecom.tax");
+        // The empty database fails the reload, so the loaded provider is listed.
+        assert_eq!(host.providers("tax").await, [info]);
 
         let pre = host
             .inner

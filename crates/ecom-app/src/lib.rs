@@ -81,6 +81,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
+        kernel.ports.webhooks.set_policy(config::webhook_policy(&config)?);
+        if let Some(from) = &config.mail.from {
+            kernel.ports.email.use_sender(from);
+        }
         let _ = kernel.plugins.snapshot();
         kernel_for_jobs = Some(kernel.clone());
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
@@ -219,6 +223,71 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .await
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
+    });
+    use ecom_kernel::ports::{FULFILLMENT_FULFILLED, ORDER_CANCELED, ORDER_PLACED, RETURN_REFUND_COMPLETED};
+    for (subscriber, events) in [
+        ("orders.send_email", [ORDER_PLACED, ORDER_CANCELED]),
+        ("email.dispatch", [FULFILLMENT_FULFILLED, RETURN_REFUND_COMPLETED]),
+    ] {
+        let email = kernel.ports.email.clone();
+        jobs.subscribe(subscriber, &events, move |ctx| {
+            let email = email.clone();
+            async move {
+                ecom_platform::email::for_event(ctx.id, &ctx.name, &ctx.payload)
+                    .map_err(|err| ecom_jobs::JobError::fatal(err.message))?;
+                email
+                    .dispatch(ctx.tenant()?, ctx.id, &ctx.name, &ctx.payload)
+                    .await
+                    .map_err(|err| ecom_jobs::JobError::retry(err.message))
+            }
+        });
+    }
+    use ecom_platform::{email, retry, webhooks};
+    let mailer = kernel.ports.email.clone();
+    jobs.handle(email::RETRY, move |ctx| {
+        let mailer = mailer.clone();
+        async move {
+            let delivery = id(&ctx.payload["delivery_id"])?;
+            mailer
+                .retry(ctx.tenant()?, delivery, retry::scheduled(&ctx.payload))
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let runtime = kernel.ports.webhooks.clone();
+    let patterns = webhooks::event_patterns();
+    let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    jobs.subscribe("webhooks.fan_out", &patterns, move |ctx| {
+        let runtime = runtime.clone();
+        async move {
+            webhooks::fan_out(&ctx.db, &runtime, ctx.tenant()?, ctx.id, &ctx.name, &ctx.payload)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let runtime = kernel.ports.webhooks.clone();
+    jobs.handle(webhooks::DELIVER, move |ctx| {
+        let runtime = runtime.clone();
+        async move {
+            let delivery = id(&ctx.payload["delivery_id"])?;
+            webhooks::deliver(&ctx.db, &runtime, ctx.tenant()?, delivery, retry::scheduled(&ctx.payload))
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let runtime = kernel.ports.webhooks.clone();
+    jobs.handle(retry::RECOVER, move |ctx| {
+        let runtime = runtime.clone();
+        async move {
+            retry::recover(&ctx.db, &runtime, ctx.tenant()?)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    jobs.handle(retry::PRUNE_LOGS, |ctx| async move {
+        retry::prune_logs(&ctx.db, ctx.tenant()?)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))
     });
     jobs
 }

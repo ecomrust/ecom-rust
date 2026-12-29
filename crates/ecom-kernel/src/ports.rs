@@ -520,6 +520,66 @@ pub mod dto {
         pub pre_tax_amount: String,
     }
 
+    /// One email to render and send. `dedupe_key` makes a repeated send a no-op.
+    #[derive(Clone, Default)]
+    pub struct EmailRequest {
+        pub key: String,
+        /// `order`, `fulfillment`, or `customer`.
+        pub subject_type: &'static str,
+        pub subject_id: Uuid,
+        /// Recipients; `None` uses the subject's own.
+        pub to: Option<Vec<String>>,
+        pub locale: Option<String>,
+        pub dedupe_key: String,
+        pub vars: serde_json::Map<String, serde_json::Value>,
+        /// Template variables that are never stored, such as reset links.
+        pub secrets: serde_json::Map<String, serde_json::Value>,
+        /// Send even when the store turned customer emails off.
+        pub force: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum EmailOutcome {
+        Sent { message_id: String },
+        AlreadySent,
+        Skipped(SkipReason),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SkipReason {
+        Disabled,
+        NoRecipient,
+        SubjectGone,
+    }
+
+    /// What an email about an order shows. Amounts are decimal strings in `currency`.
+    #[derive(Clone, Debug)]
+    pub struct OrderEmail {
+        pub number: String,
+        pub email: Option<String>,
+        pub customer_id: Option<Uuid>,
+        pub locale: String,
+        pub currency: String,
+        pub item_total: String,
+        pub delivery_total: String,
+        pub discount_total: String,
+        pub fee_total: String,
+        pub additional_tax_total: String,
+        pub total: String,
+        pub lines: Vec<LineBody>,
+    }
+
+    /// What an email about a shipment shows.
+    #[derive(Clone, Debug)]
+    pub struct FulfillmentEmail {
+        pub order_id: Uuid,
+        pub number: String,
+        pub fulfillment_type: String,
+        pub tracking_number: Option<String>,
+        pub carrier: Option<String>,
+        pub items: Vec<(String, i32)>,
+    }
+
     /// Marketplace company surface. Left unset until that phase.
     pub trait CompanyPort: Send + Sync {}
 
@@ -879,6 +939,11 @@ pub trait OrderPort: Send + Sync {
         let _ = (tx, ports, id);
         Err(missing("OrderPort"))
     }
+    /// The placed order's email content, or `None` when it is gone.
+    async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<OrderEmail>, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
     /// Recompute the order's fulfillment status.
     async fn refresh_status(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, ports, id);
@@ -985,6 +1050,12 @@ pub const CANCEL_SESSION: &str = "payments.cancel_sessions";
 pub const RETURN_UNAPPLIED: &str = "payments.return_unapplied";
 /// Job enqueued with a settled inbound webhook as `{"webhook_id": ...}`.
 pub const HANDLE_WEBHOOK: &str = "payments.handle_webhook";
+pub const ORDER_PLACED: &str = "order.placed";
+pub const ORDER_CANCELED: &str = "order.canceled";
+pub const FULFILLMENT_FULFILLED: &str = "fulfillment.fulfilled";
+/// Emitted once every refund of a return completed. The payload carries `order_id` and
+/// optionally `amount`, the refunded total in the order currency.
+pub const RETURN_REFUND_COMPLETED: &str = "return.refund_completed";
 
 /// Delivery quotes and the rates chosen on a cart.
 #[async_trait::async_trait]
@@ -1061,6 +1132,11 @@ pub trait FulfillmentPort: Send + Sync {
     async fn write_totals(&self, tx: &mut Tx, order: Uuid, fulfillment: Uuid, totals: &TargetTotals) -> Result<(), WorkflowError> {
         let _ = (tx, order, fulfillment, totals);
         Ok(())
+    }
+    /// The fulfillment's email content, or `None` when it is gone.
+    async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<FulfillmentEmail>, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FulfillmentPort"))
     }
     /// The order's fulfillment statuses and whether a live item is backordered.
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<dto::FulfillmentSummary, WorkflowError> {
@@ -1164,6 +1240,29 @@ pub trait ProviderBindingPort: Send + Sync {
     }
 }
 
+#[async_trait::async_trait]
+pub trait EmailPort: Send + Sync {
+    /// Render and deliver one email outside any transaction, once per `dedupe_key`.
+    async fn send(&self, tenant: &TenantContext, req: EmailRequest) -> Result<EmailOutcome, WorkflowError> {
+        let _ = (tenant, req);
+        Err(missing("EmailPort"))
+    }
+    /// Send an outbox event's email and keep retrying it until it is sent or given up.
+    async fn dispatch(&self, tenant: &TenantContext, event: Uuid, name: &str, payload: &serde_json::Value) -> Result<(), WorkflowError> {
+        let _ = (tenant, event, name, payload);
+        Err(missing("EmailPort"))
+    }
+    /// Run a scheduled retry of a dispatched email.
+    async fn retry(&self, tenant: &TenantContext, delivery: Uuid, schedule: Option<i32>) -> Result<(), WorkflowError> {
+        let _ = (tenant, delivery, schedule);
+        Err(missing("EmailPort"))
+    }
+    /// The sender used when a store has none.
+    fn use_sender(&self, from: &str) {
+        let _ = from;
+    }
+}
+
 #[derive(Clone)]
 pub struct Ports {
     pub store: Arc<dyn StorePort>,
@@ -1181,6 +1280,8 @@ pub struct Ports {
     pub search: Arc<dyn SearchPort>,
     pub file: Arc<dyn FilePort>,
     pub provider_binding: Arc<dyn ProviderBindingPort>,
+    pub email: Arc<dyn EmailPort>,
+    pub webhooks: Arc<crate::network::WebhookRuntime>,
 }
 
 impl Ports {
@@ -1202,6 +1303,8 @@ impl Ports {
             search: Arc::new(Unimplemented),
             file: Arc::new(Unimplemented),
             provider_binding: Arc::new(Unimplemented),
+            email: Arc::new(Unimplemented),
+            webhooks: Arc::default(),
         }
     }
 }
@@ -1552,3 +1655,5 @@ impl ProviderBindingPort for Unimplemented {
         Err(missing("ProviderBindingPort"))
     }
 }
+
+impl EmailPort for Unimplemented {}

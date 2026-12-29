@@ -258,6 +258,9 @@ pub struct MailConfig {
     /// Where development mail is written when `smtp` is unset. Defaults to `var/mail`.
     #[serde(default)]
     pub sink_dir: Option<String>,
+    /// The sender address for stores without one of their own.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -309,7 +312,18 @@ pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfi
             "invalid configuration at plugins.dev_http_overrides: expected host to http(s) URL",
         ));
     }
+    if let Some(from) = &config.mail.from {
+        let from = from.trim();
+        let valid = from.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            && !from.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','));
+        if !valid {
+            return Err(figment::Error::from("invalid configuration at mail.from: expected an email address"));
+        }
+    }
     let smtp = match &config.mail.smtp {
+        Some(_) if !development && config.mail.from.is_none() => {
+            return Err(figment::Error::from("invalid configuration at mail.from: required with mail.smtp in production"));
+        }
         Some(smtp) => {
             let host = smtp.host.trim().to_ascii_lowercase();
             let tls = smtp.tls.trim().to_ascii_lowercase();
@@ -344,10 +358,63 @@ pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfi
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhooksConfig {
-    #[serde(default)]
+    #[serde(default = "default_jobs_enabled")]
     pub enabled: bool,
+    /// Development-only hosts that may be internal and receive webhooks over HTTP.
+    #[serde(default, deserialize_with = "string_list")]
+    pub allowed_internal_hosts: Vec<String>,
+    /// How long one delivery may take, such as `30s`.
+    #[serde(default = "webhook_timeout", deserialize_with = "duration_text")]
+    pub timeout: String,
+}
+
+/// Accepts `30s`, `500ms`, or a whole number of seconds.
+fn duration_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(raw) => Ok(raw),
+        serde_json::Value::Number(n) if n.is_u64() => Ok(format!("{n}s")),
+        _ => Err(D::Error::custom("expected a duration")),
+    }
+}
+
+fn webhook_timeout() -> String {
+    "30s".into()
+}
+
+impl Default for WebhooksConfig {
+    fn default() -> Self {
+        Self { enabled: true, allowed_internal_hosts: Vec::new(), timeout: webhook_timeout() }
+    }
+}
+
+/// The outbound webhook policy for this configuration.
+pub(crate) fn webhook_policy(config: &Config) -> Result<ecom_kernel::network::WebhookPolicy, figment::Error> {
+    let webhooks = &config.webhooks;
+    let hosts: Vec<String> = webhooks
+        .allowed_internal_hosts
+        .iter()
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    if config.mode != "development" && !hosts.is_empty() {
+        return Err(figment::Error::from(
+            "invalid configuration at webhooks.allowed_internal_hosts: refused in production",
+        ));
+    }
+    if hosts.iter().any(|h| h.is_empty() || h.contains(['/', '*', ' '])) {
+        return Err(figment::Error::from("invalid configuration at webhooks.allowed_internal_hosts: expected host names"));
+    }
+    let raw = webhooks.timeout.trim();
+    let timeout = match (raw.strip_suffix("ms"), raw.strip_suffix('s')) {
+        (Some(ms), _) => ms.parse().ok().map(std::time::Duration::from_millis),
+        (None, Some(s)) => s.parse().ok().map(std::time::Duration::from_secs),
+        _ => raw.parse().ok().map(std::time::Duration::from_secs),
+    }
+    .filter(|t| !t.is_zero() && *t <= std::time::Duration::from_secs(120))
+    .ok_or_else(|| figment::Error::from("invalid configuration at webhooks.timeout: expected a duration up to 120s"))?;
+    Ok(ecom_kernel::network::WebhookPolicy { enabled: webhooks.enabled, allowed_internal_hosts: hosts, timeout })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -400,6 +467,7 @@ pub fn load_config() -> Result<Config, figment::Error> {
         ));
     }
     host_config(&config)?;
+    webhook_policy(&config)?;
     Ok(config)
 }
 
@@ -520,6 +588,9 @@ mod tests {
         config.mode = "production".into();
         assert!(host_config(&config).is_err());
         config.plugins.dev_http_overrides.clear();
+        let missing = host_config(&config).unwrap_err().to_string();
+        assert!(missing.contains("mail.from"), "{missing}");
+        config.mail.from = Some("shop@example.com".into());
         assert!(!host_config(&config).unwrap().development);
         config.mail.smtp.as_mut().unwrap().tls = "none".into();
         assert!(host_config(&config).is_err());
@@ -529,5 +600,22 @@ mod tests {
             "api.stripe.com=http://127.0.0.1:12111",
         )));
         assert_eq!(env.plugins.dev_http_overrides.len(), 1);
+    }
+
+    #[test]
+    fn webhook_settings_guard_production() {
+        let policy = webhook_policy(&Config::default()).unwrap();
+        assert!(policy.enabled && policy.timeout.as_secs() == 30);
+        let mut config = extract(Figment::from(Serialized::default("webhooks.allowed_internal_hosts", "LocalHost, 127.0.0.1")));
+        assert_eq!(webhook_policy(&config).unwrap().allowed_internal_hosts, ["localhost", "127.0.0.1"]);
+        config.mode = "production".into();
+        assert!(webhook_policy(&config).is_err());
+        config.webhooks.allowed_internal_hosts.clear();
+        for value in [serde_json::json!(45), serde_json::json!("45")] {
+            let numbered = extract(Figment::from(Serialized::default("webhooks.timeout", value)));
+            assert_eq!(webhook_policy(&numbered).unwrap().timeout.as_secs(), 45);
+        }
+        config.webhooks.timeout = "0s".into();
+        assert!(webhook_policy(&config).is_err());
     }
 }

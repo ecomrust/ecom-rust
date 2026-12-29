@@ -63,7 +63,7 @@ pub(crate) fn contract_name(contract: &str) -> Option<&'static str> {
 }
 
 fn budget(contract: &str) -> Duration {
-    Duration::from_secs(if contract == "payment" { 10 } else { 2 })
+    Duration::from_secs(if matches!(contract, "payment" | "email-delivery") { 10 } else { 2 })
 }
 
 fn moves_money(contract: &str, operation: &str) -> bool {
