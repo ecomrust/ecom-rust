@@ -299,3 +299,14 @@ async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
         ))
         .await;
 }
+
+/// A real plugin host with the bundled plugins the server loads at boot.
+#[cfg(feature = "plugin-host")]
+pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
+    let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
+    host.ensure_bundled("ecom.payments")
+        .await
+        .expect("install payments");
+    host.reload_installed().await.expect("reload plugins");
+    std::sync::Arc::new(host.plugins())
+}

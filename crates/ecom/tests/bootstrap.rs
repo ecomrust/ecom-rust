@@ -223,7 +223,17 @@ fn request(
     headers: &[(&str, &str)],
     body: Option<String>,
 ) -> std::io::Result<Reply> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    exchange(TcpStream::connect(("127.0.0.1", port))?, port, method, path, headers, body)
+}
+
+fn exchange(
+    mut stream: TcpStream,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+) -> std::io::Result<Reply> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut head =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
@@ -500,4 +510,32 @@ async fn production_startup_requires_secrets() {
         "{stdout}"
     );
     assert!(!work.dir.join(".ecom").exists());
+}
+
+async fn login_from(port: u16, source: [u8; 4]) -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((source, 0).into()).unwrap();
+    let stream = socket
+        .connect(([127, 0, 0, 1], port).into())
+        .await
+        .unwrap()
+        .into_std()
+        .unwrap();
+    stream.set_nonblocking(false).unwrap();
+    let body = Some("{}".to_string());
+    exchange(stream, port, "POST", "/api/v1/admin/auth/login", &[], body)
+        .unwrap()
+        .status
+}
+
+#[tokio::test]
+async fn live_server_limits_each_socket_address() {
+    let db = TestDb::new().await;
+    let work = Workdir::new(&db);
+    let _server = work.start();
+    for _ in 0..5 {
+        assert_eq!(login_from(work.port, [127, 0, 0, 2]).await, 422);
+    }
+    assert_eq!(login_from(work.port, [127, 0, 0, 2]).await, 429);
+    assert_eq!(login_from(work.port, [127, 0, 0, 3]).await, 422);
 }

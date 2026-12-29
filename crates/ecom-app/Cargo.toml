@@ -16,18 +16,10 @@ rand = { workspace = true }
 toml = { workspace = true }
 ecom-api = { path = "../ecom-api" }
 ecom-db = { path = "../ecom-db" }
-ecom-catalog = { path = "../domains/ecom-catalog" }
-ecom-checkout = { path = "../domains/ecom-checkout" }
-ecom-customers = { path = "../domains/ecom-customers" }
 ecom-identity = { path = "../domains/ecom-identity" }
-ecom-inventory = { path = "../domains/ecom-inventory" }
-ecom-orders = { path = "../domains/ecom-orders" }
-ecom-payments = { path = "../domains/ecom-payments" }
 ecom-jobs = { path = "../ecom-jobs" }
 ecom-kernel = { path = "../ecom-kernel" }
 ecom-plugin-host = { path = "../ecom-plugin-host" }
-ecom-platform = { path = "../domains/ecom-platform" }
-ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
 figment = { workspace = true }
 serde = { workspace = true }
@@ -36,6 +28,10 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ecom-payments = { path = "../domains/ecom-payments" }
+ecom-orders = { path = "../domains/ecom-orders" }
+ecom-inventory = { path = "../domains/ecom-inventory" }
+ecom-checkout = { path = "../domains/ecom-checkout" }
 async-trait = { workspace = true }
 ecom-test-support = { path = "../ecom-test-support" }
 http-body-util = { workspace = true }

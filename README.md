@@ -38,6 +38,19 @@ cargo run -p ecom -- server
 
 A development `ecom server` still serves `GET /health/live` on `0.0.0.0:8080` when no database URL is set. A data-plane start needs a migrated database and the `ecom_app` URL.
 
+## Client addresses
+
+Rate limits on sign-in, registration, and other sensitive routes are counted per client address, which is the address of the TCP connection by default. Behind a reverse proxy, list the proxy's addresses or CIDR ranges in `server.trusted_proxies`, which is empty by default:
+
+```toml
+[server]
+trusted_proxies = ["10.0.0.0/8", "192.0.2.10"]
+```
+
+The environment form is `ECOM_SERVER__TRUSTED_PROXIES=10.0.0.0/8,192.0.2.10`. Only when the connection comes from a listed proxy does the server read `X-Forwarded-For`, taking the rightmost address that is not itself a trusted proxy.
+
+A storefront using a server-side publishable key can send the shopper's address in `X-Ecom-Buyer-IP`. Other keys cannot set it, and a malformed value returns 400 `invalid_buyer_ip`. Each server-side key is also capped at 20 times the route's limit across all of its shoppers.
+
 ## Admin portal
 
 Set `portals.admin_dir` in `ecom.toml`, or `ECOM_PORTALS__ADMIN_DIR`, to a built admin portal directory to serve it at `/admin/`. Without it, `/admin/` answers 503. The directory is read once at startup and must look like this:

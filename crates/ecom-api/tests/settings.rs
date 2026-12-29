@@ -188,6 +188,17 @@ async fn store_settings_round_trip() {
     assert_eq!(saved["return_window_days"], 14);
     assert_eq!(saved["lock_version"], 1);
 
+    let (status, context) = call(
+        shop.app.clone(),
+        "GET",
+        "/api/v1/admin/dashboard_context",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{context}");
+    assert_eq!(context["timezone"], "America/New_York");
+
     let (status, markets) = call(
         shop.app.clone(),
         "GET",

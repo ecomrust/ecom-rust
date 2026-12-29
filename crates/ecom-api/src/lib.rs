@@ -1,3 +1,4 @@
+mod assembly;
 mod error;
 mod files;
 mod idempotency;
@@ -14,7 +15,9 @@ use crate::routing::{Access, Surface, SurfaceRouter};
 use axum::Router;
 use ecom_kernel::permissions::PermissionKey;
 
+pub use assembly::commerce_ports;
 pub use error::ApiError;
+pub use middleware::{TrustedProxy, limit_webhook};
 pub use state::{AppState, ServerSettings};
 
 pub fn build_router(state: AppState) -> Router {

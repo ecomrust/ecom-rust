@@ -543,6 +543,7 @@ async fn option_types_rename_and_replace_values() {
     let (status, body) = shop.call("PATCH", &path, json!({"values": [{"id": s, "label": "S"}, {"label": "s"}]})).await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["error"]["code"], "validation_error");
+    field_error(&body, "values");
 
     let product = shop.product(tee()).await;
     shop.ok(

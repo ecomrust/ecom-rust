@@ -123,3 +123,21 @@ fn purchase_detail_routes_declare_their_access() {
     }
     assert!(route(&LIB[split..], "\"/orders/{id}/payments\"").contains("\"read_payments\""));
 }
+
+#[test]
+fn pipeline_keeps_its_order() {
+    let src = include_str!("../src/middleware.rs");
+    let mut from = src.find("async fn run(").unwrap();
+    for step in [
+        "authenticate(",
+        "resolve_tenant(",
+        "plugin_snapshot(",
+        "rate_limit(",
+        "load_permissions(",
+        "locale_context(",
+        "authorize(",
+        "crate::idempotency::claim(",
+    ] {
+        from += src[from..].find(step).expect(step);
+    }
+}

@@ -601,3 +601,43 @@ async fn openapi_lists_catalog_paths() {
     let paths = store["paths"].as_object().expect("store paths");
     assert!(paths.contains_key("/api/v1/store/products/{id_or_slug}"));
 }
+
+#[test]
+fn validation_error_includes_fields() {
+    use ecom_api::ApiError;
+    use ecom_kernel::ports::dto::WorkflowError;
+    let err = ApiError::from_workflow(WorkflowError::invalid("name", "is required"));
+    assert_eq!(err.status.as_u16(), 422);
+    assert_eq!(err.code, "validation_error");
+    assert_eq!(err.fields["name"], ["is required"]);
+    let unknown = ApiError::from_workflow(WorkflowError::new("no_such_code", "secret"));
+    assert_eq!(unknown.status.as_u16(), 500);
+    assert_eq!(unknown.code, "internal_error");
+    assert!(unknown.fields.is_empty());
+}
+
+async fn rejected_field(path: &str, body: serde_json::Value, field: &str) {
+    let shop = shop("fields@example.com", "Field Store").await;
+    let (status, out) = call(
+        shop.app.clone(),
+        "POST",
+        path,
+        &admin(&shop),
+        Some(serde_json::to_vec(&body).unwrap()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, 422, "{out}");
+    assert_eq!(out["error"]["code"], "validation_error");
+    assert!(out["error"]["fields"][field].is_array(), "{out}");
+}
+
+#[tokio::test]
+async fn category_blank_name_has_field() {
+    rejected_field("/api/v1/admin/categories", serde_json::json!({ "name": "  " }), "name").await;
+}
+
+#[tokio::test]
+async fn option_type_blank_label_has_field() {
+    rejected_field("/api/v1/admin/option_types", serde_json::json!({ "label": "  " }), "label").await;
+}

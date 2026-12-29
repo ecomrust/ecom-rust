@@ -128,7 +128,40 @@ impl ApiError {
             "invalid_name" => Self::validation().with_field("name", err.message),
             "invalid_price" => Self::validation().with_field("price", err.message),
             "invalid_stock" => Self::validation().with_field("stock", err.message),
-            "validation_error" | "unsupported_file_type" => Self::validation(),
+            "validation_error" => match err.field {
+                Some(field) => Self::validation().with_field(field, err.message),
+                None => Self::validation(),
+            },
+            "unsupported_file_type" => Self::validation(),
+            "conflict" => Self::new(StatusCode::CONFLICT, "conflict", "Request conflicts with the current state"),
+            "invalid_transition" => Self::new(
+                StatusCode::CONFLICT,
+                "invalid_transition",
+                "That status change is not allowed",
+            ),
+            "concurrent_update" => Self::new(
+                StatusCode::CONFLICT,
+                "concurrent_update",
+                "The record is being changed",
+            ),
+            "access_denied" => Self::access_denied(),
+            "authentication_required" => Self::authentication_required(),
+            "rate_limit_exceeded" => Self::rate_limit_exceeded(),
+            "provider_refused" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "provider_refused",
+                "Provider refused the request",
+            ),
+            "provider_unavailable" => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_unavailable",
+                "Provider is unavailable",
+            ),
+            "plugin_unavailable" => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "plugin_unavailable",
+                "Plugin is unavailable",
+            ),
             "not_orderable" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "not_orderable",
@@ -247,6 +280,14 @@ impl ApiError {
         )
     }
 
+    pub fn rate_limit_exceeded() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "Too many requests",
+        )
+    }
+
     pub fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -339,7 +380,7 @@ impl IntoResponse for ApiError {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        if self.code == "idempotency_key_in_progress" {
+        if matches!(self.code, "idempotency_key_in_progress" | "concurrent_update") {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));

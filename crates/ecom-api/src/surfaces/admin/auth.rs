@@ -301,12 +301,15 @@ pub async fn dashboard_context(
     let ctx = super::admin_tenant(&req)?;
     let tx = state.db.begin_read(&ctx).await.map_err(internal)?;
     let store = ecom_stores::store_context(&tx).await.map_err(internal)?;
-    tx.rollback().await.map_err(internal)?;
     let store = store.ok_or_else(ApiError::not_found)?;
+    let settings = ecom_stores::load_admin_store(&tx)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.rollback().await.map_err(internal)?;
     Ok(Json(DashboardContext {
         store_id: ctx.store_id().to_string(),
         name: store.name,
-        timezone: "UTC".into(),
+        timezone: settings.timezone,
         default_currency: store.default_currency,
         currencies: store.currencies,
         content_locale: store.content_locale,
@@ -324,9 +327,11 @@ pub async fn dashboard_context(
 )]
 pub async fn login(
     State(state): State<AppState>,
+    Extension(limit): Extension<crate::middleware::EmailLimit>,
     body: JsonBody<LoginRequest>,
 ) -> Result<Response, ApiError> {
     let Json(body) = body.map_err(|_| ApiError::validation())?;
+    limit.charge(&body.email)?;
     let result = ecom_identity::login(&state.db, &state.keys, &body.email, &body.password)
         .await
         .map_err(ApiError::from_identity)?;

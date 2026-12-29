@@ -9,12 +9,14 @@ pub struct AppState {
     pub keys: AuthKeys,
     pub kernel: Kernel,
     pub settings: Arc<ServerSettings>,
+    pub(crate) limiter: Arc<crate::middleware::RateLimiter>,
 }
 
 #[derive(Clone)]
 pub struct ServerSettings {
     pub public_url: String,
     pub development: bool,
+    pub trusted_proxies: Vec<crate::middleware::TrustedProxy>,
     /// The first key encrypts; the rest only decrypt during rotation.
     pub secret_keys: Vec<[u8; 32]>,
     pub signing_key: [u8; 32],
@@ -34,6 +36,7 @@ impl ServerSettings {
         Self {
             public_url: String::new(),
             development: false,
+            trusted_proxies: Vec::new(),
             secrets: ecom_kernel::SecretBox::new(secret_keys.clone()).expect("derived secret key"),
             secret_keys,
             signing_key: derive("ecom:signing-key"),
@@ -49,6 +52,7 @@ impl AppState {
             keys,
             kernel,
             settings,
+            limiter: Arc::default(),
         }
     }
 
@@ -66,21 +70,21 @@ impl AppState {
         Self::new(db, keys, kernel)
     }
 
-    /// Catalog tests and the running server share the first-slice port assembly.
+    /// The shared commerce assembly without a live plugin host.
     pub fn commerce(db: Db, keys: AuthKeys, files_root: impl Into<std::path::PathBuf>) -> Self {
-        let mut ports = ecom_kernel::Ports::unimplemented();
-        ports.store = Arc::new(ecom_stores::Stores);
-        ports.publication = Arc::new(ecom_stores::Stores);
-        ports.catalog_domain = Arc::new(ecom_catalog::Catalog);
-        ports.inventory = Arc::new(ecom_inventory::Inventory::new(db.clone()));
-        ports.pricing = Arc::new(ecom_pricing::Pricing);
-        ports.cart = Arc::new(ecom_checkout::Checkout);
-        ports.order = Arc::new(ecom_orders::Orders);
-        ports.customer = Arc::new(ecom_customers::Customers);
-        ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
-        ports.search = Arc::new(ecom_platform::DatabaseSearch::new(db.clone()));
         let plugins = Arc::new(Plugins::new(Arc::new(EmptyPluginHost)));
-        ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins.clone()));
+        Self::commerce_with_plugins(db, keys, files_root, plugins)
+    }
+
+    /// The shared commerce assembly on the given plugin host.
+    pub fn commerce_with_plugins(
+        db: Db,
+        keys: AuthKeys,
+        files_root: impl Into<std::path::PathBuf>,
+        plugins: Arc<Plugins>,
+    ) -> Self {
+        let mut ports = crate::assembly::commerce_ports(db.clone(), plugins.clone());
+        ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
         let kernel = Kernel::with_ports(db.clone(), plugins, ports);
         Self::new(db, keys, kernel)
     }

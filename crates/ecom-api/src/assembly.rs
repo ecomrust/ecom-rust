@@ -1,0 +1,21 @@
+use std::sync::Arc;
+
+use ecom_kernel::{Db, Plugins, Ports};
+
+/// The one commerce port list shared by the running server and API tests.
+pub fn commerce_ports(db: Db, plugins: Arc<Plugins>) -> Ports {
+    let mut ports = Ports::unimplemented();
+    let files_root = std::env::var("ECOM_FILES_ROOT").unwrap_or_else(|_| "var/files".into());
+    ports.store = Arc::new(ecom_stores::Stores);
+    ports.publication = Arc::new(ecom_stores::Stores);
+    ports.catalog_domain = Arc::new(ecom_catalog::Catalog);
+    ports.inventory = Arc::new(ecom_inventory::Inventory::new(db.clone()));
+    ports.pricing = Arc::new(ecom_pricing::Pricing);
+    ports.cart = Arc::new(ecom_checkout::Checkout);
+    ports.order = Arc::new(ecom_orders::Orders);
+    ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins));
+    ports.customer = Arc::new(ecom_customers::Customers);
+    ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
+    ports.search = Arc::new(ecom_platform::DatabaseSearch::new(db));
+    ports
+}

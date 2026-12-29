@@ -17,6 +17,10 @@ struct Shop {
 }
 
 async fn shop(email: &str, store: &str) -> Shop {
+    build_shop(email, store, false).await
+}
+
+async fn build_shop(email: &str, store: &str, live_host: bool) -> Shop {
     let test_db = TestDb::new().await;
     let db = Db::new(test_db.db().clone());
     let keys = AuthKeys::generate().expect("keys");
@@ -37,7 +41,15 @@ async fn shop(email: &str, store: &str) -> Shop {
     .await
     .expect("setup");
     let files = std::env::temp_dir().join(format!("ecom-cart-{}", setup.store_id));
-    let app = build_router(AppState::commerce(db.clone(), keys, files));
+    let state = if live_host {
+        let plugins = ecom_test_support::fixture_plugins(&db).await;
+        let state = AppState::commerce_with_plugins(db.clone(), keys, files, plugins.clone());
+        assert!(std::sync::Arc::ptr_eq(&state.kernel.plugins, &plugins));
+        state
+    } else {
+        AppState::commerce(db.clone(), keys, files)
+    };
+    let app = build_router(state);
     Shop {
         db: test_db,
         kernel_db: db,
@@ -554,4 +566,43 @@ async fn associate_refuses_when_last_unit_already_reserved() {
     assert_eq!(status, 422, "{refused}");
     assert_eq!(refused["error"]["code"], "out_of_stock");
     assert_eq!(reserved_qty(&shop, &second_id).await, 0);
+}
+
+#[tokio::test]
+async fn shared_assembly_places_order() {
+    let shop = build_shop("assembly@example.com", "Assembly Cart", true).await;
+    let variant = live_variant(&shop, "Tote", Some("18.00"), 3).await;
+    let (cart_id, token) = create_cart(&shop).await;
+    let cart = format!("/api/v1/store/carts/{cart_id}");
+    let method = default_method(&shop).await;
+    for (verb, path, body, expected) in [
+        ("POST", format!("{cart}/items"), serde_json::json!({ "variant_id": variant, "quantity": 1 }), 200),
+        ("PATCH", cart.clone(), serde_json::json!({
+            "email": "buyer@example.com",
+            "delivery_method_id": method,
+            "shipping_address": {
+                "first_name": "Ada",
+                "last_name": "Buyer",
+                "address1": "1 Main",
+                "city": "Austin",
+                "postal_code": "78701",
+                "country_code": "US"
+            }
+        }), 200),
+        ("POST", format!("{cart}/payments"), serde_json::json!({}), 201),
+    ] {
+        let (status, out) = call(shop.app.clone(), verb, &path, &guest(&shop, &token), Some(body)).await;
+        assert_eq!(status, expected, "{path}: {out}");
+    }
+    let (status, done) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("{cart}/complete"),
+        &guest(&shop, &token),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["kind"], "order");
+    assert_eq!(done["order"]["status"], "placed");
 }

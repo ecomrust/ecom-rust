@@ -127,7 +127,7 @@ async fn build_shop(
         host.reload_installed().await.expect("reload payments");
         Arc::new(host.plugins())
     };
-    let mut ports = ecom_app::commerce_ports(db.clone(), plugins.clone());
+    let mut ports = ecom_api::commerce_ports(db.clone(), plugins.clone());
     ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files));
     let kernel = Kernel::with_ports(db.clone(), plugins, ports.clone());
     let app = build_router(AppState::new(db.clone(), keys, kernel));
@@ -2500,4 +2500,22 @@ async fn unpaid_fresh_draft_does_not_charge_an_archived_product() {
     assert_eq!(refused["error"]["details"]["requirements"][0]["code"], "not_orderable");
     assert!(provider.calls.lock().unwrap().is_empty());
     assert_eq!(count(&shop, "payments", "status = 'checkout'").await, 1);
+}
+
+#[tokio::test]
+async fn shared_assembly_places_order() {
+    let (shop, provider) = fake_shop("assembly@example.com", "Assembly Shop").await;
+    let variant = live_variant(&shop, "Tote", 3).await;
+    let (order_id, token) = placed_order(&shop, variant, 1).await;
+    assert!(!provider.calls.lock().expect("lock").is_empty());
+    let (status, shown) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/orders/{order_id}"),
+        &guest(&shop, &token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["status"], "placed");
 }
