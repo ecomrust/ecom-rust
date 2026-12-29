@@ -250,10 +250,49 @@ pub mod dto {
         pub provider: String,
     }
 
-    #[derive(Clone, Debug)]
+    /// An unsaved delivery quote for one cart.
+    #[derive(Clone, Debug, Default)]
     pub struct DeliveryPlan {
-        pub method: String,
-        pub delivery_total: String,
+        pub fingerprint: String,
+        pub parcels: Vec<Parcel>,
+        pub undeliverable: Vec<Uuid>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Parcel {
+        pub stock_location_id: Option<Uuid>,
+        pub delivery_profile_id: Option<Uuid>,
+        pub fulfillment_type: String,
+        pub currency: String,
+        pub rates: Vec<RateQuote>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct RateQuote {
+        pub delivery_method_id: Uuid,
+        pub name: String,
+        pub cost: String,
+        pub estimated_delivery_date: Option<String>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct FulfillmentView {
+        pub id: Uuid,
+        pub fulfillment_type: String,
+        pub currency: String,
+        pub cost: String,
+        pub selected_delivery_rate_id: Option<Uuid>,
+        pub delivery_rates: Vec<DeliveryRateView>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DeliveryRateView {
+        pub id: Uuid,
+        pub delivery_method_id: Uuid,
+        pub name: String,
+        pub cost: String,
+        pub selected: bool,
+        pub estimated_delivery_date: Option<String>,
     }
 
     /// Marketplace company surface. Left unset until that phase.
@@ -435,7 +474,7 @@ pub trait PaymentPort: Send + Sync {
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
 }
 
-/// Thin delivery seam for first-slice checkout. Rates, pickup, and tracking wait.
+/// Delivery quotes and the rates chosen on a cart.
 #[async_trait::async_trait]
 pub trait FulfillmentPort: Send + Sync {
     async fn quote(
@@ -450,6 +489,47 @@ pub trait FulfillmentPort: Send + Sync {
     ) -> Result<Vec<Requirement>, WorkflowError>;
     async fn finalize(&self, tx: &mut Tx, order: Uuid) -> Result<(), WorkflowError>;
     async fn stock_lines(&self, tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>, WorkflowError>;
+    /// Store `plan` on the cart, which the caller has locked, and select `method`'s rate.
+    /// Returns the selected rate, or `None` when `method` is unset or no longer offered.
+    async fn plan(
+        &self,
+        tx: &mut Tx,
+        cart: Uuid,
+        plan: &DeliveryPlan,
+        method: Option<Uuid>,
+    ) -> Result<Option<DeliveryRateView>, WorkflowError> {
+        let _ = (tx, cart, plan, method);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Whether the cart's stored quote no longer matches its contents or the delivery setup.
+    async fn is_stale(&self, tx: &Tx, cart: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(false)
+    }
+    /// Refuse a method the cart cannot be delivered with.
+    async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, cart, method);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Select one of the cart fulfillment's rates. The caller has locked the cart.
+    async fn select_rate(
+        &self,
+        tx: &mut Tx,
+        cart: Uuid,
+        fulfillment: Uuid,
+        rate: Uuid,
+    ) -> Result<DeliveryRateView, WorkflowError> {
+        let _ = (tx, cart, fulfillment, rate);
+        Err(missing("FulfillmentPort"))
+    }
+    async fn fulfillments(
+        &self,
+        tx: &Tx,
+        owner: Uuid,
+    ) -> Result<Vec<FulfillmentView>, WorkflowError> {
+        let _ = (tx, owner);
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait::async_trait]

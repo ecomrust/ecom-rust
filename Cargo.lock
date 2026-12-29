@@ -1684,6 +1684,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecom-fulfillment"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ecom-db",
+ "ecom-kernel",
+ "ecom-test-support",
+ "ecom-types",
+ "rust_decimal",
+ "sea-orm",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ecom-identity"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,624 @@
+//! Cart delivery quotes and the rates stored for them.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ecom_kernel::ports::dto::{
+    DeliveryPlan, DeliveryRateView, FulfillmentView, Parcel, PurchaseView, RateQuote, Requirement,
+    StockLine, WorkflowError,
+};
+use ecom_kernel::{ProviderCall, TenantContext, Tx};
+use ecom_types::{CurrencyCode, Money};
+use rust_decimal::Decimal;
+use sea_orm::QueryResult;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::Fulfillment;
+use crate::calculator::{Load, compute};
+use crate::config::{self, Method};
+use crate::sql::{self, Result, all, exec, one};
+
+struct Line {
+    id: Uuid,
+    variant_id: Uuid,
+    quantity: i32,
+    price: Decimal,
+}
+
+struct Address {
+    line1: String,
+    city: String,
+    region: Option<String>,
+    postal_code: Option<String>,
+    country: String,
+}
+
+/// Everything a quote depends on.
+struct Inputs {
+    cart: Uuid,
+    currency: CurrencyCode,
+    address: Option<Address>,
+    lines: Vec<Line>,
+    location: Option<Uuid>,
+    profile: Option<Uuid>,
+    offers: Vec<(Method, Money)>,
+    fingerprint: String,
+    stored: Option<String>,
+}
+
+async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
+    let row = one(
+        tx,
+        "SELECT currency, ship_address_id, preferred_stock_location_id, delivery_quote_fingerprint \
+         FROM carts WHERE store_id = $1 AND id = $2",
+        vec![cart.into()],
+    )
+    .await?
+    .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    let currency = CurrencyCode::parse(&sql::text(&row, "currency")?).map_err(sql::db_err)?;
+    let address_id = sql::opt_id(&row, "ship_address_id")?;
+    let preferred = sql::opt_id(&row, "preferred_stock_location_id")?;
+    let stored = sql::opt_text(&row, "delivery_quote_fingerprint")?;
+
+    let address = match address_id {
+        Some(id) => one(
+            tx,
+            "SELECT address1, city, state_code, postal_code, country_code FROM addresses \
+             WHERE store_id = $1 AND id = $2",
+            vec![id.into()],
+        )
+        .await?
+        .map(|row| -> Result<Address> {
+            let opt =
+                |col| Ok::<_, WorkflowError>(sql::opt_text(&row, col)?.filter(|v| !v.is_empty()));
+            Ok(Address {
+                line1: opt("address1")?.unwrap_or_default(),
+                city: sql::text(&row, "city")?,
+                region: opt("state_code")?,
+                postal_code: opt("postal_code")?,
+                country: sql::text(&row, "country_code")?.trim().to_ascii_uppercase(),
+            })
+        })
+        .transpose()?,
+        None => None,
+    };
+    let lines = all(
+        tx,
+        "SELECT id, variant_id, quantity, price FROM line_items \
+         WHERE store_id = $1 AND cart_id = $2 ORDER BY id",
+        vec![cart.into()],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Line {
+            id: sql::id(row, "id")?,
+            variant_id: sql::id(row, "variant_id")?,
+            quantity: sql::int(row, "quantity")?,
+            price: sql::money(tx, row, "price")?,
+        })
+    })
+    .collect::<Result<Vec<_>>>()?;
+
+    let locations = all(
+        tx,
+        "SELECT id FROM stock_locations WHERE store_id = $1 AND active AND deleted_at IS NULL \
+         ORDER BY is_default DESC, id",
+        vec![],
+    )
+    .await?
+    .iter()
+    .map(|row| sql::id(row, "id"))
+    .collect::<Result<Vec<_>>>()?;
+    let location = preferred
+        .filter(|id| locations.contains(id))
+        .or_else(|| locations.first().copied());
+    let profile = config::shipping_profile(tx).await?;
+
+    let mut offers = Vec::new();
+    if let Some(address) = address.as_ref().filter(|_| !lines.is_empty()) {
+        let load = Load {
+            currency,
+            quantity: lines.iter().map(|l| i64::from(l.quantity)).sum(),
+            item_total: lines
+                .iter()
+                .map(|l| l.price * Decimal::from(l.quantity))
+                .sum(),
+            digital: false,
+        };
+        let zones = config::zones(tx).await?;
+        for method in config::methods(tx).await? {
+            let serves = method.active
+                && method.storefront_visible
+                && method.fulfillment_type == "shipping"
+                && (method.delivery_profile_id.is_none() || method.delivery_profile_id == profile)
+                && method.delivery_zone_id.is_none_or(|zone| {
+                    zones
+                        .iter()
+                        .any(|z| z.id == zone && z.members.contains(&address.country))
+                });
+            if !serves {
+                continue;
+            }
+            if let Some(cost) = compute(&method.calculator_kind, &method.calculator_config, load) {
+                offers.push((method, cost));
+            }
+        }
+    }
+
+    let mut hash = Sha256::new();
+    let mut put = |part: String| {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    };
+    put(currency.to_string());
+    put(format!("{address_id:?}{location:?}{profile:?}"));
+    for line in &lines {
+        put(format!(
+            "{}:{}:{}",
+            line.id,
+            line.quantity,
+            line.price.normalize()
+        ));
+    }
+    for (method, cost) in &offers {
+        put(format!(
+            "{}:{}:{}:{:?}",
+            method.id,
+            method.name,
+            cost.amount.normalize(),
+            method.transit_max
+        ));
+    }
+    let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Inputs {
+        cart,
+        currency,
+        address,
+        lines,
+        location,
+        profile,
+        offers,
+        fingerprint,
+        stored,
+    })
+}
+
+fn wire(money: Money) -> Value {
+    json!({ "amount": sql::amount(money.amount), "currency": money.currency.as_str() })
+}
+
+fn parcel_json(inputs: &Inputs, address: &Address) -> Value {
+    let items: Vec<Value> = inputs
+        .lines
+        .iter()
+        .map(|line| {
+            json!({
+                "line_item_id": line.id,
+                "variant_id": line.variant_id,
+                "quantity": line.quantity,
+                "value": {
+                    "amount": sql::amount(line.price * Decimal::from(line.quantity)),
+                    "currency": inputs.currency.as_str(),
+                },
+            })
+        })
+        .collect();
+    json!({
+        "key": inputs.cart,
+        "stock_location_id": inputs.location.unwrap_or_default(),
+        "origin": { "line1": "", "city": "", "country": "" },
+        "destination": {
+            "line1": address.line1,
+            "city": address.city,
+            "region": address.region,
+            "postal_code": address.postal_code,
+            "country": address.country,
+        },
+        "items": items,
+        "currency": inputs.currency.as_str(),
+    })
+}
+
+/// Asks the delivery rate provider to price each offer. Falls back to the calculator amounts.
+async fn estimates(
+    f: &Fulfillment,
+    tenant: &TenantContext,
+    inputs: &Inputs,
+    address: &Address,
+) -> Vec<Money> {
+    let fallback = || inputs.offers.iter().map(|(_, cost)| *cost).collect();
+    let Some(info) = f.plugins.provider_info("delivery_rate", "internal").await else {
+        return fallback();
+    };
+    if !info
+        .features
+        .iter()
+        .any(|feature| feature == "uses_calculator")
+    {
+        return fallback();
+    }
+    let parcel = parcel_json(inputs, address);
+    let payload: Vec<Value> = inputs
+        .offers
+        .iter()
+        .map(|(_, cost)| json!({ "parcel": parcel, "calculator_amount": wire(*cost) }))
+        .collect();
+    let call = ProviderCall {
+        contract: "delivery_rate".into(),
+        provider: format!("{}:{}", info.plugin_id, info.key),
+        owner_id: Some(inputs.cart.to_string()),
+        config: json!({}),
+        operation: "estimates".into(),
+        idempotency_key: inputs.fingerprint.clone(),
+        payload: Value::Array(payload),
+    };
+    let Ok(Value::Array(answers)) = f.plugins.invoke_provider(tenant, call).await else {
+        return fallback();
+    };
+    if answers.len() != inputs.offers.len() {
+        return fallback();
+    }
+    answers
+        .iter()
+        .zip(&inputs.offers)
+        .map(|(answer, (_, cost))| {
+            let quoted = &answer[0]["cost"];
+            quoted["amount"]
+                .as_str()
+                .filter(|_| quoted["currency"] == inputs.currency.as_str())
+                .and_then(|amount| Money::parse(amount, inputs.currency).ok())
+                .filter(|money| !money.amount.is_sign_negative())
+                .unwrap_or(*cost)
+        })
+        .collect()
+}
+
+/// The date `days` weekdays after `today`, both counted from 1970-01-01.
+fn business_days_after(today: i64, days: i32) -> String {
+    let mut day = today;
+    let mut left = days;
+    while left > 0 {
+        day += 1;
+        // 1970-01-01 was a Thursday.
+        if (day + 3).rem_euclid(7) < 5 {
+            left -= 1;
+        }
+    }
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub(crate) async fn quote(
+    f: &Fulfillment,
+    tenant: &TenantContext,
+    purchase: &PurchaseView,
+) -> Result<DeliveryPlan> {
+    let tx = f.db.begin_read(tenant).await.map_err(sql::db_err)?;
+    let mut inputs = inputs(&tx, purchase.id).await?;
+    tx.commit().await.map_err(sql::db_err)?;
+    if inputs.profile.is_none() {
+        let mut tx = f.db.begin(tenant).await.map_err(sql::db_err)?;
+        config::profiles(&mut tx).await?;
+        inputs = self::inputs(&tx, purchase.id).await?;
+        tx.commit().await.map_err(sql::db_err)?;
+    }
+
+    let mut plan = DeliveryPlan {
+        fingerprint: inputs.fingerprint.clone(),
+        ..DeliveryPlan::default()
+    };
+    let Some(address) = inputs.address.as_ref().filter(|_| !inputs.lines.is_empty()) else {
+        return Ok(plan);
+    };
+    if inputs.offers.is_empty() {
+        plan.undeliverable = inputs.lines.iter().map(|l| l.id).collect();
+        return Ok(plan);
+    }
+    let costs = estimates(f, tenant, &inputs, address).await;
+    let today = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or_default();
+    let mut rates: Vec<(Decimal, RateQuote)> = inputs
+        .offers
+        .iter()
+        .zip(costs)
+        .map(|((method, _), cost)| {
+            (
+                cost.amount,
+                RateQuote {
+                    delivery_method_id: method.id,
+                    name: method.name.clone(),
+                    cost: sql::amount(cost.amount),
+                    estimated_delivery_date: method
+                        .transit_max
+                        .map(|d| business_days_after(today, d)),
+                },
+            )
+        })
+        .collect();
+    rates.sort_by_key(|(cost, _)| *cost);
+    plan.parcels.push(Parcel {
+        stock_location_id: inputs.location,
+        delivery_profile_id: inputs.profile,
+        fulfillment_type: "shipping".into(),
+        currency: inputs.currency.to_string(),
+        rates: rates.into_iter().map(|(_, rate)| rate).collect(),
+    });
+    Ok(plan)
+}
+
+pub(crate) async fn is_stale(tx: &Tx, cart: Uuid) -> Result<bool> {
+    let inputs = inputs(tx, cart).await?;
+    if inputs.stored.is_none() && (inputs.address.is_none() || inputs.lines.is_empty()) {
+        return Ok(false);
+    }
+    Ok(inputs.stored.as_deref() != Some(inputs.fingerprint.as_str()))
+}
+
+pub(crate) async fn require_method(tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {
+    let offered = config::storefront_methods(tx, Some("shipping")).await?;
+    if !offered.iter().any(|m| m.id == method) {
+        return Err(WorkflowError::new(
+            "delivery_method_required",
+            "delivery method is unavailable",
+        ));
+    }
+    let inputs = inputs(tx, cart).await?;
+    // Before there is an address and something to ship, the choice is only remembered.
+    if inputs.address.is_none() || inputs.lines.is_empty() {
+        return Ok(());
+    }
+    if inputs.offers.iter().any(|(m, _)| m.id == method) {
+        Ok(())
+    } else {
+        Err(WorkflowError::new(
+            "delivery_unavailable",
+            "delivery method does not serve this cart",
+        ))
+    }
+}
+
+fn rate_view(tx: &Tx, row: &QueryResult) -> Result<DeliveryRateView> {
+    Ok(DeliveryRateView {
+        id: sql::id(row, "id")?,
+        delivery_method_id: sql::id(row, "delivery_method_id")?,
+        name: sql::text(row, "name")?,
+        cost: sql::amount(sql::money(tx, row, "cost")?),
+        selected: sql::flag(row, "selected")?,
+        estimated_delivery_date: sql::opt_text(row, "estimated_delivery_date")?,
+    })
+}
+
+pub(crate) async fn fulfillments(tx: &Tx, owner: Uuid) -> Result<Vec<FulfillmentView>> {
+    let rows = all(
+        tx,
+        "SELECT id, fulfillment_id, delivery_method_id, name, cost, currency, selected, estimated_delivery_date \
+         FROM delivery_rates WHERE store_id = $1 AND (cart_id = $2 OR order_id = $2) \
+         ORDER BY fulfillment_id, cost, name, id",
+        vec![owner.into()],
+    )
+    .await?;
+    let mut out: Vec<FulfillmentView> = Vec::new();
+    for row in &rows {
+        let id = sql::id(row, "fulfillment_id")?;
+        let rate = rate_view(tx, row)?;
+        if out.last().is_none_or(|f| f.id != id) {
+            out.push(FulfillmentView {
+                id,
+                fulfillment_type: "shipping".into(),
+                currency: sql::text(row, "currency")?,
+                cost: "0.00".into(),
+                selected_delivery_rate_id: None,
+                delivery_rates: Vec::new(),
+            });
+        }
+        let view = out.last_mut().expect("fulfillment");
+        if rate.selected {
+            view.cost = rate.cost.clone();
+            view.selected_delivery_rate_id = Some(rate.id);
+        }
+        view.delivery_rates.push(rate);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn plan(
+    tx: &mut Tx,
+    cart: Uuid,
+    plan: &DeliveryPlan,
+    method: Option<Uuid>,
+) -> Result<Option<DeliveryRateView>> {
+    if inputs(tx, cart).await?.fingerprint != plan.fingerprint {
+        return Err(WorkflowError::new(
+            "stale_object",
+            "delivery quote is out of date",
+        ));
+    }
+    // Reuse ids so a shopper's open choice survives a requote.
+    let previous = fulfillments(tx, cart).await?.into_iter().next();
+    let fulfillment = previous.as_ref().map_or_else(Uuid::now_v7, |f| f.id);
+    exec(
+        tx,
+        "DELETE FROM delivery_rates WHERE store_id = $1 AND cart_id = $2",
+        vec![cart.into()],
+    )
+    .await?;
+    let mut chosen = None;
+    for parcel in &plan.parcels {
+        for rate in &parcel.rates {
+            let id = previous
+                .as_ref()
+                .and_then(|f| {
+                    f.delivery_rates
+                        .iter()
+                        .find(|r| r.delivery_method_id == rate.delivery_method_id)
+                })
+                .map_or_else(Uuid::now_v7, |r| r.id);
+            let cost = ecom_types::parse_canonical_amount(&rate.cost).map_err(sql::db_err)?;
+            let selected = method == Some(rate.delivery_method_id);
+            exec(
+                tx,
+                "INSERT INTO delivery_rates (id, store_id, cart_id, fulfillment_id, stock_location_id, \
+                 delivery_profile_id, delivery_method_id, name, cost, currency, selected, \
+                 estimated_delivery_date, created_at, updated_at) \
+                 VALUES ($2, $1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), now())",
+                vec![
+                    id.into(),
+                    cart.into(),
+                    fulfillment.into(),
+                    parcel.stock_location_id.into(),
+                    parcel.delivery_profile_id.into(),
+                    rate.delivery_method_id.into(),
+                    rate.name.as_str().into(),
+                    cost.into(),
+                    parcel.currency.as_str().into(),
+                    selected.into(),
+                    rate.estimated_delivery_date.clone().into(),
+                ],
+            )
+            .await?;
+            if selected {
+                chosen = Some(DeliveryRateView {
+                    id,
+                    delivery_method_id: rate.delivery_method_id,
+                    name: rate.name.clone(),
+                    cost: rate.cost.clone(),
+                    selected,
+                    estimated_delivery_date: rate.estimated_delivery_date.clone(),
+                });
+            }
+        }
+    }
+    exec(
+        tx,
+        "UPDATE carts SET delivery_quote_fingerprint = $3 WHERE store_id = $1 AND id = $2",
+        vec![cart.into(), plan.fingerprint.as_str().into()],
+    )
+    .await?;
+    Ok(chosen)
+}
+
+pub(crate) async fn select_rate(
+    tx: &mut Tx,
+    cart: Uuid,
+    fulfillment: Uuid,
+    rate: Uuid,
+) -> Result<DeliveryRateView> {
+    let view = fulfillments(tx, cart)
+        .await?
+        .into_iter()
+        .find(|f| f.id == fulfillment)
+        .ok_or_else(|| WorkflowError::new("not_found", "fulfillment was not found"))?;
+    let mut chosen = view
+        .delivery_rates
+        .into_iter()
+        .find(|r| r.id == rate)
+        .ok_or_else(|| {
+            WorkflowError::new("rate_not_on_fulfillment", "rate is not on this fulfillment")
+        })?;
+    if is_stale(tx, cart).await? {
+        return Err(WorkflowError::new(
+            "delivery_unavailable",
+            "delivery options changed",
+        ));
+    }
+    exec(
+        tx,
+        "UPDATE delivery_rates SET selected = $3, updated_at = now() \
+         WHERE store_id = $1 AND cart_id = $2 AND selected",
+        vec![cart.into(), false.into()],
+    )
+    .await?;
+    exec(
+        tx,
+        "UPDATE delivery_rates SET selected = $3, updated_at = now() WHERE store_id = $1 AND id = $2",
+        vec![rate.into(), true.into()],
+    )
+    .await?;
+    chosen.selected = true;
+    Ok(chosen)
+}
+
+pub(crate) async fn requirements(tx: &Tx, cart: Uuid) -> Result<Vec<Requirement>> {
+    let inputs = inputs(tx, cart).await?;
+    if inputs.address.is_none() || inputs.lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let code = if inputs.offers.is_empty() {
+        "delivery_unavailable"
+    } else if inputs.stored.as_deref() != Some(inputs.fingerprint.as_str()) {
+        "delivery_unavailable"
+    } else if fulfillments(tx, cart)
+        .await?
+        .iter()
+        .any(|f| f.selected_delivery_rate_id.is_none())
+    {
+        "delivery_method_required"
+    } else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![Requirement { code: code.into() }])
+}
+
+/// Moves the cart's rates onto its order. Running it again changes nothing.
+pub(crate) async fn finalize(tx: &mut Tx, order: Uuid) -> Result<()> {
+    let Some(row) = one(
+        tx,
+        "SELECT cart_id FROM orders WHERE store_id = $1 AND id = $2",
+        vec![order.into()],
+    )
+    .await?
+    else {
+        return Err(WorkflowError::new("not_found", "order was not found"));
+    };
+    let Some(cart) = sql::opt_id(&row, "cart_id")? else {
+        return Ok(());
+    };
+    exec(
+        tx,
+        "UPDATE delivery_rates SET order_id = $3, cart_id = NULL, updated_at = now() \
+         WHERE store_id = $1 AND cart_id = $2",
+        vec![cart.into(), order.into()],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {
+    all(
+        tx,
+        "SELECT variant_id, quantity FROM line_items \
+         WHERE store_id = $1 AND (cart_id = $2 OR order_id = $2) ORDER BY id",
+        vec![owner.into()],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(StockLine {
+            variant_id: sql::id(row, "variant_id")?,
+            quantity: sql::int(row, "quantity")?,
+        })
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn business_days_skip_weekends() {
+        // 2026-12-25 is a Friday.
+        assert_eq!(super::business_days_after(20_812, 1), "2026-12-28");
+        assert_eq!(super::business_days_after(20_812, 5), "2027-01-01");
+    }
+}

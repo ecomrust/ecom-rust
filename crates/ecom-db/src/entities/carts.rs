@@ -44,6 +44,7 @@ pub struct Model {
     pub completing_at: Option<String>,
     pub completion_run_id: Option<Uuid>,
     pub completed_at: Option<String>,
+    pub delivery_quote_fingerprint: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub metadata: Json,
