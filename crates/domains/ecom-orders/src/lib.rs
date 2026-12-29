@@ -5,7 +5,7 @@ mod sql;
 use std::str::FromStr;
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{PlacedOrders, PurchaseView, StockLine, WorkflowError};
+use ecom_kernel::ports::dto::{PlacedOrders, PurchaseView, WorkflowError};
 use ecom_kernel::ports::{OrderPort, Ports};
 use ecom_kernel::Tx;
 use rust_decimal::Decimal;
@@ -89,74 +89,35 @@ fn token_matches(token: &str, stored: &[u8]) -> bool {
 }
 
 async fn next_number(tx: &mut Tx) -> Result<String, WorkflowError> {
-    let find = match tx.dialect() {
+    // One upsert, so concurrent first orders in a store cannot both insert the sequence.
+    let upsert = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id, value FROM number_sequences WHERE store_id = $1::uuid AND key = 'order' FOR UPDATE"
+            "INSERT INTO number_sequences (id, store_id, key, scope, period, value, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'order', '', '', 1001, now(), now()) \
+             ON CONFLICT (store_id, key, scope, period) \
+             DO UPDATE SET value = number_sequences.value + 1, updated_at = now() RETURNING value"
         }
-        Dialect::Sqlite => "SELECT id, value FROM number_sequences WHERE store_id = ? AND key = 'order'",
+        Dialect::Sqlite => {
+            "INSERT INTO number_sequences (id, store_id, key, scope, period, value, created_at, updated_at) \
+             VALUES (?, ?, 'order', '', '', 1001, datetime('now'), datetime('now')) \
+             ON CONFLICT (store_id, key, scope, period) \
+             DO UPDATE SET value = number_sequences.value + 1, updated_at = datetime('now') RETURNING value"
+        }
     };
     let row = tx
         .conn()
         .query_one_raw(Statement::from_sql_and_values(
             backend(tx.dialect()),
-            find,
-            [uuid_val(tx.dialect(), tx.store_id())],
+            upsert,
+            [
+                uuid_val(tx.dialect(), Uuid::now_v7()),
+                uuid_val(tx.dialect(), tx.store_id()),
+            ],
         ))
         .await
-        .map_err(db_err)?;
-    let value = if let Some(row) = row {
-        let current = row
-            .try_get::<i32>("", "value")
-            .or_else(|_| row.try_get::<i64>("", "value").map(|v| v as i32))
-            .map_err(db_err)?;
-        let next = current + 1;
-        let id = parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?;
-        let update = match tx.dialect() {
-            Dialect::Postgres => {
-                "UPDATE number_sequences SET value = $1, updated_at = now() WHERE store_id = $2::uuid AND id = $3::uuid"
-            }
-            Dialect::Sqlite => {
-                "UPDATE number_sequences SET value = ?, updated_at = datetime('now') WHERE store_id = ? AND id = ?"
-            }
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                update,
-                [
-                    next.into(),
-                    uuid_val(tx.dialect(), tx.store_id()),
-                    uuid_val(tx.dialect(), id),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-        next
-    } else {
-        let id = Uuid::now_v7();
-        let insert = match tx.dialect() {
-            Dialect::Postgres => {
-                "INSERT INTO number_sequences (id, store_id, key, value, created_at, updated_at) \
-                 VALUES ($1::uuid, $2::uuid, 'order', 1001, now(), now())"
-            }
-            Dialect::Sqlite => {
-                "INSERT INTO number_sequences (id, store_id, key, value, created_at, updated_at) \
-                 VALUES (?, ?, 'order', 1001, datetime('now'), datetime('now'))"
-            }
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                insert,
-                [
-                    uuid_val(tx.dialect(), id),
-                    uuid_val(tx.dialect(), tx.store_id()),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-        1001
-    };
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("internal_error", "order number missing"))?;
+    let value: i64 = row.try_get("", "value").map_err(db_err)?;
     Ok(format!("R{value}"))
 }
 
@@ -300,9 +261,13 @@ fn opt_uuid_val(
     row: &sea_orm::QueryResult,
     col: &str,
 ) -> Result<sea_orm::Value, WorkflowError> {
+    // Cached prepared statements need the same bind type whether or not the id is present.
     match opt_uuid(dialect, row, col).map_err(parse_err)? {
         Some(id) => Ok(uuid_val(dialect, id)),
-        None => Ok(sea_orm::Value::Uuid(None)),
+        None => Ok(match dialect {
+            Dialect::Postgres => sea_orm::Value::String(None),
+            Dialect::Sqlite => sea_orm::Value::Bytes(None),
+        }),
     }
 }
 
@@ -470,75 +435,6 @@ pub async fn status_of(tx: &Tx, order_id: Uuid) -> Result<String, WorkflowError>
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("not_found", "order was not found"))?;
     row.try_get("", "status").map_err(db_err)
-}
-
-async fn stock_lines(tx: &Tx, order_id: Uuid) -> Result<Vec<StockLine>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND order_id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND order_id = ?"
-        }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), order_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(StockLine {
-            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
-            quantity: row.try_get("", "quantity").map_err(db_err)?,
-        });
-    }
-    Ok(items)
-}
-
-pub async fn complete_order(
-    tx: &mut Tx,
-    ports: &Ports,
-    order_id: Uuid,
-) -> Result<PlacedOrders, WorkflowError> {
-    let status = lock_status(tx, order_id).await?;
-    if status == "placed" {
-        return Ok(PlacedOrders { order_id });
-    }
-    if status != "draft" {
-        return Err(WorkflowError::new("not_cancellable", "order cannot be placed"));
-    }
-    let items = stock_lines(tx, order_id).await?;
-    ports.inventory.allocate(tx, order_id, &items).await?;
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "UPDATE orders SET status = 'placed', completed_at = now(), payment_status = 'authorized', updated_at = now() \
-             WHERE store_id = $1::uuid AND id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "UPDATE orders SET status = 'placed', completed_at = datetime('now'), payment_status = 'authorized', updated_at = datetime('now') \
-             WHERE store_id = ? AND id = ?"
-        }
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), order_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    Ok(PlacedOrders { order_id })
 }
 
 pub async fn load_order(tx: &Tx, order_id: Uuid) -> Result<OrderBody, WorkflowError> {

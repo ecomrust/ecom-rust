@@ -184,60 +184,6 @@ pub async fn create_for_cart(
     })
 }
 
-pub async fn transfer_to_order(
-    tx: &mut Tx,
-    cart_id: Uuid,
-    order_id: Uuid,
-) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "UPDATE payments SET cart_id = NULL, order_id = $1::uuid, updated_at = now() \
-             WHERE store_id = $2::uuid AND cart_id = $3::uuid"
-        }
-        Dialect::Sqlite => {
-            "UPDATE payments SET cart_id = NULL, order_id = ?, updated_at = datetime('now') \
-             WHERE store_id = ? AND cart_id = ?"
-        }
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), order_id),
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), cart_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    Ok(())
-}
-
-pub async fn in_flight(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'processing' LIMIT 1"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status = 'processing' LIMIT 1"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), order_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    Ok(row.is_some())
-}
-
 pub async fn wasm_provider_ms(tx: &Tx, order_id: Uuid) -> Result<Option<i32>, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {

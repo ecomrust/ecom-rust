@@ -194,14 +194,23 @@ pub async fn upsert_levels(tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, Wor
 }
 
 async fn available_count(tx: &Tx, variant: Uuid) -> Result<i32, WorkflowError> {
+    // Expired cart holds stay counted in reserved_count until their level is next locked.
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT COALESCE(SUM(count_on_hand - allocated_count - reserved_count), 0)::bigint AS available \
-             FROM stock_levels WHERE store_id = $1::uuid AND variant_id = $2::uuid AND deleted_at IS NULL"
+            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+               SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= now() \
+             ), 0)), 0)::bigint AS available \
+             FROM stock_levels l WHERE l.store_id = $1::uuid AND l.variant_id = $2::uuid AND l.deleted_at IS NULL"
         }
         Dialect::Sqlite => {
-            "SELECT COALESCE(SUM(count_on_hand - allocated_count - reserved_count), 0) AS available \
-             FROM stock_levels WHERE store_id = ? AND variant_id = ? AND deleted_at IS NULL"
+            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+               SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= datetime('now') \
+             ), 0)), 0) AS available \
+             FROM stock_levels l WHERE l.store_id = ? AND l.variant_id = ? AND l.deleted_at IS NULL"
         }
     };
     let row = tx
@@ -221,15 +230,13 @@ async fn available_count(tx: &Tx, variant: Uuid) -> Result<i32, WorkflowError> {
     Ok(available.max(0) as i32)
 }
 
+/// Replace a cart's holds with `items`.
 async fn reserve(tx: &mut Tx, owner: Uuid, items: &[StockLine]) -> Result<(), WorkflowError> {
     let location = ensure_default_location(tx).await?;
+    let held = cart_levels(tx, owner).await?;
+    lock_levels(tx, location, items, &held).await?;
+    release_cart(tx, owner, &held).await?;
     for item in items {
-        if item.quantity <= 0 {
-            return Err(WorkflowError::new(
-                "validation_error",
-                "quantity is invalid",
-            ));
-        }
         let level = lock_level(tx, item.variant_id, location).await?;
         let line_id = line_for(tx, owner, item.variant_id).await?;
         let held = held_qty(tx, owner, level.id).await?;
@@ -244,12 +251,15 @@ async fn reserve(tx: &mut Tx, owner: Uuid, items: &[StockLine]) -> Result<(), Wo
     Ok(())
 }
 
-async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<(), WorkflowError> {
-    let location = ensure_default_location(tx).await?;
-    let cart_id = order_cart(tx, order_id).await?;
-    // Allocate and deallocate lock stock levels in variant order so they cannot deadlock.
-    let mut items: Vec<&StockLine> = items.iter().collect();
-    items.sort_by_key(|item| item.variant_id);
+/// Lock the wanted and the held levels together in variant order, so overlapping
+/// carts, orders and cancels take stock levels in one sequence.
+async fn lock_levels(
+    tx: &mut Tx,
+    location: Uuid,
+    items: &[StockLine],
+    held: &[(Uuid, Uuid)],
+) -> Result<(), WorkflowError> {
+    let mut order: Vec<(Uuid, Option<Uuid>)> = Vec::new();
     for item in items {
         if item.quantity <= 0 {
             return Err(WorkflowError::new(
@@ -257,6 +267,79 @@ async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<()
                 "quantity is invalid",
             ));
         }
+        order.push((item.variant_id, None));
+    }
+    order.extend(held.iter().map(|&(variant, level)| (variant, Some(level))));
+    order.sort();
+    order.dedup();
+    for (variant, level) in order {
+        match level {
+            Some(level) => lock_level_id(tx, level).await?,
+            None => {
+                lock_level(tx, variant, location).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The (variant, level) pairs a cart holds, in lock order.
+async fn cart_levels(tx: &Tx, cart_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, WorkflowError> {
+    held_levels(
+        tx,
+        cart_id,
+        "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
+         JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+         WHERE r.store_id = $1::uuid AND r.cart_id = $2::uuid AND r.order_id IS NULL",
+        "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
+         JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+         WHERE r.store_id = ? AND r.cart_id = ? AND r.order_id IS NULL",
+    )
+    .await
+}
+
+async fn held_levels(
+    tx: &Tx,
+    owner: Uuid,
+    postgres: &str,
+    sqlite: &str,
+) -> Result<Vec<(Uuid, Uuid)>, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => postgres,
+        Dialect::Sqlite => sqlite,
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), owner),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut levels = Vec::new();
+    for row in rows {
+        let parse = |col| {
+            parse_uuid(tx.dialect(), &row, col).map_err(|e| WorkflowError::new("internal_error", e))
+        };
+        levels.push((parse("variant_id")?, parse("id")?));
+    }
+    levels.sort();
+    Ok(levels)
+}
+
+async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<(), WorkflowError> {
+    let location = ensure_default_location(tx).await?;
+    let cart_id = order_cart(tx, order_id).await?;
+    let cart_held = match cart_id {
+        Some(cart_id) => cart_levels(tx, cart_id).await?,
+        None => Vec::new(),
+    };
+    lock_levels(tx, location, items, &cart_held).await?;
+    for item in items {
         let level = lock_level(tx, item.variant_id, location).await?;
         // First slice has no movement ledger, so the order hold records quantity already allocated.
         let already = order_allocated(tx, order_id, level.id).await?;
@@ -500,9 +583,11 @@ async fn bump_allocated(tx: &mut Tx, level_id: Uuid, delta: i32) -> Result<(), W
 async fn delete_cart_holds(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "DELETE FROM stock_reservations WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+            "DELETE FROM stock_reservations WHERE store_id = $1::uuid AND cart_id = $2::uuid AND order_id IS NULL"
         }
-        Dialect::Sqlite => "DELETE FROM stock_reservations WHERE store_id = ? AND cart_id = ?",
+        Dialect::Sqlite => {
+            "DELETE FROM stock_reservations WHERE store_id = ? AND cart_id = ? AND order_id IS NULL"
+        }
     };
     tx.conn()
         .execute_raw(Statement::from_sql_and_values(
@@ -519,38 +604,17 @@ async fn delete_cart_holds(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowErr
 }
 
 async fn deallocate_order(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
-             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
-             WHERE r.store_id = $1::uuid AND r.order_id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
-             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
-             WHERE r.store_id = ? AND r.order_id = ?"
-        }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), order_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut levels = Vec::new();
-    for row in rows {
-        let parse = |col| {
-            parse_uuid(tx.dialect(), &row, col).map_err(|e| WorkflowError::new("internal_error", e))
-        };
-        levels.push((parse("variant_id")?, parse("id")?));
-    }
-    levels.sort();
+    let levels = held_levels(
+        tx,
+        order_id,
+        "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
+         JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+         WHERE r.store_id = $1::uuid AND r.order_id = $2::uuid",
+        "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
+         JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+         WHERE r.store_id = ? AND r.order_id = ?",
+    )
+    .await?;
     for (_, level_id) in levels {
         lock_level_id(tx, level_id).await?;
         // Re-read under the level lock so a repeated release finds nothing left.
@@ -588,13 +652,42 @@ async fn release(tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
         deallocate_order(tx, owner).await?;
         return Ok(());
     }
+    let held = cart_levels(tx, owner).await?;
+    for &(_, level_id) in &held {
+        lock_level_id(tx, level_id).await?;
+    }
+    release_cart(tx, owner, &held).await
+}
+
+/// Drop a cart's holds on levels the caller has already locked.
+async fn release_cart(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    held: &[(Uuid, Uuid)],
+) -> Result<(), WorkflowError> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    for &(_, level_id) in held {
+        // Re-read under the level lock, which may have expired this hold.
+        let quantity = held_qty(tx, cart_id, level_id).await?;
+        if quantity > 0 {
+            bump_reserved(tx, level_id, -quantity).await?;
+        }
+    }
+    delete_cart_holds(tx, cart_id).await
+}
+
+/// Free a locked level's expired cart holds. Order allocation rows also carry an expiry.
+async fn expire_cart_holds(tx: &mut Tx, level_id: Uuid) -> Result<i32, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id, stock_level_id, quantity FROM stock_reservations \
-             WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+            "DELETE FROM stock_reservations WHERE store_id = $1::uuid AND stock_level_id = $2::uuid \
+             AND cart_id IS NOT NULL AND order_id IS NULL AND expires_at <= now() RETURNING quantity"
         }
         Dialect::Sqlite => {
-            "SELECT id, stock_level_id, quantity FROM stock_reservations WHERE store_id = ? AND cart_id = ?"
+            "DELETE FROM stock_reservations WHERE store_id = ? AND stock_level_id = ? \
+             AND cart_id IS NOT NULL AND order_id IS NULL AND expires_at <= datetime('now') RETURNING quantity"
         }
     };
     let rows = tx
@@ -604,36 +697,19 @@ async fn release(tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
             sql,
             [
                 uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), owner),
+                uuid_val(tx.dialect(), level_id),
             ],
         ))
         .await
         .map_err(db_err)?;
+    let mut expired = 0;
     for row in rows {
-        let level_id = parse_uuid(tx.dialect(), &row, "stock_level_id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?;
-        let quantity: i32 = row.try_get("", "quantity").map_err(db_err)?;
-        lock_level_id(tx, level_id).await?;
-        bump_reserved(tx, level_id, -quantity).await?;
+        expired += row.try_get::<i32>("", "quantity").map_err(db_err)?;
     }
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "DELETE FROM stock_reservations WHERE store_id = $1::uuid AND cart_id = $2::uuid"
-        }
-        Dialect::Sqlite => "DELETE FROM stock_reservations WHERE store_id = ? AND cart_id = ?",
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), owner),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    Ok(())
+    if expired > 0 {
+        bump_reserved(tx, level_id, -expired).await?;
+    }
+    Ok(expired)
 }
 
 struct LevelRow {
@@ -685,44 +761,41 @@ async fn lock_level(tx: &mut Tx, variant: Uuid, location: Uuid) -> Result<LevelR
         .await
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("insufficient_stock", "stock level was not found"))?;
+    let id = parse_uuid(tx.dialect(), &row, "id")
+        .map_err(|e| WorkflowError::new("internal_error", e))?;
+    let reserved: i32 = row.try_get("", "reserved_count").map_err(db_err)?;
     Ok(LevelRow {
-        id: parse_uuid(tx.dialect(), &row, "id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?,
+        id,
         count_on_hand: row.try_get("", "count_on_hand").map_err(db_err)?,
         allocated_count: row.try_get("", "allocated_count").map_err(db_err)?,
-        reserved_count: row.try_get("", "reserved_count").map_err(db_err)?,
+        reserved_count: reserved - expire_cart_holds(tx, id).await?,
     })
 }
 
 async fn lock_level_id(tx: &mut Tx, level_id: Uuid) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
+    let values = [
+        uuid_val(tx.dialect(), tx.store_id()),
+        uuid_val(tx.dialect(), level_id),
+    ];
+    match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id FROM stock_levels WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE"
+            let lock = Statement::from_sql_and_values(
+                backend(Dialect::Postgres),
+                "SELECT id FROM stock_levels WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE",
+                values,
+            );
+            tx.conn().query_one_raw(lock).await.map_err(db_err)?;
         }
         Dialect::Sqlite => {
             let touch = Statement::from_sql_and_values(
                 backend(Dialect::Sqlite),
                 "UPDATE stock_levels SET updated_at = updated_at WHERE store_id = ? AND id = ?",
-                [
-                    uuid_val(Dialect::Sqlite, tx.store_id()),
-                    uuid_val(Dialect::Sqlite, level_id),
-                ],
+                values,
             );
             tx.conn().execute_raw(touch).await.map_err(db_err)?;
-            return Ok(());
         }
-    };
-    tx.conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), level_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
+    }
+    expire_cart_holds(tx, level_id).await?;
     Ok(())
 }
 

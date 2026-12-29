@@ -263,6 +263,7 @@ pub trait InventoryPort: Send + Sync {
         tenant: &TenantContext,
         items: &[StockQuery],
     ) -> Result<Vec<StockAnswer>, WorkflowError>;
+    /// Replace every hold `owner` has with `items`.
     async fn reserve(
         &self,
         tx: &mut Tx,

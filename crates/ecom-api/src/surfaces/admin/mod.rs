@@ -126,6 +126,12 @@ pub async fn orders_cancel(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
     let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = req
+        .extensions()
+        .get::<crate::idempotency::IdempotencyClaim>()
+    {
+        crate::idempotency::mark_committed(&tx, claim.id).await?;
+    }
     let order = ecom_orders::cancel_order(&mut tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
