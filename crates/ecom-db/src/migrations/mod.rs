@@ -19,6 +19,7 @@ mod m20261229_000045_fulfillments;
 mod m20261229_000050_promotions;
 mod m20261229_000055_payment_references;
 mod m20261229_000056_payment_captures_refunds;
+mod m20261229_000057_refund_attempts;
 
 use sea_orm_migration::prelude::*;
 
@@ -49,6 +50,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000050_promotions::Migration),
             Box::new(m20261229_000055_payment_references::Migration),
             Box::new(m20261229_000056_payment_captures_refunds::Migration),
+            Box::new(m20261229_000057_refund_attempts::Migration),
         ]
     }
 }

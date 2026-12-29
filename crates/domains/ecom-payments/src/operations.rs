@@ -27,6 +27,18 @@ pub fn clean(raw: Option<&str>, limit: usize) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// PostgreSQL `jsonb` cannot store NUL characters.
+fn without_nul(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace('\0', "")),
+        Value::Array(items) => Value::Array(items.into_iter().map(without_nul).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter().map(|(k, v)| (k.replace('\0', ""), without_nul(v))).collect(),
+        ),
+        other => other,
+    }
+}
+
 impl ProviderResult {
     pub fn parse(body: &Value) -> Self {
         let outcome = match body["outcome"].as_str() {
@@ -47,7 +59,7 @@ impl ProviderResult {
             reference: clean(body["reference"].as_str(), usize::MAX),
             operation_reference: clean(body["operation_reference"].as_str(), usize::MAX),
             test: body["test"].as_bool().unwrap_or(false),
-            provider_data,
+            provider_data: without_nul(provider_data),
             failure_kind: (outcome == Outcome::Failed).then(|| {
                 match kind.as_deref() {
                     Some(

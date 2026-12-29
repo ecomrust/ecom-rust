@@ -427,6 +427,7 @@ async fn zero_total_cart_completes() {
     assert_eq!(status, 200, "{placed}");
     assert_eq!(placed["order"]["status"], "placed");
     assert_eq!(placed["order"]["payments"], serde_json::json!([]));
+    assert_eq!(placed["order"]["payment_status"], "none");
     assert!(provider.calls.lock().unwrap().is_empty());
     assert_eq!(count(&shop, "payments", "id IS NOT NULL").await, 0);
 }
@@ -538,6 +539,12 @@ async fn offline_guest_captures_refunds_and_voids() {
     shop.ports.payment.reserve_refunds(&mut tx, &plan).await.unwrap();
     tx.commit().await.unwrap();
     // The queued job sends a refund its caller never executed.
+    update_payments(
+        &shop,
+        "UPDATE outbox_events SET available_at = now() WHERE store_id = $1::uuid",
+        "UPDATE outbox_events SET available_at = datetime('now') WHERE store_id = ?",
+    )
+    .await;
     jobs_of(&shop).run_once().await.unwrap();
     assert_eq!(count(&shop, "refunds", "status = 'completed'").await, 1);
     assert_eq!(as_admin(&shop, "GET", &path, None).await.1["payment_status"], "partially_refunded");
@@ -587,6 +594,120 @@ async fn cancel_settles_gateway_payments_after_commit() {
     .await;
     jobs_of(&shop).run_once().await.unwrap();
     assert_eq!(count(&shop, "payments", "status = 'void'").await, 1);
+}
+
+async fn refund(shop: &Shop, order: &str, amount: &str, send: bool) {
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let mut tx = begin(shop).await;
+    let plan = ecom_kernel::ports::dto::RefundPlan {
+        order: Uuid::parse_str(order).unwrap(),
+        amount: amount.into(),
+        tax: None,
+        payment: None,
+        reason: None,
+        return_id: None,
+    };
+    let ids = shop.ports.payment.reserve_refunds(&mut tx, &plan).await.unwrap();
+    tx.commit().await.unwrap();
+    if send {
+        shop.ports.payment.execute_refunds(&ctx, &shop.ports, &ids).await.unwrap();
+    }
+}
+
+async fn fulfill(shop: &Shop, order: &str) -> (u16, serde_json::Value) {
+    let base = format!("/orders/{order}/fulfillments");
+    let (status, listed) = as_admin(shop, "GET", &base, None).await;
+    assert_eq!(status, 200, "{listed}");
+    let id = listed["data"][0]["id"].as_str().unwrap();
+    as_admin(shop, "POST", &format!("{base}/{id}/fulfill"), None).await
+}
+
+async fn charged_shop(email: &str) -> Shop {
+    let (shop, _) = fake_shop(email, "Charged Shop").await;
+    update_payments(
+        &shop,
+        "UPDATE payment_methods SET capture_method = 'checkout' WHERE store_id = $1::uuid",
+        "UPDATE payment_methods SET capture_method = 'checkout' WHERE store_id = ?",
+    )
+    .await;
+    shop
+}
+
+#[tokio::test]
+async fn refunded_orders_cannot_be_fulfilled() {
+    let shop = shop("refunded@example.com", "Refunded Shop").await;
+    let variant = live_variant(&shop, "Refunded Tote", 5).await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let mut orders = Vec::new();
+    for _ in 0..4 {
+        let (order, _) = placed_order(&shop, variant, 1).await;
+        let payment = payment_of(&shop, &order).await;
+        shop.ports.payment.capture(&ctx, &shop.ports, payment, None).await.unwrap();
+        orders.push((order, payment));
+    }
+    let refused = |(status, out): (u16, serde_json::Value)| {
+        assert_eq!((status, out["error"]["code"].as_str()), (422, Some("order_not_paid")), "{out}");
+    };
+
+    refund(&shop, &orders[0].0, "18", true).await;
+    refused(fulfill(&shop, &orders[0].0).await);
+
+    refund(&shop, &orders[1].0, "18", false).await;
+    refused(fulfill(&shop, &orders[1].0).await);
+
+    let mut tx = begin(&shop).await;
+    ecom_payments::lifecycle::claim_void(&mut tx, &shop.ports, orders[2].1).await.unwrap();
+    tx.commit().await.unwrap();
+    refused(fulfill(&shop, &orders[2].0).await);
+    // Once that unsent claim is abandoned, canceling the order releases it.
+    update_payments(
+        &shop,
+        "UPDATE payments SET operation_started_at = now() - interval '5 minutes' WHERE store_id = $1::uuid",
+        "UPDATE payments SET operation_started_at = datetime('now', '-5 minutes') WHERE store_id = ?",
+    )
+    .await;
+    let (status, canceled) = as_admin(&shop, "POST", &format!("/orders/{}/cancel", orders[2].0), None).await;
+    assert_eq!(status, 200, "{canceled}");
+    assert_eq!(canceled["payment_status"], "paid");
+
+    refund(&shop, &orders[3].0, "5", true).await;
+    let (status, out) = fulfill(&shop, &orders[3].0).await;
+    assert_eq!(status, 200, "{out}");
+}
+
+#[tokio::test]
+async fn charged_orders_are_paid_and_only_staff_cancel_them() {
+    let shop = charged_shop("charged@example.com").await;
+    let variant = live_variant(&shop, "Charged Tote", 3).await;
+    let (order, token) = placed_order(&shop, variant, 1).await;
+    let path = format!("/orders/{order}");
+    assert_eq!(as_store(&shop, "GET", &path, &token, None).await.1["payment_status"], "paid");
+    let (status, refused) = as_store(&shop, "POST", &format!("{path}/cancel"), &token, None).await;
+    assert_eq!((status, refused["error"]["code"].as_str()), (422, Some("not_cancellable")), "{refused}");
+    let (status, canceled) = as_admin(&shop, "POST", &format!("{path}/cancel"), None).await;
+    assert_eq!(status, 200, "{canceled}");
+    assert_eq!(canceled["payment_status"], "paid");
+}
+
+#[tokio::test]
+async fn payment_amounts_use_currency_decimals_on_both_surfaces() {
+    let (shop, _) = fake_shop("decimals@example.com", "Decimals Shop").await;
+    let variant = live_variant(&shop, "Half Tote", 3).await;
+    update_payments(
+        &shop,
+        "UPDATE prices SET amount = 10.5 WHERE store_id = $1::uuid",
+        "UPDATE prices SET amount = 105000 WHERE store_id = ?",
+    )
+    .await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let (_, paid) = as_store(&shop, "POST", &format!("/carts/{cart_id}/payments"), &token, Some(serde_json::json!({}))).await;
+    assert_eq!(paid["amount"], "10.50");
+    let (_, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(placed["order"]["payment_status"], "authorized");
+    assert_eq!(placed["order"]["payments"][0]["amount"], "10.50");
+    let id = placed["order"]["id"].as_str().unwrap();
+    let (_, staff) = as_admin(&shop, "GET", &format!("/orders/{id}/payments"), None).await;
+    assert_eq!(staff["data"][0]["amount"], "10.50");
 }
 
 #[tokio::test]

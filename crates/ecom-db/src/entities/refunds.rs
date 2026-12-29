@@ -17,6 +17,7 @@ pub struct Model {
     pub provider_reference: Option<String>,
     pub failure_message: Option<String>,
     pub submitted_at: Option<String>,
+    pub attempts: i32,
     pub outcome_unknown: bool,
     pub originator_type: Option<String>,
     pub return_id: Option<Uuid>,

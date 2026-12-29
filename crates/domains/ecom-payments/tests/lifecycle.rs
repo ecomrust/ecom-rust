@@ -55,9 +55,15 @@ struct Provider {
     calls: Mutex<Vec<String>>,
     /// SQL run against the payment while the call is in flight.
     during: Mutex<Option<String>>,
+    keys: Mutex<Vec<String>>,
+    delay: Mutex<u64>,
 }
 
 impl Provider {
+    fn provider_key(&self, key: &str) {
+        self.keys.lock().unwrap().push(key.to_string());
+    }
+
     async fn answer(&self, operation: &str) -> Json {
         self.calls.lock().unwrap().push(operation.to_string());
         let during = self.during.lock().unwrap().take();
@@ -70,6 +76,8 @@ impl Provider {
             tx.conn().execute_raw(stmt(&tx, &sql, &[self.ctx.store_id(), Uuid::now_v7()])).await.unwrap();
         }
         tx.commit().await.unwrap();
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         self.answer.lock().unwrap().clone()
     }
 }
@@ -96,9 +104,12 @@ impl PluginHost for Provider {
     ) -> Result<Json, PluginInvokeError> {
         let id = call.payload["operation_id"].as_str().unwrap();
         assert!(call.idempotency_key.ends_with(&format!("-{}-{id}", call.operation)));
+        self.provider_key(&call.idempotency_key);
         let answer = self.answer(&call.operation).await;
         match answer["error"].as_str() {
             Some("refused") => Err(PluginInvokeError { code: "refused", message: "no".into() }),
+            Some("rate_limited") => Err(PluginInvokeError { code: "rate_limited", message: "slow".into() }),
+            Some("ambiguous") => Err(PluginInvokeError { code: "ambiguous", message: "?".into() }),
             Some(_) => Err(PluginInvokeError::unavailable()),
             None => Ok(answer),
         }
@@ -121,6 +132,8 @@ async fn fixture() -> Fixture {
         })),
         calls: Mutex::default(),
         during: Mutex::default(),
+        keys: Mutex::default(),
+        delay: Mutex::default(),
     });
     let payments = Payments::new(db.clone(), Arc::new(Plugins::new(provider.clone())));
     Fixture {
@@ -464,4 +477,220 @@ async fn other_stores_cannot_reach_payments_or_refunds() {
     let mut tx = f.db.begin(&f.other).await.unwrap();
     let err = f.payments.reserve_refunds(&mut tx, &plan(order, None, "1")).await.unwrap_err();
     assert_eq!(err.code, "not_found");
+}
+
+impl Fixture {
+    async fn age_claims(&self) {
+        let tx = self.db.begin(&self.ctx).await.unwrap();
+        let old = match tx.dialect() {
+            Dialect::Postgres => "now() - interval '5 minutes'",
+            Dialect::Sqlite => "datetime('now', '-5 minutes')",
+        };
+        let sql = format!("UPDATE payments SET operation_started_at = {old} WHERE store_id = $1");
+        tx.conn().execute_raw(stmt(&tx, &sql, &[self.ctx.store_id()])).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn operation(&self, payment: Uuid) -> Option<String> {
+        self.text("SELECT operation AS v FROM payments WHERE store_id = $1 AND id = $2", &[payment]).await
+    }
+}
+
+#[tokio::test]
+async fn failed_void_after_failed_capture_stays_actionable() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (_, payment) = f.order("ecom.payments", "pending", "USD").await;
+    f.answer(json!({"outcome": "failed"}));
+    f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap_err();
+    assert_eq!(f.payments.void(&f.ctx, &ports, payment).await.unwrap_err().code, "payment_failed");
+    assert_eq!(f.operation(payment).await.as_deref(), Some("capture"));
+    f.answer(json!({"error": "down"}));
+    assert_eq!(f.payments.void(&f.ctx, &ports, payment).await.unwrap_err().code, "provider_unavailable");
+    assert_eq!(f.operation(payment).await.as_deref(), Some("capture"));
+    f.answer(json!({"outcome": "succeeded"}));
+    assert_eq!(f.payments.void(&f.ctx, &ports, payment).await.unwrap().status, "void");
+}
+
+#[tokio::test]
+async fn settlement_voids_a_failed_capture() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("gateway:card", "pending", "USD").await;
+    f.exec("UPDATE payments SET provider_reference = 'pi_1' WHERE store_id = $1", &[]).await;
+    f.answer(json!({"outcome": "failed"}));
+    f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap_err();
+    f.exec("UPDATE orders SET status = 'canceled' WHERE store_id = $1 AND id = $2", &[order]).await;
+    f.answer(json!({"outcome": "succeeded"}));
+    f.payments.settle_cancellation(&f.ctx, &ports, order).await.unwrap();
+    assert_eq!(f.status(payment).await, "void");
+    assert_eq!(f.calls(), ["capture", "void"]);
+}
+
+#[tokio::test]
+async fn abandoned_unsent_claim_is_released_and_fenced() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("ecom.payments", "pending", "USD").await;
+    let mut tx = f.db.begin(&f.ctx).await.unwrap();
+    let stale = ecom_payments::lifecycle::claim_capture(&mut tx, payment, None).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(f.payments.void(&f.ctx, &ports, payment).await.unwrap_err().code, "payment_in_progress");
+
+    f.age_claims().await;
+    let tx = f.db.begin_read(&f.ctx).await.unwrap();
+    assert!(ecom_payments::lifecycle::actions(&tx, order, "placed").await.unwrap()[0].can_capture);
+    tx.commit().await.unwrap();
+    let mut tx = f.db.begin(&f.ctx).await.unwrap();
+    f.payments.release_stale_claims(&mut tx, order).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(f.status(payment).await, "pending");
+    assert_eq!(f.count("payment_captures", "status = 'failed'").await, 1);
+
+    let resumed = f.payments.run(&f.ctx, &ports, stale).await.unwrap_err();
+    assert_eq!(resumed.code, "concurrent_update");
+    assert!(f.calls().is_empty());
+    assert_eq!(f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap().status, "completed");
+}
+
+#[tokio::test]
+async fn sent_claim_is_not_released() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (_, payment) = f.order("ecom.payments", "pending", "USD").await;
+    f.answer(json!({"outcome": "requested"}));
+    assert_eq!(f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap().status, "processing");
+    f.age_claims().await;
+    assert_eq!(f.payments.void(&f.ctx, &ports, payment).await.unwrap_err().code, "payment_in_progress");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_refund_runner_waits_for_the_first() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("ecom.payments", "completed", "USD").await;
+    let ids = f.reserve(&plan(order, Some(payment), "3")).await.unwrap();
+    let tx = f.db.begin_read(&f.ctx).await.unwrap();
+    let now = if tx.dialect() == Dialect::Postgres { "now()" } else { "datetime('now')" };
+    let later = tx
+        .conn()
+        .query_all_raw(stmt(&tx, &format!("SELECT id FROM outbox_events WHERE store_id = $1 AND available_at > {now}"), &[f.ctx.store_id()]))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(later.len(), 1);
+
+    *f.provider.delay.lock().unwrap() = 300;
+    let first = f.payments.execute_refunds(&f.ctx, &ports, &ids);
+    let second = async {
+        while f.calls().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        f.payments.execute_refunds(&f.ctx, &ports, &ids).await
+    };
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(a.unwrap().completed, "3.00");
+    assert_eq!(b.unwrap().completed, "3.00");
+    assert_eq!(f.calls(), ["refund"]);
+}
+
+#[tokio::test]
+async fn unsent_refund_retries_with_the_same_id_until_the_limit() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("ecom.payments", "completed", "USD").await;
+    let ids = f.reserve(&plan(order, Some(payment), "4")).await.unwrap();
+    f.answer(json!({"error": "rate_limited"}));
+    assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap().requested, "4.00");
+    f.answer(json!({"outcome": "succeeded"}));
+    assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap().completed, "4.00");
+    let keys = f.provider.keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+    assert!(keys[0].ends_with(&ids[0].to_string()));
+
+    let stuck = f.reserve(&plan(order, Some(payment), "2")).await.unwrap();
+    f.answer(json!({"error": "down"}));
+    for _ in 0..4 {
+        assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &stuck).await.unwrap().requested, "2.00");
+    }
+    assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &stuck).await.unwrap().failed, stuck);
+    assert_eq!(f.calls().len(), 7);
+}
+
+#[tokio::test]
+async fn requested_capture_keeps_its_reference_and_data() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (_, payment) = f.order("ecom.payments", "pending", "USD").await;
+    f.answer(json!({"outcome": "requested", "operation_reference": "op-9", "provider_data": {"k": "v"}}));
+    assert_eq!(f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap().status, "processing");
+    let reference = f.text("SELECT provider_reference AS v FROM payment_captures WHERE store_id = $1", &[]).await;
+    assert_eq!(reference.as_deref(), Some("op-9"));
+    let tx = f.db.begin_read(&f.ctx).await.unwrap();
+    let cast = if tx.dialect() == Dialect::Postgres { "provider_data::text" } else { "provider_data" };
+    let row = tx
+        .conn()
+        .query_one_raw(stmt(&tx, &format!("SELECT {cast} AS v FROM payments WHERE store_id = $1"), &[f.ctx.store_id()]))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    let data: Json = serde_json::from_str(&row.try_get::<String>("", "v").unwrap()).unwrap();
+    assert_eq!(data, json!({"k": "v"}));
+}
+
+#[tokio::test]
+async fn nul_characters_in_provider_data_are_dropped() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("ecom.payments", "checkout", "USD").await;
+    f.answer(json!({"outcome": "succeeded", "reference": "r", "provider_data": {"a\u{0}": ["b\u{0}c"]}}));
+    assert_eq!(f.payments.process(&f.ctx, order).await.unwrap().status, "pending");
+    assert_eq!(f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap().status, "completed");
+}
+
+#[tokio::test]
+async fn unknown_refund_keeps_its_amount_reserved() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("ecom.payments", "completed", "USD").await;
+    let ids = f.reserve(&plan(order, Some(payment), "7")).await.unwrap();
+    f.answer(json!({"error": "ambiguous"}));
+    let out = f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap();
+    assert!(out.unknown);
+    assert_eq!(out.requested, "7.00");
+    assert!(f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap().unknown);
+    assert_eq!(f.calls(), ["refund"]);
+    assert_eq!(f.reserve(&plan(order, Some(payment), "4")).await.unwrap_err(), "refund_amount_exceeds_balance");
+}
+
+#[tokio::test]
+async fn checkout_charge_records_a_capture() {
+    let f = fixture().await;
+    let (order, _) = f.order("ecom.payments", "checkout", "USD").await;
+    f.exec("UPDATE payment_methods SET capture_method = 'checkout' WHERE store_id = $1", &[]).await;
+    assert_eq!(f.payments.process(&f.ctx, order).await.unwrap().status, "completed");
+    assert_eq!(f.calls(), ["charge"]);
+    assert_eq!(f.count("payment_captures", "status = 'completed' AND provider_reference = 'ref-1'").await, 1);
+}
+
+#[tokio::test]
+async fn capture_cannot_exceed_the_amount_owed() {
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (order, payment) = f.order("ecom.payments", "pending", "USD").await;
+    f.exec("UPDATE orders SET total = M(5) WHERE store_id = $1 AND id = $2", &[order]).await;
+    let err = f.payments.capture(&f.ctx, &ports, payment, None).await.unwrap_err();
+    assert_eq!(err.code, "capture_exceeds_amount_owed");
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn stale_checkout_result_on_a_voided_payment_fails() {
+    let f = fixture().await;
+    let (order, _) = f.order("ecom.payments", "checkout", "USD").await;
+    *f.provider.during.lock().unwrap() =
+        Some("UPDATE payments SET status = 'void', operation_id = $2 WHERE store_id = $1".into());
+    assert_eq!(f.payments.process(&f.ctx, order).await.unwrap_err().code, "payment_failed");
 }

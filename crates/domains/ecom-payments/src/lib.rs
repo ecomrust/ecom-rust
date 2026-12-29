@@ -104,6 +104,15 @@ fn trim_amount(raw: &str) -> String {
     text
 }
 
+/// A payment amount at its currency's number of decimals.
+fn wire_amount(raw: &str, currency: &str) -> String {
+    let parsed = ecom_types::CurrencyCode::parse(currency.trim())
+        .ok()
+        .zip(Decimal::from_str(raw).ok())
+        .and_then(|(currency, amount)| ecom_types::Money::new(amount.normalize(), currency).ok());
+    parsed.map_or_else(|| raw.to_string(), sql::amount)
+}
+
 fn provider_key(provider: &str) -> &str {
     match provider {
         "ecom.payments" | "ecom.payments:offline" | "payment:offline" | "offline" => "offline",
@@ -154,7 +163,7 @@ pub async fn create_for_cart(
                     id: Uuid::nil(),
                     payment_method_id: method_id.unwrap_or(Uuid::nil()),
                     status: NOT_REQUIRED.into(),
-                    amount: total,
+                    amount: wire_amount(&total, &currency),
                     currency,
                 })
             }
@@ -201,7 +210,7 @@ pub async fn create_for_cart(
         id,
         payment_method_id: method_id,
         status: "checkout".into(),
-        amount: trim_amount(&total),
+        amount: wire_amount(&total, &currency),
         currency,
     })
 }
@@ -618,7 +627,7 @@ impl Payments {
             if outcome.outcome_unknown || outcome.status == "processing" {
                 return Ok(outcome);
             }
-            if outcome.status == "failed" {
+            if outcome.status != "pending" && outcome.status != "completed" {
                 return Err(WorkflowError::new("payment_failed", "payment failed"));
             }
             if outcome.status == "pending" {
@@ -822,6 +831,10 @@ impl PaymentPort for Payments {
         )
         .await?;
         Ok(())
+    }
+
+    async fn release_stale_claims(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
+        lifecycle::release_unsent(tx, owner).await
     }
 
     async fn capture(

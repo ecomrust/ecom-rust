@@ -1034,7 +1034,7 @@ pub async fn order_cancel(
     ecom_orders::authorize_shopper(&tx, order_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let order = ecom_orders::cancel_order(&mut tx, &state.kernel.ports, order_id)
+    let order = ecom_orders::shopper_cancel_order(&mut tx, &state.kernel.ports, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
     purchase::order_detail(tx, &order, true).await.map(Json)

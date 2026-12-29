@@ -100,13 +100,14 @@ async fn payments(tx: &Tx, owner: Uuid, filter: &str) -> Result<Vec<PaymentBody>
         .map_err(db_err)?;
     rows.iter()
         .map(|row| {
+            let currency: String = row.try_get("", "currency").map_err(db_err)?;
             Ok(PaymentBody {
                 id: parse_uuid(dialect, row, "id").map_err(parse_err)?,
                 payment_method_id: parse_uuid(dialect, row, "payment_method_id").map_err(parse_err)?,
                 method_name: row.try_get("", "method_name").map_err(db_err)?,
                 status: row.try_get("", "status").map_err(db_err)?,
-                amount: money_text(dialect, row, "amount")?,
-                currency: row.try_get("", "currency").map_err(db_err)?,
+                amount: crate::wire_amount(&money_text(dialect, row, "amount")?, &currency),
+                currency,
                 outcome_unknown: row
                     .try_get::<bool>("", "outcome_unknown")
                     .or_else(|_| row.try_get::<i32>("", "outcome_unknown").map(|v| v != 0))

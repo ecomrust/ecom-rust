@@ -709,6 +709,11 @@ pub trait PaymentPort: Send + Sync {
     async fn processing_owners(&self, tx: &Tx) -> Result<HashSet<Uuid>, WorkflowError>;
     /// Void the owner's pending offline payments. Gateway payments wait for `settle_cancellation`.
     async fn void_pending(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
+    /// Undo capture or void claims that were never sent. The caller holds the order lock.
+    async fn release_stale_claims(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, owner);
+        Ok(())
+    }
     /// Bring the order's checkout payment in line with the order total and require full coverage.
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
     /// Capture the whole payment. Owns its transactions like `process`.
