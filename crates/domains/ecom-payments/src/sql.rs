@@ -76,6 +76,9 @@ pub enum Arg {
     Flag(bool),
     Money(Money),
     Json(String),
+    Bytes(Vec<u8>),
+    /// Unix milliseconds.
+    Time(Option<i64>),
 }
 
 macro_rules! from_arg {
@@ -99,6 +102,8 @@ from_arg! {
     bool => v => Arg::Flag(v),
     Money => v => Arg::Money(v),
     &serde_json::Value => v => Arg::Json(v.to_string()),
+    Vec<u8> => v => Arg::Bytes(v),
+    Option<i64> => v => Arg::Time(v),
 }
 
 /// PostgreSQL-style SQL where `$1` is the store id and `$2..` are `args`.
@@ -118,7 +123,9 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Res<Statement> {
         let digits = part.chars().take_while(char::is_ascii_digit).count();
         let n: usize = part[..digits].parse().expect("numbered placeholder");
         match (dialect, &params[n - 1]) {
+            (Dialect::Sqlite, Arg::Time(_)) => text.push_str(&format!("datetime(?{n} / 1000, 'unixepoch')")),
             (Dialect::Sqlite, _) => text.push_str(&format!("?{n}")),
+            (Dialect::Postgres, Arg::Time(_)) => text.push_str(&format!("to_timestamp(${n}::bigint / 1000.0)")),
             (Dialect::Postgres, Arg::Id(_)) => text.push_str(&format!("${n}::uuid")),
             (Dialect::Postgres, Arg::Money(_)) => text.push_str(&format!("CAST(${n} AS numeric)")),
             (Dialect::Postgres, Arg::Json(_)) => text.push_str(&format!("${n}::jsonb")),
@@ -136,6 +143,8 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Res<Statement> {
             (Dialect::Postgres, Arg::Flag(v)) => v.into(),
             (Dialect::Sqlite, Arg::Flag(v)) => i32::from(v).into(),
             (_, Arg::Json(v)) => v.into(),
+            (_, Arg::Bytes(v)) => v.into(),
+            (_, Arg::Time(v)) => v.into(),
             (_, Arg::Money(m)) => crate::money_bind(dialect, m.amount.normalize())?,
         });
     }

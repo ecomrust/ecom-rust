@@ -125,6 +125,8 @@ struct Payment {
     config: Value,
     unapplied: bool,
     unsent: bool,
+    sent: bool,
+    needs_review: bool,
 }
 
 fn payment_sql(tx: &Tx) -> String {
@@ -136,7 +138,8 @@ fn payment_sql(tx: &Tx) -> String {
 
 const PAYMENT_SQL: &str = "p.id, p.order_id, p.payment_method_id, p.amount, p.currency, p.status, p.operation, \
      p.operation_id, p.previous_status, p.outcome_unknown, p.provider_reference, p.provider_data::text AS provider_data, \
-     CASE WHEN p.unapplied_at IS NULL THEN 0 ELSE 1 END AS unapplied, m.provider, m.provider_config::text AS provider_config \
+     CASE WHEN p.unapplied_at IS NULL THEN 0 ELSE 1 END AS unapplied, \
+     CASE WHEN p.operation_sent_at IS NULL THEN 0 ELSE 1 END AS sent, p.needs_review, m.provider, m.provider_config::text AS provider_config \
      FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
      WHERE p.store_id = $1 AND p.order_id IS NOT NULL";
 
@@ -157,6 +160,8 @@ fn payment_of(tx: &Tx, row: &QueryResult) -> Res<Payment> {
         config: sql::json(row, "provider_config")?,
         unapplied: sql::get::<i32>(row, "unapplied")? != 0,
         unsent: sql::get::<i32>(row, "unsent")? != 0,
+        sent: sql::get::<i32>(row, "sent")? != 0,
+        needs_review: sql::flag(row, "needs_review")?,
     })
 }
 
@@ -253,6 +258,9 @@ impl Payment {
 #[derive(Clone, Debug)]
 pub struct Actions {
     pub payment_id: Uuid,
+    /// The status the actions apply to; an abandoned unsent claim reads as restored.
+    pub status: String,
+    pub needs_review: bool,
     pub can_capture: bool,
     pub can_void: bool,
     pub refundable_amount: String,
@@ -273,6 +281,8 @@ pub async fn actions(tx: &Tx, order: Uuid, order_status: &str) -> Res<Vec<Action
             let used = taken(&refunds, p.id);
             Actions {
                 payment_id: p.id,
+                status: p.status.clone(),
+                needs_review: p.needs_review,
                 can_capture: p.capturable(order_status),
                 can_void: p.voidable(order_status, used),
                 refundable_amount: sql::amount(p.refundable(order_status, used)),
@@ -444,16 +454,16 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
         ids.push(id);
     }
     // Runs the refunds even if the caller stops after committing.
-    queue_refunds(tx, &ids).await?;
+    queue_refunds(tx, &ids, 1).await?;
     Ok(ids)
 }
 
-/// Queue refund execution a minute from now, so the caller can run them first.
-async fn queue_refunds(tx: &mut Tx, ids: &[Uuid]) -> Res<()> {
+/// Queue refund execution `minutes` from now, so the caller can run them first.
+async fn queue_refunds(tx: &mut Tx, ids: &[Uuid], minutes: i32) -> Res<()> {
     let job = tx.enqueue(EXECUTE_REFUNDS, &json!({ "refund_ids": ids }).to_string()).await.map_err(internal)?;
     let later = match tx.dialect() {
-        Dialect::Postgres => "now() + interval '1 minute'",
-        Dialect::Sqlite => "datetime('now', '+1 minute')",
+        Dialect::Postgres => format!("now() + interval '{minutes} minutes'"),
+        Dialect::Sqlite => format!("datetime('now', '+{minutes} minutes')"),
     };
     sql::exec(tx, &format!("UPDATE outbox_events SET available_at = {later} WHERE store_id = $1 AND id = $2"), args![job]).await?;
     Ok(())
@@ -616,7 +626,7 @@ impl Payments {
         sql::exec(
             &tx,
             &format!(
-                "UPDATE payments SET status = $3, outcome_unknown = $4, provider_reference = COALESCE($5, provider_reference), \
+                "UPDATE payments SET status = $3, outcome_unknown = $4, needs_review = $4, provider_reference = COALESCE($5, provider_reference), \
                  provider_data = $6, failure_kind = $7, failure_code = $8, failure_message = $9, operation = $11, {stamp}updated_at = now() \
                  WHERE store_id = $1 AND id = $2 AND operation_id = $10"
             ),
@@ -686,10 +696,17 @@ impl Payments {
         let row = sql::one(&tx, read, args![id]).await?.ok_or_else(missing)?;
         let (_, p) = locked(&tx, sql::id(&tx, &row, "payment_id")?).await?;
         let amount = sql::money(&tx, &row, "amount", sql::currency(&row)?)?;
+        // Each retry waits as many minutes as attempts were made, whichever queued job runs first.
+        let due = match tx.dialect() {
+            Dialect::Postgres => "updated_at <= now() - attempts * interval '1 minute' + interval '5 seconds'",
+            Dialect::Sqlite => "updated_at <= datetime('now', '-' || attempts || ' minutes', '+5 seconds')",
+        };
         let sent = sql::exec(
             &tx,
-            "UPDATE refunds SET submitted_at = now(), attempts = attempts + 1, updated_at = now() WHERE store_id = $1 AND id = $2 \
-             AND status = 'requested' AND submitted_at IS NULL",
+            &format!(
+                "UPDATE refunds SET submitted_at = now(), attempts = attempts + 1, updated_at = now() WHERE store_id = $1 AND id = $2 \
+                 AND status = 'requested' AND submitted_at IS NULL AND (attempts = 0 OR {due})"
+            ),
             args![id],
         )
         .await?;
@@ -728,7 +745,7 @@ impl Payments {
                 )
                 .await?;
                 if released == 1 {
-                    queue_refunds(&mut tx, &[id]).await?;
+                    queue_refunds(&mut tx, &[id], attempts).await?;
                 }
                 tx.commit().await.map_err(internal)?;
                 return Ok((amount, "requested".into(), false));
@@ -807,6 +824,258 @@ impl Payments {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// Tell operators that a payment needs staff review.
+pub(crate) async fn report_review(tx: &mut Tx, payment: Uuid, reason: &str) -> Res<()> {
+    tracing::warn!(store_id = %tx.store_id(), payment_id = %payment, reason, "payment needs review");
+    tx.emit("payment.review_required", &json!({ "payment_id": payment, "reason": reason }).to_string())
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+async fn flag_all(tx: &mut Tx, filter: &str, args: Vec<sql::Arg>, set: &str, reason: &str) -> Res<()> {
+    let rows = sql::all(tx, &format!("SELECT p.id FROM payments p WHERE p.store_id = $1 AND {filter} ORDER BY p.id"), args).await?;
+    for row in rows {
+        let id = sql::id(tx, &row, "id")?;
+        let flagged = sql::exec(
+            tx,
+            &format!("UPDATE payments SET {set}needs_review = TRUE, updated_at = now() WHERE store_id = $1 AND id = $2 AND NOT needs_review"),
+            args![id],
+        )
+        .await?;
+        if flagged == 1 {
+            report_review(tx, id, reason).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Release abandoned unsent claims and flag operations whose outcome stayed unknown.
+pub async fn flag_stale_operations(db: &ecom_kernel::Db, ctx: &TenantContext, ports: &Ports) -> Res<()> {
+    let tx = db.begin_read(ctx).await.map_err(internal)?;
+    let (cutoff, unreturned) = match tx.dialect() {
+        Dialect::Postgres => ("now() - interval '10 minutes'", "now() - interval '30 minutes'"),
+        Dialect::Sqlite => ("datetime('now', '-10 minutes')", "datetime('now', '-30 minutes')"),
+    };
+    let stale = format!(
+        "p.status = 'processing' AND NOT p.needs_review AND COALESCE(p.operation_started_at, p.updated_at) <= {cutoff}"
+    );
+    let rows = sql::all(
+        &tx,
+        &format!(
+            "SELECT DISTINCT p.order_id FROM payments p WHERE p.store_id = $1 AND p.order_id IS NOT NULL \
+             AND ({} OR ({stale})) ORDER BY p.order_id",
+            unsent(&tx)
+        ),
+        vec![],
+    )
+    .await?;
+    let orders = rows.iter().map(|row| sql::id(&tx, row, "order_id")).collect::<Res<Vec<_>>>()?;
+    tx.commit().await.map_err(internal)?;
+    for order in orders {
+        let mut tx = db.begin(ctx).await.map_err(internal)?;
+        // Locking releases the order's abandoned unsent claims.
+        match lock_order(&tx, order).await {
+            Ok(_) => {}
+            Err(e) if e.code == "not_found" => continue,
+            Err(e) => return Err(e),
+        }
+        flag_all(&mut tx, &format!("p.order_id = $2 AND {stale}"), args![order], "outcome_unknown = TRUE, ", "stale_operation").await?;
+        ports.order.refresh_payment_status(&mut tx, order).await?;
+        tx.commit().await.map_err(internal)?;
+    }
+    let mut tx = db.begin(ctx).await.map_err(internal)?;
+    sql::all(
+        &tx,
+        &format!("SELECT p.id FROM payments p WHERE p.store_id = $1 AND p.cart_id IS NOT NULL AND {stale} ORDER BY p.id FOR UPDATE"),
+        vec![],
+    )
+    .await?;
+    flag_all(&mut tx, &format!("p.cart_id IS NOT NULL AND {stale}"), vec![], "outcome_unknown = TRUE, ", "stale_operation").await?;
+    // The return job has given up by now.
+    let left = format!(
+        "p.unapplied_at <= {unreturned} AND p.status = 'void' AND p.voided_at IS NULL AND NOT p.needs_review"
+    );
+    sql::all(&tx, &format!("SELECT p.id FROM payments p WHERE p.store_id = $1 AND {left} ORDER BY p.id FOR UPDATE"), vec![]).await?;
+    flag_all(&mut tx, &left, vec![], "", "unreturned_payment").await?;
+    sql::exec(
+        &tx,
+        &format!(
+            "UPDATE refunds SET outcome_unknown = TRUE, updated_at = now() WHERE store_id = $1 AND status = 'requested' \
+             AND NOT outcome_unknown AND provider_reference IS NULL AND submitted_at <= {cutoff}"
+        ),
+        vec![],
+    )
+    .await?;
+    tx.commit().await.map_err(internal)
+}
+
+/// Apply a provider's later word on a capture, void, or refund of `method`. Returns whether it matched.
+pub(crate) async fn modify_by_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value) -> Res<bool> {
+    let action = event["action"].as_str().unwrap_or_default().replace('-', "_");
+    let Some(reference) = crate::operations::clean(event["reference"].as_str(), 255) else { return Ok(false) };
+    let fallback = crate::operations::clean(event["payment_reference"].as_str(), 255);
+    let (kind, succeeded) = match action.rsplit_once('_') {
+        Some((kind @ ("capture" | "void" | "refund"), "succeeded")) => (kind, true),
+        Some((kind @ ("capture" | "void" | "refund"), "failed")) => (kind, false),
+        _ => return Ok(false),
+    };
+    let child = match kind {
+        "capture" => Some("payment_captures"),
+        "refund" => Some("refunds"),
+        _ => None,
+    };
+    let mut found = None;
+    if let Some(table) = child {
+        found = sql::one(
+            tx,
+            &format!(
+                "SELECT c.id AS child, p.id FROM {table} c JOIN payments p ON p.store_id = c.store_id AND p.id = c.payment_id \
+                 WHERE c.store_id = $1 AND p.payment_method_id = $2 AND c.provider_reference = $3"
+            ),
+            args![method, reference.as_str()],
+        )
+        .await?
+        .map(|row| Ok::<_, WorkflowError>((sql::id(tx, &row, "id")?, Some(sql::id(tx, &row, "child")?))))
+        .transpose()?;
+    }
+    if found.is_none() {
+        let wanted = fallback.clone().unwrap_or_else(|| reference.clone());
+        found = sql::one(
+            tx,
+            "SELECT id FROM payments WHERE store_id = $1 AND payment_method_id = $2 \
+             AND provider_reference = $3 ORDER BY created_at DESC, id DESC LIMIT 1",
+            args![method, wanted],
+        )
+        .await?
+        .map(|row| Ok::<_, WorkflowError>((sql::id(tx, &row, "id")?, None)))
+        .transpose()?;
+    }
+    let Some((id, matched)) = found else { return Ok(false) };
+    let status = if succeeded { "completed" } else { "failed" };
+    let owner = sql::one(tx, "SELECT cart_id FROM payments WHERE store_id = $1 AND id = $2", args![id]).await?.ok_or_else(not_found)?;
+    if let Some(cart) = sql::opt_id(tx, &owner, "cart_id")? {
+        crate::sessions::lock_owner(tx, cart).await?;
+        let still = sql::one(
+            tx,
+            "SELECT id FROM payments WHERE store_id = $1 AND id = $2 AND cart_id = $3 AND unapplied_at IS NOT NULL",
+            args![id, cart],
+        )
+        .await?;
+        if still.is_some() {
+            if kind != "refund" {
+                return Ok(false);
+            }
+            let Some(refund) = refund_for(tx, id, matched).await? else { return Ok(false) };
+            let changed = settle_refund(tx, refund, status, &reference).await?;
+            if changed && !succeeded {
+                flag_all(tx, "p.id = $2", args![id], "", "unapplied_refund_failed").await?;
+            }
+            return Ok(true);
+        }
+        if load(tx, id).await.is_err() {
+            return Ok(false);
+        }
+    }
+    let (_, p) = locked(tx, id).await?;
+    let data = crate::operations::object(&event["provider_data"]);
+    let data = if data.as_object().is_some_and(|d| !d.is_empty()) { data } else { p.provider_data.clone() };
+    let waiting = p.status == "processing" && p.operation.as_deref() == Some(kind) && p.sent;
+
+    match kind {
+        "refund" => {
+            let Some(refund) = refund_for(tx, p.id, matched).await? else { return Ok(false) };
+            settle_refund(tx, refund, status, &reference).await?;
+        }
+        "capture" if waiting => {
+            let capture = p.operation_id.ok_or_else(not_found)?;
+            let meant = match matched {
+                Some(found) => found == capture,
+                None => sql::one(
+                    tx,
+                    "SELECT id FROM payment_captures WHERE store_id = $1 AND id = $2 AND provider_reference IS NULL",
+                    args![capture],
+                )
+                .await?
+                .is_some(),
+            };
+            if !meant {
+                return Ok(false);
+            }
+            let stamp = if succeeded { "captured_at = now(), " } else { "" };
+            sql::exec(
+                tx,
+                &format!(
+                    "UPDATE payments SET status = $3, outcome_unknown = FALSE, needs_review = FALSE, provider_data = $4, \
+                     {stamp}updated_at = now() WHERE store_id = $1 AND id = $2"
+                ),
+                args![p.id, status, &data],
+            )
+            .await?;
+            settle_capture(tx, capture, status, Some(reference), None).await?;
+        }
+        "capture" if !succeeded && p.status == "completed" && matched.is_some() => {
+            sql::exec(
+                tx,
+                "UPDATE payments SET status = 'failed', previous_status = status, operation = 'capture', updated_at = now() \
+                 WHERE store_id = $1 AND id = $2",
+                args![p.id],
+            )
+            .await?;
+            sql::exec(
+                tx,
+                "UPDATE payment_captures SET status = 'failed', updated_at = now() WHERE store_id = $1 AND id = $2 \
+                 AND status = 'completed'",
+                args![matched],
+            )
+            .await?;
+        }
+        "void" if waiting => {
+            let previous = p.previous_status.clone().unwrap_or_else(|| "pending".into());
+            let (next, stamp) = if succeeded { ("void", "voided_at = now(), ") } else { (previous.as_str(), "") };
+            sql::exec(
+                tx,
+                &format!(
+                    "UPDATE payments SET status = $3, operation = $4, outcome_unknown = FALSE, needs_review = FALSE, \
+                     provider_data = $5, {stamp}updated_at = now() WHERE store_id = $1 AND id = $2"
+                ),
+                args![p.id, next, restored_operation(next, Some("void")), &data],
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    ports.order.refresh_payment_status(tx, p.order).await?;
+    Ok(true)
+}
+
+/// The refund an event names, or the lone sent refund that has no reference of its own.
+async fn refund_for(tx: &Tx, payment: Uuid, matched: Option<Uuid>) -> Res<Option<Uuid>> {
+    if matched.is_some() {
+        return Ok(matched);
+    }
+    let rows = sql::all(
+        tx,
+        "SELECT id FROM refunds WHERE store_id = $1 AND payment_id = $2 AND status = 'requested' \
+         AND submitted_at IS NOT NULL AND provider_reference IS NULL",
+        args![payment],
+    )
+    .await?;
+    let [row] = rows.as_slice() else { return Ok(None) };
+    Ok(Some(sql::id(tx, row, "id")?))
+}
+
+async fn settle_refund(tx: &Tx, refund: Uuid, status: &str, reference: &str) -> Res<bool> {
+    let changed = sql::exec(
+        tx,
+        "UPDATE refunds SET status = $3, outcome_unknown = FALSE, provider_reference = $4, updated_at = now() \
+         WHERE store_id = $1 AND id = $2 AND (status = 'requested' OR (status = 'completed' AND $3 = 'failed'))",
+        args![refund, status, reference],
+    )
+    .await?;
+    Ok(changed == 1)
 }
 
 async fn settle_capture(tx: &Tx, id: Uuid, status: &str, reference: Option<String>, failure: Option<String>) -> Res<()> {

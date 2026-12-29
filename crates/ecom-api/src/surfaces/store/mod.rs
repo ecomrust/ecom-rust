@@ -1,3 +1,5 @@
+pub mod sessions;
+
 use crate::error::ApiError;
 use crate::idempotency::{self, IdempotencyClaim};
 use crate::middleware::{LocaleContext, RequestAuth};
@@ -122,18 +124,23 @@ pub async fn cart_payment_methods(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    let data = methods.iter().map(|method| {
-        serde_json::json!({
+    let payments = sessions::payments(&state);
+    let mut data = Vec::with_capacity(methods.len());
+    for method in &methods {
+        let info = payments.provider_info(&method.provider).await;
+        let session_required = info.as_ref().is_some_and(ecom_payments::sessions::requires_session);
+        let adapter = method.storefront_adapter.map(str::to_string).or(info.and_then(|i| i.storefront_adapter));
+        data.push(serde_json::json!({
             "id": method.id,
             "name": method.name,
             "description": method.description,
             "provider": method.provider,
-            "session_required": false,
+            "session_required": session_required,
             "source_required": false,
-            "storefront_adapter": method.storefront_adapter,
-        })
-    });
-    Ok(Json(purchase::list(data.collect())))
+            "storefront_adapter": adapter,
+        }));
+    }
+    Ok(Json(purchase::list(data)))
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts", responses((status = 201, description = "Cart created")), tag = "store")]
@@ -878,6 +885,7 @@ pub async fn cart_payment(
         .map_err(|_| ApiError::validation())?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
+    sessions::refuse_session_method(&state, &ctx, &auth, cart_id, method_id).await?;
     let mut attempts = 0;
     let mut tx = loop {
         attempts += 1;
@@ -974,6 +982,13 @@ pub async fn cart_complete(
     let order = match completed {
         Ok(order) => order,
         Err(err) => {
+            if err.code == "checkout_incomplete" {
+                // A session payment on a cart that can no longer check out goes back to the shopper.
+                sessions::payments(&state)
+                    .release_blocked(&ctx, &state.kernel.ports, cart_id, None)
+                    .await
+                    .map_err(ApiError::from_workflow)?;
+            }
             let mut err = ApiError::from_workflow(err);
             if err.code == "checkout_incomplete" {
                 ecom_checkout::refresh_delivery(&state.db, &state.kernel.ports, &ctx, cart_id)

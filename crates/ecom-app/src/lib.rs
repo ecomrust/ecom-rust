@@ -169,6 +169,57 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             Ok(())
         }
     });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::CANCEL_SESSION, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let session = id(&ctx.payload["session_id"])?;
+            ports
+                .payment
+                .cancel_session(ctx.tenant()?, session)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::RETURN_UNAPPLIED, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let payment = id(&ctx.payload["payment_id"])?;
+            ports
+                .payment
+                .return_unapplied(ctx.tenant()?, payment)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::HANDLE_WEBHOOK, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let webhook = id(&ctx.payload["webhook_id"])?;
+            ports
+                .payment
+                .handle_webhook(ctx.tenant()?, &ports, webhook)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    jobs.handle("payments.expire_sessions", |ctx| async move {
+        ecom_payments::sessions::expire_sessions(&ctx.db, ctx.tenant()?)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+        Ok(())
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle("payments.flag_stale_operations", move |ctx| {
+        let ports = ports.clone();
+        async move {
+            ecom_payments::lifecycle::flag_stale_operations(&ctx.db, ctx.tenant()?, &ports)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
     jobs
 }
 

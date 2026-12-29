@@ -1,6 +1,9 @@
 //! Offline checkout payments. Claims persist before the WASM provider call.
 
+pub mod bindings;
 mod sql;
+pub mod sessions;
+pub mod webhooks;
 pub mod lifecycle;
 mod operations;
 pub mod reads;
@@ -299,6 +302,16 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
             .await
             .map_err(db_err)?;
     }
+    // A session payment that failed cannot be charged again without a new session.
+    let reopened = sql::one(
+        tx,
+        "SELECT id FROM payments WHERE store_id = $1 AND order_id = $2 AND status = 'checkout' AND payment_session_id IS NOT NULL",
+        args![order_id],
+    )
+    .await?;
+    if reopened.is_some() {
+        return Err(WorkflowError::new("payment_failed", "payment failed"));
+    }
     let payments = load_owner_payments(tx, order_id).await?;
     if payments.iter().any(|payment| payment.status == "failed") {
         return Err(WorkflowError::new("payment_failed", "payment failed"));
@@ -381,7 +394,7 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
             "payment does not cover the order total",
         ));
     }
-    Ok(())
+    sessions::close_unused(tx, order_id).await
 }
 
 fn amount(
@@ -409,12 +422,12 @@ async fn load_owner_payments(tx: &Tx, owner: Uuid) -> Result<Vec<Claim>, Workflo
         Dialect::Postgres => {
             "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata::text AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method \
              FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = $1::uuid AND (p.order_id = $2::uuid OR p.cart_id = $2::uuid) AND p.status <> 'void'"
+             WHERE p.store_id = $1::uuid AND (p.order_id = $2::uuid OR p.cart_id = $2::uuid) AND p.status <> 'void' AND p.unapplied_at IS NULL"
         }
         Dialect::Sqlite => {
             "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method \
              FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = ? AND (p.order_id = ? OR p.cart_id = ?) AND p.status <> 'void'"
+             WHERE p.store_id = ? AND (p.order_id = ? OR p.cart_id = ?) AND p.status <> 'void' AND p.unapplied_at IS NULL"
         }
     };
     let values = if tx.dialect() == Dialect::Postgres {
@@ -748,7 +761,7 @@ impl Payments {
         let recorded = sql::exec(
             &tx,
             &format!(
-                "UPDATE payments SET status = $3, outcome_unknown = $4, wasm_provider_ms = COALESCE($5, wasm_provider_ms), \
+                "UPDATE payments SET status = $3, outcome_unknown = $4, needs_review = $4, wasm_provider_ms = COALESCE($5, wasm_provider_ms), \
                  provider_reference = COALESCE($6, provider_reference), provider_data = $7, test = $8, \
                  failure_kind = $9, failure_code = $10, failure_message = $11, {stamp}updated_at = now() \
                  WHERE store_id = $1 AND id = $2 AND operation_id = $12 AND status = 'processing'"
@@ -870,6 +883,18 @@ impl PaymentPort for Payments {
 
     async fn settle_cancellation(&self, ctx: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
         self.settle(ctx, ports, order).await
+    }
+
+    async fn cancel_session(&self, ctx: &TenantContext, session: Uuid) -> Result<(), WorkflowError> {
+        Payments::cancel_session(self, ctx, session).await
+    }
+
+    async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
+        Payments::return_unapplied(self, ctx, payment).await
+    }
+
+    async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {
+        self.finish_webhook(ctx, ports, webhook).await
     }
 
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {

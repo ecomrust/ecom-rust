@@ -662,6 +662,25 @@ pub trait CartPort: Send + Sync {
         ctx: &TenantContext,
         id: Uuid,
     ) -> Result<(), WorkflowError>;
+    /// Like `complete_after_payment`, but only while `payment` still holds the cart's money.
+    /// The payment is checked under the cart lock; otherwise `payment_superseded` is returned.
+    async fn complete_with_payment(
+        &self,
+        db: &crate::Db,
+        ports: &Ports,
+        ctx: &TenantContext,
+        id: Uuid,
+        payment: Uuid,
+    ) -> Result<(), WorkflowError> {
+        let _ = (db, ports, ctx, id, payment);
+        Err(missing("CartPort"))
+    }
+    /// Requirements other than a missing payment that would stop the cart from checking out
+    /// once a payment is applied to it.
+    async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
+        let _ = (tx, ports, id);
+        Err(missing("CartPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -747,6 +766,21 @@ pub trait PaymentPort: Send + Sync {
         let _ = (ctx, ports, refunds);
         Err(missing("PaymentPort"))
     }
+    /// Cancel a closed payment session at its provider. Safe to repeat.
+    async fn cancel_session(&self, ctx: &TenantContext, session: Uuid) -> Result<(), WorkflowError> {
+        let _ = (ctx, session);
+        Err(missing("PaymentPort"))
+    }
+    /// Return a session payment that could not be applied to its cart. Safe to repeat.
+    async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
+        let _ = (ctx, payment);
+        Err(missing("PaymentPort"))
+    }
+    /// Complete the carts a recorded inbound webhook paid for. Safe to repeat.
+    async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {
+        let _ = (ctx, ports, webhook);
+        Err(missing("PaymentPort"))
+    }
     /// Void what a canceled order still holds uncaptured. Safe to repeat.
     async fn settle_cancellation(&self, ctx: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
         let _ = (ctx, ports, order);
@@ -758,6 +792,12 @@ pub trait PaymentPort: Send + Sync {
 pub const SETTLE_CANCELLATION: &str = "orders.settle_cancellation";
 /// Job enqueued with reserved refunds as `{"refund_ids": [...]}`.
 pub const EXECUTE_REFUNDS: &str = "payments.execute_refunds";
+/// Job enqueued with a closed payment session as `{"session_id": ...}`.
+pub const CANCEL_SESSION: &str = "payments.cancel_sessions";
+/// Job enqueued with a session payment that could not be applied as `{"payment_id": ...}`.
+pub const RETURN_UNAPPLIED: &str = "payments.return_unapplied";
+/// Job enqueued with a settled inbound webhook as `{"webhook_id": ...}`.
+pub const HANDLE_WEBHOOK: &str = "payments.handle_webhook";
 
 /// Delivery quotes and the rates chosen on a cart.
 #[async_trait::async_trait]
@@ -899,6 +939,36 @@ pub trait ProviderBindingPort: Send + Sync {
     ) -> Result<Option<String>, WorkflowError> {
         let _ = (tenant, provider, owner, key);
         Ok(None)
+    }
+    /// Use `secrets` to seal and open binding secrets from now on.
+    fn use_secrets(&self, secrets: &crate::SecretBox) {
+        let _ = secrets;
+    }
+    /// Seal each secret for the binding `owner`.
+    async fn set_secrets(
+        &self,
+        tx: &mut Tx,
+        provider: &ProviderRef,
+        owner: &str,
+        secrets: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, provider, owner, secrets);
+        Err(missing("ProviderBindingPort"))
+    }
+    /// The stored secret keys of `owner`, each with a masked value.
+    async fn masked_secrets(
+        &self,
+        tx: &Tx,
+        provider: &ProviderRef,
+        owner: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, WorkflowError> {
+        let _ = (tx, provider, owner);
+        Err(missing("ProviderBindingPort"))
+    }
+    /// The inbound webhook endpoint of `owner`, created on first use.
+    async fn ensure_webhook(&self, tx: &mut Tx, provider: &ProviderRef, owner: &str) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, provider, owner);
+        Err(missing("ProviderBindingPort"))
     }
 }
 

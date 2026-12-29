@@ -18,7 +18,9 @@ rust_decimal = { workspace = true }
 sea-orm = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
+sha2 = { workspace = true }
 tracing = "0.1.45"
+url = "2.5.9"
 uuid = { workspace = true }
 
 [dev-dependencies]

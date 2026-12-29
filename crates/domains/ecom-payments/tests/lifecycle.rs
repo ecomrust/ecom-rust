@@ -603,6 +603,10 @@ async fn unsent_refund_retries_with_the_same_id_until_the_limit() {
     f.answer(json!({"error": "rate_limited"}));
     assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap().requested, "4.00");
     f.answer(json!({"outcome": "succeeded"}));
+    // A second job right after the failed attempt waits for the retry delay.
+    assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap().requested, "4.00");
+    assert_eq!(f.calls(), ["refund"]);
+    f.age("refunds", "updated_at").await;
     assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &ids).await.unwrap().completed, "4.00");
     let keys = f.provider.keys.lock().unwrap().clone();
     assert_eq!(keys.len(), 2);
@@ -613,6 +617,7 @@ async fn unsent_refund_retries_with_the_same_id_until_the_limit() {
     f.answer(json!({"error": "down"}));
     for _ in 0..4 {
         assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &stuck).await.unwrap().requested, "2.00");
+        f.age("refunds", "updated_at").await;
     }
     assert_eq!(f.payments.execute_refunds(&f.ctx, &ports, &stuck).await.unwrap().failed, stuck);
     assert_eq!(f.calls().len(), 7);
@@ -693,4 +698,115 @@ async fn stale_checkout_result_on_a_voided_payment_fails() {
     *f.provider.during.lock().unwrap() =
         Some("UPDATE payments SET status = 'void', operation_id = $2 WHERE store_id = $1".into());
     assert_eq!(f.payments.process(&f.ctx, order).await.unwrap_err().code, "payment_failed");
+}
+
+impl Fixture {
+    async fn age(&self, table: &str, column: &str) {
+        let tx = self.db.begin(&self.ctx).await.unwrap();
+        let old = match tx.dialect() {
+            Dialect::Postgres => "now() - interval '20 minutes'",
+            Dialect::Sqlite => "datetime('now', '-20 minutes')",
+        };
+        let sql = format!("UPDATE {table} SET {column} = {old} WHERE store_id = $1");
+        tx.conn().execute_raw(stmt(&tx, &sql, &[self.ctx.store_id()])).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn session(&self, status: &str, expiry: &str) -> Uuid {
+        let (cart, session) = (Uuid::now_v7(), Uuid::now_v7());
+        let tx = self.db.begin(&self.ctx).await.unwrap();
+        let hex = cart.simple().to_string();
+        let token = match tx.dialect() {
+            Dialect::Postgres => format!("decode('{hex}', 'hex')"),
+            Dialect::Sqlite => format!("X'{hex}'"),
+        };
+        let sql = format!(
+            "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, created_at, updated_at) \
+             VALUES ($2, $1, $2, $2, {token}, now(), now())"
+        );
+        tx.conn().execute_raw(stmt(&tx, &sql, &[self.ctx.store_id(), cart])).await.unwrap();
+        let at = match (tx.dialect(), expiry) {
+            (Dialect::Postgres, "past") => "now() - interval '1 minute'",
+            (Dialect::Postgres, _) => "now() + interval '1 hour'",
+            (Dialect::Sqlite, "past") => "datetime('now', '-1 minute')",
+            (Dialect::Sqlite, _) => "datetime('now', '+1 hour')",
+        };
+        let sql = format!(
+            "INSERT INTO payment_sessions (id, store_id, cart_id, payment_method_id, amount, currency, status, external_id, \
+             capture_immediately, expires_at, created_at, updated_at) \
+             SELECT $2, store_id, $3, id, M(10), 'USD', '{status}', 'cs_{session}', TRUE, {at}, now(), now() \
+             FROM payment_methods WHERE store_id = $1 LIMIT 1"
+        );
+        tx.conn().execute_raw(stmt(&tx, &sql, &[self.ctx.store_id(), session, cart])).await.unwrap();
+        tx.commit().await.unwrap();
+        session
+    }
+
+    async fn session_status(&self, session: Uuid) -> String {
+        self.text("SELECT status AS v FROM payment_sessions WHERE store_id = $1 AND id = $2", &[session]).await.unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expire_sessions_once() {
+    use ecom_payments::sessions::expire_sessions;
+    let f = fixture().await;
+    f.order("gateway:card", "pending", "USD").await;
+    let pending = f.session("pending", "past").await;
+    let processing = f.session("processing", "past").await;
+    let completed = f.session("completed", "past").await;
+    let fresh = f.session("pending", "later").await;
+    assert_eq!(expire_sessions(&f.db, &f.other).await.unwrap(), 0);
+    let (a, b) = tokio::join!(expire_sessions(&f.db, &f.ctx), expire_sessions(&f.db, &f.ctx));
+    assert_eq!(a.unwrap() + b.unwrap(), 2);
+    assert_eq!(expire_sessions(&f.db, &f.ctx).await.unwrap(), 0);
+    assert_eq!(f.session_status(pending).await, "expired");
+    assert_eq!(f.session_status(processing).await, "expired");
+    assert_eq!(f.session_status(completed).await, "completed");
+    assert_eq!(f.session_status(fresh).await, "pending");
+    assert_eq!(f.count("outbox_events", "name = 'payments.cancel_sessions'").await, 2);
+}
+
+#[tokio::test]
+async fn stale_operations_stay_processing() {
+    use ecom_payments::lifecycle::{actions, claim_capture, flag_stale_operations};
+    let f = fixture().await;
+    let ports = Ports::unimplemented();
+    let (_, sent) = f.order("ecom.payments", "pending", "USD").await;
+    f.answer(json!({"outcome": "requested"}));
+    f.payments.capture(&f.ctx, &ports, sent, None).await.unwrap();
+    flag_stale_operations(&f.db, &f.ctx, &ports).await.unwrap();
+    assert_eq!(f.count("payments", "outcome_unknown").await, 0);
+
+    f.age("payments", "operation_started_at").await;
+    let (order, abandoned) = f.order("ecom.payments", "pending", "USD").await;
+    let mut tx = f.db.begin(&f.ctx).await.unwrap();
+    claim_capture(&mut tx, abandoned, None).await.unwrap();
+    tx.commit().await.unwrap();
+    f.age_claims_of(abandoned).await;
+    let tx = f.db.begin_read(&f.ctx).await.unwrap();
+    assert_eq!(actions(&tx, order, "placed").await.unwrap()[0].status, "pending");
+    tx.commit().await.unwrap();
+
+    flag_stale_operations(&f.db, &f.other, &ports).await.unwrap();
+    assert_eq!(f.status(abandoned).await, "processing");
+    flag_stale_operations(&f.db, &f.ctx, &ports).await.unwrap();
+    flag_stale_operations(&f.db, &f.ctx, &ports).await.unwrap();
+    assert_eq!(f.status(abandoned).await, "pending");
+    assert_eq!(f.status(sent).await, "processing");
+    assert_eq!(f.count("payments", "outcome_unknown AND needs_review").await, 1);
+    assert_eq!(f.calls(), ["capture"]);
+}
+
+impl Fixture {
+    async fn age_claims_of(&self, payment: Uuid) {
+        let tx = self.db.begin(&self.ctx).await.unwrap();
+        let old = match tx.dialect() {
+            Dialect::Postgres => "now() - interval '5 minutes'",
+            Dialect::Sqlite => "datetime('now', '-5 minutes')",
+        };
+        let sql = format!("UPDATE payments SET operation_started_at = {old} WHERE store_id = $1 AND id = $2");
+        tx.conn().execute_raw(stmt(&tx, &sql, &[self.ctx.store_id(), payment])).await.unwrap();
+        tx.commit().await.unwrap();
+    }
 }
