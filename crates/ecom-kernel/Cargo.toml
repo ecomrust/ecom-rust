@@ -10,8 +10,10 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+aes-gcm-siv = { workspace = true }
 async-trait = { workspace = true }
 ecom-db = { path = "../ecom-db" }
+rand = { workspace = true }
 sea-orm = { workspace = true }
 uuid = { workspace = true }
 

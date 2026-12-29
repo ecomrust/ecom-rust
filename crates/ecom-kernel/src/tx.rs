@@ -69,10 +69,7 @@ impl GlobalTx {
     }
 
     pub async fn into_tenant(self, ctx: &TenantContext) -> Result<Tx, DbError> {
-        let inner = self
-            .inner
-            .into_tenant(ctx.store_id(), ctx.actor())
-            .await?;
+        let inner = self.inner.into_tenant(ctx.store_id(), ctx.actor()).await?;
         Ok(Tx {
             inner,
             ctx: ctx.clone(),
@@ -238,6 +235,63 @@ impl Tx {
         }
         self.emitted = true;
         Ok(id)
+    }
+
+    /// Next prefixed document number for this store and sequence key.
+    pub async fn next_number(&mut self, key: &str, prefix: &str) -> Result<String, DbError> {
+        if self.read_only {
+            return Err(DbError("cannot number on a read-only transaction".into()));
+        }
+        if key.is_empty() {
+            return Err(DbError("number key is required".into()));
+        }
+        // Existing order numbers start at 1001; later keys start at 1.
+        let start: i64 = if key == "order" { 1001 } else { 1 };
+        let store_id = self.store_id();
+        let id = Uuid::now_v7();
+        let row = match self.inner.dialect() {
+            ecom_db::Dialect::Postgres => self
+                .inner
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO number_sequences (id, store_id, key, scope, period, value, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3, '', '', $4, now(), now()) \
+                     ON CONFLICT (store_id, key, scope, period) \
+                     DO UPDATE SET value = number_sequences.value + 1, updated_at = now() RETURNING value",
+                    [
+                        id.to_string().into(),
+                        store_id.to_string().into(),
+                        key.to_string().into(),
+                        start.into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| DbError(e.to_string()))?,
+            ecom_db::Dialect::Sqlite => self
+                .inner
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO number_sequences (id, store_id, key, scope, period, value, created_at, updated_at) \
+                     VALUES (?, ?, ?, '', '', ?, datetime('now'), datetime('now')) \
+                     ON CONFLICT (store_id, key, scope, period) \
+                     DO UPDATE SET value = number_sequences.value + 1, updated_at = datetime('now') RETURNING value",
+                    [
+                        id.as_bytes().to_vec().into(),
+                        store_id.as_bytes().to_vec().into(),
+                        key.to_string().into(),
+                        start.into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| DbError(e.to_string()))?,
+        }
+        .ok_or_else(|| DbError("number missing".into()))?;
+        let value: i64 = row
+            .try_get("", "value")
+            .map_err(|e| DbError(e.to_string()))?;
+        Ok(format!("{prefix}{value}"))
     }
 
     /// Count channels for this tenant. Always filters `store_id` even with RLS.

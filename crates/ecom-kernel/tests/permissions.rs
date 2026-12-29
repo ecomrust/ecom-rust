@@ -1,4 +1,6 @@
-use ecom_kernel::permissions::{admin_role_permissions, PermissionKey, PermissionSet, FOUNDATION_ADMIN_KEYS};
+use ecom_kernel::permissions::{
+    FOUNDATION_ADMIN_KEYS, PermissionKey, PermissionSet, admin_role_permissions,
+};
 
 #[test]
 fn require_fails_when_key_absent() {
@@ -24,4 +26,40 @@ fn admin_role_includes_foundation_keys() {
     admin
         .require(&PermissionKey::from_static("read_settings"))
         .expect("write implies read");
+}
+
+#[test]
+fn phase3_owner_keys() {
+    let admin = admin_role_permissions();
+    for key in [
+        "read_stock",
+        "write_stock",
+        "read_promotions",
+        "write_promotions",
+        "read_customers",
+        "write_customers",
+        "read_gift_cards",
+        "write_gift_cards",
+        "read_store_credits",
+        "write_store_credits",
+        "read_delivery_methods",
+        "write_delivery_methods",
+        "read_fulfillments",
+        "write_fulfillments",
+        "read_refunds",
+        "write_refunds",
+        "read_webhooks",
+        "write_webhooks",
+        "write_payments",
+    ] {
+        admin
+            .require(&PermissionKey::from_static(key))
+            .unwrap_or_else(|_| panic!("owner missing {key}"));
+    }
+    assert!(
+        !FOUNDATION_ADMIN_KEYS.contains(&"email_templates")
+            && !FOUNDATION_ADMIN_KEYS.contains(&"read_email_templates")
+            && !FOUNDATION_ADMIN_KEYS.contains(&"write_email_templates"),
+        "email template keys stay later"
+    );
 }
