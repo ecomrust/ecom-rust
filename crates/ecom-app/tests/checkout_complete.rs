@@ -1573,6 +1573,7 @@ async fn concurrent_edits_and_completes_across_carts_do_not_deadlock() {
             .map(|&variant_id| ecom_kernel::ports::dto::StockLine {
                 variant_id,
                 quantity: 1,
+                location_id: None,
             })
             .collect();
         shop.ports
@@ -1590,6 +1591,7 @@ async fn concurrent_edits_and_completes_across_carts_do_not_deadlock() {
         let lowest = [ecom_kernel::ports::dto::StockLine {
             variant_id: variants[0],
             quantity: 1,
+            location_id: None,
         }];
         let holder = begin(&shop).await;
         holder
@@ -1629,6 +1631,7 @@ async fn concurrent_edits_and_completes_across_carts_do_not_deadlock() {
     let keep = [ecom_kernel::ports::dto::StockLine {
         variant_id: variants[0],
         quantity: 1,
+        location_id: None,
     }];
     shop.ports
         .inventory
@@ -2010,6 +2013,7 @@ async fn expired_cart_holds_free_their_stock() {
     let line = [ecom_kernel::ports::dto::StockLine {
         variant_id: variant,
         quantity: 1,
+        location_id: None,
     }];
     let err = shop
         .ports
@@ -2046,6 +2050,21 @@ async fn expired_cart_holds_free_their_stock() {
         .expect("release");
     tx.commit().await.expect("commit");
     assert_eq!(count(&shop, "stock_levels", "reserved_count = 0").await, 1);
+}
+
+#[tokio::test]
+async fn untracked_variants_check_out_without_holds() {
+    let (shop, _) = fake_shop("untracked@example.com", "Untracked Shop").await;
+    let variant = live_variant(&shop, "Untracked Tote", 0).await;
+    update_payments(
+        &shop,
+        "UPDATE variants SET track_inventory = FALSE WHERE store_id = $1::uuid",
+        "UPDATE variants SET track_inventory = 0 WHERE store_id = ?",
+    )
+    .await;
+    placed_order(&shop, variant, 3).await;
+    assert_eq!(count(&shop, "stock_reservations", "1 = 1").await, 0);
+    assert_eq!(allocated_count(&shop, variant).await, 0);
 }
 
 #[tokio::test]
