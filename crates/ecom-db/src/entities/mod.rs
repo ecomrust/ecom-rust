@@ -37,6 +37,7 @@ pub mod setup_tokens;
 pub mod slug_histories;
 pub mod stock_levels;
 pub mod stock_locations;
+pub mod stock_movements;
 pub mod stock_reservations;
 pub mod stores;
 pub mod users;
