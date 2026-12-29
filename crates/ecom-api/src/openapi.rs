@@ -25,6 +25,8 @@ use utoipa_axum::routes;
         crate::surfaces::store::cart_update_fulfillment,
         crate::surfaces::store::cart_apply_code,
         crate::surfaces::store::cart_remove_code,
+        crate::surfaces::store::cart_apply_store_credit,
+        crate::surfaces::store::cart_remove_store_credit,
         crate::surfaces::store::cart_associate,
         crate::surfaces::store::delivery_methods_index,
         crate::surfaces::store::cart_payment_methods,

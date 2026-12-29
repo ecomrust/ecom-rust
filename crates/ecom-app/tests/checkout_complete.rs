@@ -3977,6 +3977,23 @@ mod stripe {
     }
 
     #[tokio::test]
+    async fn stripe_sessions_charge_the_amount_due_after_stored_value() {
+        let s = stripe_shop("US").await;
+        let variant = live_variant(&s.shop, "Credit Tote", 5).await;
+        let card = stored_value::gift_card(&s.shop, "8").await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        assert_eq!(stored_value::enter(&s.shop, &cart, &token, &card).await.0, 200);
+        let session = s.open(&cart, &token).await;
+        assert_eq!(session["amount"], "10.00");
+        s.press(&session, "pay").await;
+        let done = s.confirm(&cart, &token, &session).await;
+        assert_eq!(done["status"], "completed", "{done}");
+        let (status, placed) = complete(&s.shop, &cart, &token).await;
+        assert_eq!(status, 200, "{placed}");
+        assert_eq!((&placed["order"]["gift_card_total"], &placed["order"]["payment_status"]), (&json!("8.00"), &json!("paid")));
+    }
+
+    #[tokio::test]
     async fn stripe_duplicate_webhook_settles_once() {
         let s = stripe_shop("US").await;
         s.mock.set_webhook_url(None);
@@ -4132,5 +4149,287 @@ mod stripe {
             .await;
             assert_eq!(found, 1, "{operation}");
         }
+    }
+}
+
+mod stored_value {
+    use super::*;
+    use serde_json::{Value, json};
+
+    pub(super) async fn gift_card(shop: &Shop, amount: &str) -> Value {
+        let (status, card) = as_admin(shop, "POST", "/gift_cards", Some(json!({"amount": amount}))).await;
+        assert_eq!(status, 201, "{card}");
+        card
+    }
+
+    async fn card_now(shop: &Shop, card: &Value) -> Value {
+        as_admin(shop, "GET", &format!("/gift_cards/{}", card["id"].as_str().unwrap()), None).await.1
+    }
+
+    pub(super) async fn enter(shop: &Shop, cart: &str, token: &str, card: &Value) -> (u16, Value) {
+        as_store(shop, "POST", &format!("/carts/{cart}/discount_codes"), token, Some(json!({"code": card["code"]}))).await
+    }
+
+    struct Member {
+        id: String,
+        bearer: String,
+    }
+
+    async fn member(shop: &Shop) -> Member {
+        let bearer = format!("Bearer {}", customer(shop).await);
+        let mut headers = store(shop);
+        headers.push(("authorization", bearer.clone()));
+        let (_, me) = call(shop.app.clone(), "GET", "/api/v1/store/customers/me", &headers, None).await;
+        Member { id: me["id"].as_str().unwrap().into(), bearer }
+    }
+
+    impl Member {
+        fn headers(&self, shop: &Shop, token: &str) -> Vec<(&'static str, String)> {
+            let mut headers = guest(shop, token);
+            headers.push(("authorization", self.bearer.clone()));
+            headers
+        }
+
+        async fn send(&self, shop: &Shop, method: &str, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+            call(shop.app.clone(), method, &format!("/api/v1/store{path}"), &self.headers(shop, token), body).await
+        }
+
+        async fn cart(&self, shop: &Shop, variant: Uuid) -> (String, String) {
+            let (cart, token) = fill_cart(shop, variant, 1).await;
+            let (status, out) = self.send(shop, "POST", &format!("/carts/{cart}/associate"), &token, Some(json!({}))).await;
+            assert_eq!(status, 200, "{out}");
+            (cart, token)
+        }
+
+        async fn credit(&self, shop: &Shop, amount: &str) -> Value {
+            let (status, out) = as_admin(shop, "POST", &format!("/customers/{}/store_credits", self.id), Some(json!({"amount": amount}))).await;
+            assert_eq!(status, 201, "{out}");
+            out
+        }
+    }
+
+    async fn credits(shop: &Shop) -> Vec<Value> {
+        as_admin(shop, "GET", "/store_credits", None).await.1["data"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stored_value_apply_once() {
+        let shop = shop("once@example.com", "Once Shop").await;
+        let variant = live_variant(&shop, "Once Tote", 20).await;
+        let card = gift_card(&shop, "10").await;
+        let mut carts = Vec::new();
+        for _ in 0..4 {
+            carts.push(fill_cart(&shop, variant, 1).await);
+        }
+        let runs: Vec<_> = carts
+            .iter()
+            .map(|(cart, token)| spawn_store(&shop, "POST", format!("/carts/{cart}/discount_codes"), token, None, Some(json!({"code": card["code"]}))))
+            .collect();
+        let mut won = Vec::new();
+        for (i, run) in runs.into_iter().enumerate() {
+            let (status, out) = run.await.unwrap();
+            if status == 200 {
+                assert_eq!(out["gift_card_total"], "10.00");
+                won.push(i);
+            } else {
+                assert_eq!((status, &out["error"]["code"]), (422, &json!("gift_card_held_by_another_order")), "{out}");
+            }
+        }
+        assert_eq!(won.len(), 1);
+        assert_eq!(count(&shop, "gift_card_holds", "status = 'held'").await, 1);
+        assert_eq!(count(&shop, "payments", "store_credit_id IS NOT NULL AND status = 'checkout'").await, 1);
+        assert_eq!(card_now(&shop, &card).await["amount_remaining"], "0.00");
+
+        // Two carts showing the same store credit spend it once.
+        let m = member(&shop).await;
+        m.credit(&shop, "18").await;
+        let (a, ta) = m.cart(&shop, variant).await;
+        let (b, tb) = m.cart(&shop, variant).await;
+        for (cart, token) in [(&a, &ta), (&b, &tb)] {
+            let (status, out) = m.send(&shop, "POST", &format!("/carts/{cart}/store_credits"), token, None).await;
+            assert_eq!(status, 200, "{out}");
+            assert_eq!(out["amount_due"], "0.00");
+        }
+        let spawn = |cart: &str, token: &str| {
+            let (app, headers, path) = (shop.app.clone(), m.headers(&shop, token), format!("/api/v1/store/carts/{cart}/complete"));
+            tokio::spawn(async move { call(app, "POST", &path, &headers, Some(json!({}))).await })
+        };
+        let (x, y) = (spawn(&a, &ta), spawn(&b, &tb));
+        let (x, y) = (x.await.unwrap(), y.await.unwrap());
+        assert_eq!([x.0, y.0].iter().filter(|s| **s == 200).count(), 1, "{x:?} {y:?}");
+        assert_eq!(count(&shop, "store_credit_events", "action = 'capture'").await, 1);
+        assert_eq!(credits(&shop).await[0]["amount_remaining"], "0.00");
+        assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
+    }
+
+    #[tokio::test]
+    async fn stored_value_apply_replay() {
+        let shop = shop("replay@example.com", "Replay Shop").await;
+        let variant = live_variant(&shop, "Replay Tote", 10).await;
+        let card = gift_card(&shop, "30").await;
+        let (cart, token) = fill_cart(&shop, variant, 1).await;
+        let path = format!("/carts/{cart}/discount_codes");
+        let body = Some(json!({"code": card["code"]}));
+        let (status, first) = spawn_store(&shop, "POST", path.clone(), &token, Some("gift-1"), body.clone()).await.unwrap();
+        assert_eq!(status, 200, "{first}");
+        assert_eq!((&first["gift_card_total"], &first["amount_due"]), (&json!("18.00"), &json!("0.00")));
+        assert_eq!(first["discount_codes"], json!([{"code": card["code"], "status": "applied", "kind": "gift_card"}]));
+        let again = spawn_store(&shop, "POST", path.clone(), &token, Some("gift-1"), body.clone()).await.unwrap();
+        assert_eq!(again, (200, first.clone()));
+        let (status, third) = enter(&shop, &cart, &token, &card).await;
+        assert_eq!(status, 200, "{third}");
+        assert_eq!(third["payments"], first["payments"]);
+        assert_eq!(card_now(&shop, &card).await["amount_remaining"], "12.00");
+
+        // The hold follows the cart total.
+        let (_, grown) = add_item(&shop, &cart, &token, variant, 1).await;
+        assert_eq!((&grown["gift_card_total"], &grown["amount_due"]), (&json!("30.00"), &json!("6.00")));
+        let line = grown["items"][0]["id"].as_str().unwrap();
+        let (_, shrunk) = as_store(&shop, "PATCH", &format!("/carts/{cart}/items/{line}"), &token, Some(json!({"quantity": 1}))).await;
+        assert_eq!(shrunk["gift_card_total"], "18.00");
+        assert_eq!(card_now(&shop, &card).await["amount_remaining"], "12.00");
+
+        let (_, methods) = as_store(&shop, "GET", &format!("/carts/{cart}/payment_methods"), &token, None).await;
+        assert!(methods["data"].as_array().unwrap().iter().all(|m| m["provider"] != "store_credit"));
+        let (_, admin_methods) = as_admin(&shop, "GET", "/payment_methods", None).await;
+        assert!(admin_methods["data"].as_array().unwrap().iter().all(|m| m["provider"] != "store_credit"));
+
+        let code = card["code"].as_str().unwrap();
+        let (status, removed) = as_store(&shop, "DELETE", &format!("{path}/{code}"), &token, None).await;
+        assert_eq!(status, 200, "{removed}");
+        assert_eq!((&removed["gift_card_total"], &removed["amount_due"]), (&json!("0.00"), &json!("18.00")));
+        let freed = card_now(&shop, &card).await;
+        assert_eq!((&freed["amount_remaining"], &freed["can_be_deleted"]), (&json!("30.00"), &json!(true)));
+
+        let m = member(&shop).await;
+        m.credit(&shop, "5").await;
+        m.credit(&shop, "7").await;
+        let (mine, mt) = m.cart(&shop, variant).await;
+        let credits_path = format!("/carts/{mine}/store_credits");
+        assert_eq!(as_store(&shop, "POST", &credits_path, &mt, None).await.0, 401);
+        assert_eq!(m.send(&shop, "POST", &format!("/carts/{cart}/store_credits"), &token, None).await.0, 404);
+        let mut headers = m.headers(&shop, &mt);
+        headers.push(("idempotency-key", "credit-1".into()));
+        let uri = format!("/api/v1/store{credits_path}");
+        let (status, applied) = call(shop.app.clone(), "POST", &uri, &headers, None).await;
+        assert_eq!(status, 200, "{applied}");
+        assert_eq!((&applied["store_credit_total"], &applied["amount_due"]), (&json!("12.00"), &json!("6.00")));
+        assert_eq!(call(shop.app.clone(), "POST", &uri, &headers, None).await, (200, applied.clone()));
+        let (_, twice) = m.send(&shop, "POST", &credits_path, &mt, None).await;
+        assert_eq!(twice["payments"], applied["payments"]);
+        assert_eq!(applied["payments"].as_array().unwrap().len(), 2);
+
+        let (status, out) = m.send(&shop, "POST", &format!("/carts/{mine}/discount_codes"), &mt, body.clone()).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("gift_card_using_store_credit")));
+        let (_, off) = m.send(&shop, "DELETE", &credits_path, &mt, None).await;
+        assert_eq!(off["store_credit_total"], "0.00");
+        assert_eq!(m.send(&shop, "POST", &format!("/carts/{mine}/discount_codes"), &mt, body).await.0, 200);
+        let (status, out) = m.send(&shop, "POST", &credits_path, &mt, None).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("store_credit_using_gift_card")));
+    }
+
+    #[tokio::test]
+    async fn totals_include_gift_card_and_store_credit() {
+        let shop = shop("totals@example.com", "Totals Shop").await;
+        let variant = live_variant(&shop, "Totals Tote", 10).await;
+        let card = gift_card(&shop, "8").await;
+        let (cart, token) = fill_cart(&shop, variant, 1).await;
+        let (_, applied) = enter(&shop, &cart, &token, &card).await;
+        assert_eq!((&applied["gift_card_total"], &applied["store_credit_total"], &applied["amount_due"]), (&json!("8.00"), &json!("0.00"), &json!("10.00")));
+        let (status, out) = complete(&shop, &cart, &token).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("checkout_incomplete")));
+        let (status, paid) = as_store(&shop, "POST", &format!("/carts/{cart}/payments"), &token, Some(json!({}))).await;
+        assert_eq!((status, &paid["amount"]), (201, &json!("10.00")));
+        let (status, placed) = complete(&shop, &cart, &token).await;
+        assert_eq!(status, 200, "{placed}");
+        let order = &placed["order"];
+        assert_eq!((&order["gift_card_total"], &order["store_credit_total"], &order["amount_due"]), (&json!("8.00"), &json!("0.00"), &json!("0.00")));
+        let id = order["id"].as_str().unwrap();
+        assert_eq!(as_admin(&shop, "GET", &format!("/orders/{id}"), None).await.1["gift_card_total"], "8.00");
+        let used = card_now(&shop, &card).await;
+        assert_eq!((&used["status"], &used["can_be_deleted"]), (&json!("redeemed"), &json!(false)));
+        assert_eq!(used["usage"][0]["order_id"], json!(id));
+
+        refund(&shop, id, "3", true).await;
+        let back = card_now(&shop, &card).await;
+        assert_eq!((&back["status"], &back["amount_remaining"]), (&json!("partially_redeemed"), &json!("3.00")));
+
+        let m = member(&shop).await;
+        m.credit(&shop, "4").await;
+        m.credit(&shop, "20").await;
+        let (mine, mt) = m.cart(&shop, variant).await;
+        let (_, applied) = m.send(&shop, "POST", &format!("/carts/{mine}/store_credits"), &mt, None).await;
+        assert_eq!((&applied["store_credit_total"], &applied["amount_due"]), (&json!("18.00"), &json!("0.00")));
+        assert_eq!(complete(&shop, &mine, &mt).await.0, 401);
+        let (status, placed) = m.send(&shop, "POST", &format!("/carts/{mine}/complete"), &mt, Some(json!({}))).await;
+        assert_eq!(status, 200, "{placed}");
+        let order = &placed["order"];
+        assert_eq!((&order["store_credit_total"], &order["payment_status"]), (&json!("18.00"), &json!("paid")));
+        let left: Vec<Value> = credits(&shop).await.iter().map(|c| c["amount_remaining"].clone()).collect();
+        assert_eq!(left, [json!("6.00"), json!("0.00")]);
+        let spent = credits(&shop).await[1]["id"].as_str().unwrap().to_string();
+        let (status, out) = as_admin(&shop, "DELETE", &format!("/customers/{}/store_credits/{spent}", m.id), None).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("store_credit_in_use")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_payment_voids_captured_store_credit() {
+        use std::sync::atomic::Ordering;
+        let (shop, provider) = fake_shop("void@example.com", "Void Shop").await;
+        let variant = live_variant(&shop, "Void Tote", 10).await;
+        let m = member(&shop).await;
+        m.credit(&shop, "6").await;
+        let (cart, token) = m.cart(&shop, variant).await;
+        m.send(&shop, "POST", &format!("/carts/{cart}/store_credits"), &token, None).await;
+        pay(&shop, &cart, &token, false).await;
+
+        provider.decline.store(true, Ordering::SeqCst);
+        provider.blocked.store(true, Ordering::SeqCst);
+        let (app, headers, path) = (shop.app.clone(), m.headers(&shop, &token), format!("/api/v1/store/carts/{cart}/complete"));
+        let run = tokio::spawn(async move { call(app, "POST", &path, &headers, Some(json!({}))).await });
+        eventually(&shop, "payments", "status = 'processing' AND order_id IS NOT NULL", 1).await;
+        // Store credit is spent before the provider is asked.
+        assert_eq!(count(&shop, "payments", "store_credit_id IS NOT NULL AND status = 'completed'").await, 1);
+        assert_eq!(credits(&shop).await[0]["amount_remaining"], "0.00");
+        provider.blocked.store(false, Ordering::SeqCst);
+        let (status, out) = run.await.unwrap();
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("payment_failed")));
+        assert_eq!(count(&shop, "payments", "store_credit_id IS NOT NULL AND status = 'void' AND captured_at IS NOT NULL").await, 1);
+        assert_eq!(count(&shop, "store_credit_events", "action = 'void'").await, 1);
+        let restored = &credits(&shop).await[0];
+        assert_eq!((&restored["amount_remaining"], &restored["editable"]), (&json!("6.00"), &json!(true)));
+        assert_eq!(cart_of(&shop, &cart, &token).await["store_credit_total"], "6.00");
+
+        provider.decline.store(false, Ordering::SeqCst);
+        let (status, placed) = m.send(&shop, "POST", &format!("/carts/{cart}/complete"), &token, Some(json!({}))).await;
+        assert_eq!(status, 200, "{placed}");
+        assert_eq!(placed["order"]["store_credit_total"], "6.00");
+        assert_eq!(credits(&shop).await[0]["amount_remaining"], "0.00");
+    }
+
+    #[tokio::test]
+    async fn deleted_store_credit_leaves_open_carts() {
+        let shop = shop("drop@example.com", "Drop Shop").await;
+        let variant = live_variant(&shop, "Drop Tote", 10).await;
+        let m = member(&shop).await;
+        let credit = m.credit(&shop, "5").await;
+        let (cart, token) = m.cart(&shop, variant).await;
+        m.send(&shop, "POST", &format!("/carts/{cart}/store_credits"), &token, None).await;
+        let path = format!("/customers/{}/store_credits/{}", m.id, credit["id"].as_str().unwrap());
+        assert_eq!(as_admin(&shop, "DELETE", &path, None).await.0, 204);
+        assert_eq!(cart_of(&shop, &cart, &token).await["store_credit_total"], "0.00");
+
+        let (status, own) = as_admin(&shop, "POST", "/gift_cards", Some(json!({"amount": "5", "customer_id": m.id}))).await;
+        assert_eq!(status, 201, "{own}");
+        let (_, out) = enter(&shop, &cart, &token, &own).await;
+        assert_eq!(out["error"]["code"], "gift_card_customer_not_logged_in");
+        let (guest_cart, gt) = fill_cart(&shop, variant, 1).await;
+        let (_, out) = m.send(&shop, "POST", &format!("/carts/{guest_cart}/discount_codes"), &gt, Some(json!({"code": own["code"]}))).await;
+        assert_eq!(out["error"]["code"], "gift_card_mismatched_customer");
+        let (status, out) = m.send(&shop, "POST", &format!("/carts/{cart}/discount_codes"), &token, Some(json!({"code": own["code"]}))).await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(as_admin(&shop, "DELETE", &format!("/customers/{}", m.id), None).await.0, 204);
+        assert_eq!(cart_of(&shop, &cart, &token).await["gift_card_total"], "0.00");
+        assert_eq!(card_now(&shop, &own).await["amount_remaining"], "5.00");
     }
 }

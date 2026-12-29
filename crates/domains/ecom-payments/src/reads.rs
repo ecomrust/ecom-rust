@@ -27,6 +27,7 @@ pub struct PaymentBody {
     pub amount: String,
     pub currency: String,
     pub outcome_unknown: bool,
+    pub store_credit_id: Option<Uuid>,
 }
 
 /// `$1` is the store and `$2` the owner.
@@ -45,7 +46,7 @@ fn statement(tx: &Tx, sql: &str, owner: Option<Uuid>) -> Statement {
 
 pub async fn storefront_methods(tx: &Tx) -> Result<Vec<PaymentMethodBody>, WorkflowError> {
     let sql = "SELECT id, name, description, provider FROM payment_methods \
-               WHERE store_id = $1 AND active AND storefront_visible AND deleted_at IS NULL \
+               WHERE store_id = $1 AND active AND storefront_visible AND deleted_at IS NULL AND provider <> 'store_credit' \
                ORDER BY position, id";
     let rows = tx.conn().query_all_raw(statement(tx, sql, None)).await.map_err(db_err)?;
     rows.iter()
@@ -89,7 +90,7 @@ pub(crate) async fn processing_owners(tx: &Tx) -> Result<std::collections::HashS
 async fn payments(tx: &Tx, owner: Uuid, filter: &str) -> Result<Vec<PaymentBody>, WorkflowError> {
     let dialect = tx.dialect();
     let sql = format!(
-        "SELECT p.id, p.payment_method_id, m.name AS method_name, p.status, p.amount, p.currency, p.outcome_unknown \
+        "SELECT p.id, p.payment_method_id, m.name AS method_name, p.status, p.amount, p.currency, p.outcome_unknown, p.store_credit_id \
          FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
          WHERE p.store_id = $1 AND {filter} ORDER BY p.created_at, p.id"
     );
@@ -112,6 +113,7 @@ async fn payments(tx: &Tx, owner: Uuid, filter: &str) -> Result<Vec<PaymentBody>
                     .try_get::<bool>("", "outcome_unknown")
                     .or_else(|_| row.try_get::<i32>("", "outcome_unknown").map(|v| v != 0))
                     .map_err(db_err)?,
+                store_credit_id: crate::sql::opt_id(tx, row, "store_credit_id")?,
             })
         })
         .collect()

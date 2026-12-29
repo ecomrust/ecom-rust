@@ -3,6 +3,7 @@
 mod delivery;
 mod purchase;
 mod sql;
+mod stored_value;
 mod token;
 mod totals;
 
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
-use ecom_kernel::ports::{CartPort, FulfillmentPort, Ports, PricingPort};
+use ecom_kernel::ports::{CartPort, FulfillmentPort, PaymentPort, Ports, PricingPort};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
 use rust_decimal::Decimal;
@@ -26,7 +27,8 @@ pub use delivery::{
     body_stale, delivery_stale, refresh_delivery, refresh_totals, select_delivery_rate,
 };
 pub use purchase::{remove_item, update_item};
-pub use totals::{Totals, apply_code, purchase_totals, recalculate as recalculate_totals, remove_code};
+pub use totals::{Totals, apply_code, apply_code_as, purchase_totals, recalculate as recalculate_totals, remove_code};
+pub use stored_value::{apply_store_credit, remove_store_credit};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
 pub fn name() -> &'static str {
@@ -98,6 +100,7 @@ pub struct AddressInput {
 pub struct Checkout {
     pub fulfillment: std::sync::Arc<dyn FulfillmentPort>,
     pub pricing: std::sync::Arc<dyn PricingPort>,
+    pub payment: std::sync::Arc<dyn PaymentPort>,
 }
 
 fn db_err(err: sea_orm::DbErr) -> WorkflowError {
@@ -198,7 +201,7 @@ pub async fn add_item(
             "quantity is invalid",
         ));
     }
-    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -302,7 +305,7 @@ pub async fn update(
     cart_id: Uuid,
     patch: UpdateCart,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
     if let Some(email) = patch.email.as_deref() {
         let email = email.trim().to_ascii_lowercase();
         if email.is_empty() || email.len() > 254 || !email.contains('@') {
@@ -406,7 +409,7 @@ pub async fn associate(
     cart_id: Uuid,
     customer_id: Uuid,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -557,7 +560,7 @@ async fn exists(tx: &Tx, statement: Statement) -> Result<bool, WorkflowError> {
 }
 
 /// Lock the cart and refuse edits while it is completed or being completed.
-async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dyn PricingPort, cart_id: Uuid) -> Result<(), WorkflowError> {
+async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dyn PricingPort, payment: &dyn PaymentPort, cart_id: Uuid) -> Result<(), WorkflowError> {
     lock_cart(tx, cart_id).await?;
     let completed = stmt(
         tx,
@@ -586,7 +589,7 @@ async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dy
             if order_status(tx, order_id).await? != "draft" {
                 return Err(WorkflowError::new("cart_completed", "cart is completed"));
             }
-            if payment_succeeded(tx, order_id).await? {
+            if payment_succeeded(tx, order_id).await? || money_held(tx, order_id).await? {
                 return Err(WorkflowError::new(
                     "cart_locked_by_payment",
                     "cart is locked by its payment",
@@ -595,7 +598,7 @@ async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dy
             if draft_is_live(tx, cart_id, order_id).await? {
                 return Err(in_progress());
             }
-            rollback_draft(tx, fulfillment, pricing, cart_id, order_id).await?;
+            rollback_draft(tx, fulfillment, pricing, payment, cart_id, order_id).await?;
             let still = stmt(
                 tx,
                 "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
@@ -668,7 +671,7 @@ async fn payment_in_flight(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowErro
 /// Whether the draft's payment has been claimed by or taken through the provider.
 async fn payment_started(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
     // In flight first, so a payment settling between the reads is still seen.
-    Ok(payment_in_flight(tx, order_id).await? || payment_succeeded(tx, order_id).await?)
+    Ok(payment_in_flight(tx, order_id).await? || payment_succeeded(tx, order_id).await? || money_held(tx, order_id).await?)
 }
 
 /// Whether another complete may still be running this draft.
@@ -684,6 +687,7 @@ async fn rollback_draft(
     tx: &mut Tx,
     fulfillment: &dyn FulfillmentPort,
     pricing: &dyn PricingPort,
+    payment: &dyn PaymentPort,
     cart_id: Uuid,
     order_id: Uuid,
 ) -> Result<(), WorkflowError> {
@@ -710,11 +714,12 @@ async fn rollback_draft(
             .await
             .map_err(db_err)?;
     }
-    if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
+    if money_held(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
         return Ok(());
     }
     let draft = ecom_kernel::ports::dto::PurchaseRef::Order(order_id);
     pricing.release_purchase(tx, draft).await?;
+    stored_value::reopen(tx, pricing, payment, cart_id, order_id).await?;
     pricing.clear_adjustments(tx, draft).await?;
     fulfillment.return_to_cart(tx, order_id, cart_id).await?;
     let values = [
@@ -1268,6 +1273,7 @@ async fn evaluate(
     }
     let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
     // A zero total needs no payment; completion reports it as not_required.
+    let amount = if amount > Decimal::ZERO { amount - stored_value::applied(tx, cart_id).await? } else { amount };
     if amount > Decimal::ZERO {
         let (chosen, held) = checkout_payment(tx, cart_id).await?;
         if !chosen {
@@ -1325,7 +1331,7 @@ async fn checkout_payment(tx: &Tx, cart_id: Uuid) -> Result<(bool, bool), Workfl
         .query_all_raw(sql::query(
             tx,
             "SELECT p.status FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = $1 AND (p.status IN ('pending', 'processing', 'completed') \
+             WHERE p.store_id = $1 AND p.store_credit_id IS NULL AND (p.status IN ('pending', 'processing', 'completed') \
                OR (p.status IN ('checkout', 'failed') AND m.active AND m.storefront_visible AND m.deleted_at IS NULL)) \
              AND (p.cart_id = $2 OR p.order_id IN ( \
                SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2))",
@@ -1457,7 +1463,7 @@ impl CartPort for Checkout {
                 if order_status(tx, order).await? != "draft" || draft_is_live(tx, cart, order).await? {
                     return Err(has_orders());
                 }
-                rollback_draft(tx, &*self.fulfillment, &*self.pricing, cart, order).await?;
+                rollback_draft(tx, &*self.fulfillment, &*self.pricing, &*self.payment, cart, order).await?;
                 if checkout_state(tx, cart).await?.0.is_some() {
                     return Err(has_orders());
                 }
@@ -1467,6 +1473,7 @@ impl CartPort for Checkout {
                 }
                 clear_claim(tx, cart).await?;
             }
+            stored_value::release(tx, &*self.pricing, &*self.payment, cart).await?;
         }
         let sql = "UPDATE carts SET customer_id = NULL, updated_at = now() WHERE store_id = $1 AND customer_id = $2";
         tx.conn().execute_raw(sql::query(tx, sql, vec![customer.into()])).await.map_err(db_err)?;
@@ -1526,7 +1533,7 @@ impl CartPort for Checkout {
     }
 
     async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        guard_edit(tx, &*self.fulfillment, &*self.pricing, id).await?;
+        guard_edit(tx, &*self.fulfillment, &*self.pricing, &*self.payment, id).await?;
         self.cart(tx, id).await
     }
 
@@ -1830,7 +1837,7 @@ async fn complete_once(
         if draft_is_live(&tx, cart_id, existing.order_id).await? {
             live = Some(existing);
         } else {
-            rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, existing.order_id).await?;
+            rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id, existing.order_id).await?;
         }
     }
     let fresh = live.is_none();
@@ -1882,6 +1889,9 @@ async fn complete_once(
                     "checkout requirements are unmet",
                 ));
             }
+            if let Some((_, shopper)) = shopper {
+                stored_value::require_owner(&tx, ports, cart_id, shopper).await?;
+            }
             if locked.totals_stale {
                 let err = WorkflowError::new("cart_changed", "cart totals are owed");
                 return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
@@ -1900,7 +1910,7 @@ async fn complete_once(
         return Err(err);
     }
     if fresh && let Err(err) = totals::copy_to_draft(&mut tx, ports, cart_id, draft.order_id).await {
-        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable" | "validation_error") {
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable" | "validation_error" | "insufficient_store_credit") {
             return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
         }
         let _ = tx.rollback().await;
@@ -1915,7 +1925,7 @@ async fn complete_once(
     let outcome = loop {
         let outcome = match ports.payment.process(ctx, draft.order_id).await {
             Ok(outcome) => outcome,
-            Err(err) if err.code == "payment_failed" => {
+            Err(err) if err.code == "payment_failed" || err.code == "insufficient_store_credit" => {
                 abandon_draft(db, ports, ctx, cart_id, draft.order_id).await?;
                 return Err(err);
             }
@@ -1971,7 +1981,7 @@ async fn refuse_draft(
         if same && ports.order.for_cart(&tx, cart_id).await?.is_none() {
             ports.payment.release_refused(&mut tx, cart_id).await?;
         }
-        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable")
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable" | "insufficient_store_credit")
             && delivery::editable(&tx, ports, cart_id).await?
         {
             // Show the shopper the total without the lost discount.
@@ -2010,7 +2020,7 @@ async fn abandon_draft(
         ),
     )
     .await?;
-    rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, order_id).await?;
+    rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id, order_id).await?;
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
@@ -2043,6 +2053,9 @@ async fn finish_order(
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
         return Ok(placed);
+    }
+    if stored_value::uncovered(&tx, order_id).await? {
+        return Err(WorkflowError::new("payment_failed", "payment does not cover the order total"));
     }
     if let Err(err) = totals::consume(&mut tx, ports, order_id).await {
         let _ = tx.rollback().await;
@@ -2093,8 +2106,8 @@ async fn release_unfillable_draft(
         Err(err) if err.code == "not_found" => return Ok(()),
         Err(err) => return Err(err),
     }
-    if ports.payment.unapply_session_payment(&mut tx, order_id).await? {
-        rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, order_id).await?;
+    if ports.payment.unapply_session_payment(&mut tx, order_id).await? || stored_value::only_credit(&tx, order_id).await? {
+        rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id, order_id).await?;
     }
     tx.commit()
         .await
@@ -2149,7 +2162,7 @@ async fn cart_payment(tx: &Tx, cart_id: Uuid) -> Result<Option<PaymentAttempt>, 
              WHERE p.store_id = $1::uuid AND p.status <> 'void' \
              AND (p.cart_id = $2::uuid OR p.order_id IN ( \
                SELECT o.id FROM orders o WHERE o.store_id = $1::uuid AND o.cart_id = $2::uuid \
-             )) ORDER BY p.created_at DESC, p.id DESC LIMIT 1",
+             )) ORDER BY CASE WHEN p.store_credit_id IS NULL THEN 0 ELSE 1 END, p.created_at DESC, p.id DESC LIMIT 1",
             [store, cart],
         ),
         Dialect::Sqlite => Statement::from_sql_and_values(
@@ -2158,7 +2171,7 @@ async fn cart_payment(tx: &Tx, cart_id: Uuid) -> Result<Option<PaymentAttempt>, 
              WHERE p.store_id = ? AND p.status <> 'void' \
              AND (p.cart_id = ? OR p.order_id IN ( \
                SELECT o.id FROM orders o WHERE o.store_id = ? AND o.cart_id = ? \
-             )) ORDER BY p.created_at DESC, p.id DESC LIMIT 1",
+             )) ORDER BY CASE WHEN p.store_credit_id IS NULL THEN 0 ELSE 1 END, p.created_at DESC, p.id DESC LIMIT 1",
             [store.clone(), cart.clone(), store, cart],
         ),
     };
@@ -2254,13 +2267,19 @@ async fn lock_order(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
     Ok(())
 }
 
+/// Whether the draft's taken payments cover it.
 async fn payment_succeeded(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    stored_value::covered(tx, order_id).await
+}
+
+/// Whether a payment other than store credit holds money on the draft.
+async fn money_held(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status IN ('pending', 'completed') LIMIT 1"
+            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status IN ('pending', 'completed') AND store_credit_id IS NULL LIMIT 1"
         }
         Dialect::Sqlite => {
-            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status IN ('pending', 'completed') LIMIT 1"
+            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status IN ('pending', 'completed') AND store_credit_id IS NULL LIMIT 1"
         }
     };
     let row = tx

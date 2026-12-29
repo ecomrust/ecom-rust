@@ -139,7 +139,7 @@ pub async fn store_credits_create(State(state): State<AppState>, Path(id): Path<
 #[utoipa::path(delete, path = "/api/v1/admin/customers/{id}/store_credits/{credit_id}", responses((status = 204, description = "Store credit deleted")), tag = "admin")]
 pub async fn store_credits_destroy(State(state): State<AppState>, Path((id, credit)): Path<(Uuid, Uuid)>, req: Request) -> Result<StatusCode, ApiError> {
     let mut tx = write(&state, req).await?;
-    ecom_pricing::destroy_store_credit(&mut tx, id, credit).await.map_err(fail)?;
+    ecom_pricing::destroy_store_credit(&mut tx, &state.kernel.ports, id, credit).await.map_err(fail)?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -210,9 +210,13 @@ async fn body(tx: &Tx, s: Session) -> Res<SessionBody> {
     })
 }
 
-/// Whether the cart's total is zero.
+/// Whether the cart owes nothing after its store credit.
 pub async fn owes_nothing(tx: &Tx, cart: Uuid) -> Res<bool> {
-    crate::owes_nothing(tx, cart).await
+    let Some(row) = sql::one(tx, "SELECT total, currency FROM carts WHERE store_id = $1 AND id = $2", args![cart]).await? else {
+        return Ok(false);
+    };
+    let total = sql::money(tx, &row, "total", sql::currency(&row)?)?;
+    Ok(crate::store_credit::due(tx, cart, total).await?.amount.is_zero())
 }
 
 /// The session `id` of `cart`.
@@ -324,7 +328,7 @@ pub async fn open(
     }
     let settings = store_settings(tx).await?;
     let return_to = return_url(tx, &settings, return_to).await?;
-    let amount = sql::money(tx, &row, "total", sql::currency(&row)?)?;
+    let amount = crate::store_credit::due(tx, cart, sql::money(tx, &row, "total", sql::currency(&row)?)?).await?;
     if amount.amount <= Decimal::ZERO {
         return Err(err("nothing_owed", "nothing is owed"));
     }
@@ -519,7 +523,7 @@ pub(crate) async fn settle(tx: &mut Tx, ports: &Ports, s: &Session, settlement: 
     )
     .await?
     .ok_or_else(|| err("not_found", "cart was not found"))?;
-    let total = sql::money(tx, &cart, "total", sql::currency(&cart)?)?;
+    let total = crate::store_credit::due(tx, s.cart, sql::money(tx, &cart, "total", sql::currency(&cart)?)?).await?;
     let held = sql::one(
         tx,
         "SELECT id FROM orders WHERE store_id = $1 AND cart_id = $2 \
@@ -662,7 +666,7 @@ pub(crate) async fn release(tx: &mut Tx, cart: Uuid) -> Res<bool> {
 }
 
 /// Completion refusals after which a session payment was returned.
-pub(crate) const REFUSED: [&str; 3] = ["promotion_limit_reached", "coupon_code_unavailable", "validation_error"];
+pub(crate) const REFUSED: [&str; 4] = ["promotion_limit_reached", "coupon_code_unavailable", "validation_error", "insufficient_store_credit"];
 
 /// Settlement waits for the cart's owed totals.
 pub(crate) const TOTALS_OWED: &str = "totals_owed";
@@ -720,7 +724,7 @@ pub(crate) async fn unapply_draft(tx: &mut Tx, order: Uuid) -> Res<bool> {
     let rows = sql::all(
         tx,
         "SELECT id, payment_session_id, status FROM payments WHERE store_id = $1 AND order_id = $2 \
-         AND status IN ('processing', 'pending', 'completed') ORDER BY id FOR UPDATE",
+         AND status IN ('processing', 'pending', 'completed') AND store_credit_id IS NULL ORDER BY id FOR UPDATE",
         args![order],
     )
     .await?;

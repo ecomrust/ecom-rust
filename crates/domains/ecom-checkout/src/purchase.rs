@@ -19,7 +19,7 @@ pub async fn update_item(
     if !(0..=1_000_000).contains(&quantity) {
         return Err(WorkflowError::new("validation_error", "quantity is invalid"));
     }
-    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;

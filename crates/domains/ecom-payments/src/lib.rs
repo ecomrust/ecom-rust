@@ -8,6 +8,7 @@ pub mod lifecycle;
 pub mod methods;
 mod operations;
 pub mod reads;
+mod store_credit;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,7 +18,8 @@ use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{
     MethodOffer, PaymentOutcome, PurchaseView, Requirement, WorkflowError,
 };
-use ecom_kernel::ports::{PaymentPort, Ports};
+use ecom_kernel::ports::dto::{PurchaseRef, StoreCreditDraw};
+use ecom_kernel::ports::{PaymentPort, Ports, PricingPort};
 use ecom_kernel::{Db, Plugins, TenantContext, Tx};
 use rust_decimal::Decimal;
 use sea_orm::{ConnectionTrait, Statement};
@@ -34,11 +36,22 @@ pub fn name() -> &'static str {
 pub struct Payments {
     db: Db,
     plugins: Arc<Plugins>,
+    pricing: Option<Arc<dyn PricingPort>>,
 }
 
 impl Payments {
     pub fn new(db: Db, plugins: Arc<Plugins>) -> Self {
-        Self { db, plugins }
+        Self { db, plugins, pricing: None }
+    }
+
+    /// Spend and return store credit through `pricing`.
+    pub fn with_pricing(mut self, pricing: Arc<dyn PricingPort>) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
+    fn pricing(&self) -> Result<&dyn PricingPort, WorkflowError> {
+        self.pricing.as_deref().ok_or_else(|| WorkflowError::unimplemented("PricingPort"))
     }
 }
 
@@ -157,12 +170,16 @@ pub async fn create_for_cart(
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
     let currency: String = cart.try_get("", "currency").map_err(db_err)?;
     let total = money_text(tx.dialect(), &cart, "total")?;
-    let amount = Decimal::from_str(&total).unwrap_or(Decimal::ZERO);
+    let mut amount = Decimal::from_str(&total).unwrap_or(Decimal::ZERO);
+    if amount > Decimal::ZERO {
+        amount = store_credit::due(tx, cart_id, sql::money(tx, &cart, "total", sql::currency(&cart)?)?).await?.amount;
+    }
+    let total = amount.normalize().to_string();
     if amount <= Decimal::ZERO {
         if amount.is_zero() {
             // A free cart needs no payment, so none is stored.
             invalidate_checkout(tx, cart_id).await?;
-            if load_owner_payments(tx, cart_id).await?.is_empty() {
+            if load_owner_payments(tx, cart_id).await?.iter().all(|p| p.credit.is_some()) {
                 return Ok(StorePayment {
                     id: Uuid::nil(),
                     payment_method_id: method_id.unwrap_or(Uuid::nil()),
@@ -254,11 +271,11 @@ async fn invalidate_checkout(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowE
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE payments SET status = 'void', updated_at = now() \
-             WHERE store_id = $1::uuid AND cart_id = $2::uuid AND status IN ('checkout', 'failed')"
+             WHERE store_id = $1::uuid AND cart_id = $2::uuid AND status IN ('checkout', 'failed') AND store_credit_id IS NULL"
         }
         Dialect::Sqlite => {
             "UPDATE payments SET status = 'void', updated_at = datetime('now') \
-             WHERE store_id = ? AND cart_id = ? AND status IN ('checkout', 'failed')"
+             WHERE store_id = ? AND cart_id = ? AND status IN ('checkout', 'failed') AND store_credit_id IS NULL"
         }
     };
     tx.conn()
@@ -322,7 +339,7 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
     }
     let mut held = Decimal::ZERO;
     for payment in &payments {
-        if payment.status != "checkout" && payment.status != "failed" {
+        if payment.status != "checkout" || payment.credit.is_some() {
             if payment.currency.trim() != currency.trim() {
                 return Err(WorkflowError::new(
                     "cart_changed",
@@ -335,15 +352,16 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
     // The cart may have been edited after the payment was created.
     let mut open = payments
         .iter()
-        .filter(|payment| payment.status == "checkout");
+        .filter(|payment| payment.status == "checkout" && payment.credit.is_none());
     let owed = total - held;
+    let credited = payments.iter().any(|payment| payment.credit.is_some());
     if let Some(payment) = open.next() {
-        if total.is_zero() && held.is_zero() {
+        if (total.is_zero() && held.is_zero()) || (credited && owed.is_zero()) {
             // The order became free after its payment was created.
             sql::exec(
                 tx,
                 "UPDATE payments SET status = 'void', voided_at = now(), updated_at = now() \
-                 WHERE store_id = $1 AND order_id = $2 AND status = 'checkout'",
+                 WHERE store_id = $1 AND order_id = $2 AND status = 'checkout' AND store_credit_id IS NULL",
                 args![order_id],
             )
             .await?;
@@ -423,19 +441,22 @@ struct Claim {
     outcome_unknown: bool,
     provider: String,
     capture_method: Option<String>,
+    credit: Option<Uuid>,
 }
 
 async fn load_owner_payments(tx: &Tx, owner: Uuid) -> Result<Vec<Claim>, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata::text AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method \
+            "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata::text AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method, p.store_credit_id \
              FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = $1::uuid AND (p.order_id = $2::uuid OR p.cart_id = $2::uuid) AND p.status <> 'void' AND p.unapplied_at IS NULL"
+             WHERE p.store_id = $1::uuid AND (p.order_id = $2::uuid OR p.cart_id = $2::uuid) AND p.status <> 'void' AND p.unapplied_at IS NULL \
+             ORDER BY CASE WHEN p.store_credit_id IS NULL THEN 1 ELSE 0 END, p.created_at, p.id"
         }
         Dialect::Sqlite => {
-            "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method \
+            "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method, p.store_credit_id \
              FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = ? AND (p.order_id = ? OR p.cart_id = ?) AND p.status <> 'void' AND p.unapplied_at IS NULL"
+             WHERE p.store_id = ? AND (p.order_id = ? OR p.cart_id = ?) AND p.status <> 'void' AND p.unapplied_at IS NULL \
+             ORDER BY CASE WHEN p.store_credit_id IS NULL THEN 1 ELSE 0 END, p.created_at, p.id"
         }
     };
     let values = if tx.dialect() == Dialect::Postgres {
@@ -480,6 +501,7 @@ async fn load_owner_payments(tx: &Tx, owner: Uuid) -> Result<Vec<Claim>, Workflo
                 .try_get::<Option<String>>("", "capture_method")
                 .ok()
                 .flatten(),
+            credit: sql::opt_id(tx, &row, "store_credit_id")?,
         });
         let _ = method_id_keep(out.last().unwrap().method_id);
     }
@@ -630,8 +652,28 @@ impl Payments {
             }
         }
         tx.commit().await.map_err(internal)?;
+        let credited = payments.iter().any(|p| p.credit.is_some());
+        if payments.iter().any(|p| p.credit.is_some() && p.status == "checkout") {
+            if payments.iter().any(|p| p.status == "failed") {
+                return Err(WorkflowError::new("payment_failed", "payment failed"));
+            }
+            let pricing = self.pricing()?;
+            let mut tx = self.db.begin(ctx).await.map_err(internal)?;
+            if !store_credit::lock_draft(&tx, owner).await? {
+                let _ = tx.rollback().await;
+                return Ok(PaymentOutcome { status: "processing".into(), outcome_unknown: false });
+            }
+            let refused = store_credit::capture_all(&mut tx, pricing, owner).await?;
+            tx.commit().await.map_err(internal)?;
+            if let Some(err) = refused {
+                return Err(err);
+            }
+        }
         let mut pending = false;
         for payment in payments {
+            if payment.credit.is_some() && payment.status != "failed" {
+                continue;
+            }
             if payment.status == "pending" {
                 pending = true;
                 continue;
@@ -643,7 +685,7 @@ impl Payments {
                 continue;
             }
             let outcome = self
-                .process_one(ctx, owner, &payment, lines, qty, cart_id)
+                .process_one(ctx, owner, &payment, lines, qty, cart_id, credited)
                 .await?;
             if outcome.outcome_unknown || outcome.status == "processing" {
                 return Ok(outcome);
@@ -653,6 +695,15 @@ impl Payments {
             }
             if outcome.status == "pending" {
                 pending = true;
+            }
+        }
+        if credited {
+            // An overlapping run may have voided this draft's store credit.
+            let tx = self.db.begin(ctx).await.map_err(internal)?;
+            let now = load_owner_payments(&tx, owner).await?;
+            tx.commit().await.map_err(internal)?;
+            if now.is_empty() || now.iter().any(|p| !matches!(p.status.as_str(), "pending" | "completed")) {
+                return Err(WorkflowError::new("payment_failed", "payment failed"));
             }
         }
         Ok(PaymentOutcome {
@@ -673,6 +724,7 @@ impl Payments {
         lines: i32,
         qty: i32,
         cart_id: Option<Uuid>,
+        credited: bool,
     ) -> Result<PaymentOutcome, WorkflowError> {
         let operation_id = Uuid::now_v7();
         let operation = if payment.capture_method.as_deref() == Some("checkout") {
@@ -758,7 +810,8 @@ impl Payments {
             Outcome::Unknown => ("processing", true),
             Outcome::Requested | Outcome::Failed => ("failed", false),
         };
-        let tx = self.db.begin(ctx).await.map_err(internal)?;
+        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
+        let reopen = credited && status == "failed" && store_credit::lock_draft(&tx, owner).await?;
         let timing = if record_timing { Some(elapsed) } else { None };
         let stamp = match status {
             "pending" => "authorized_at = now(), ",
@@ -804,6 +857,9 @@ impl Payments {
         if status == "completed" {
             let capture = result.operation_reference.clone().or(result.reference.clone());
             lifecycle::record_charge(&tx, payment.id, operation_id, &capture).await?;
+        }
+        if reopen {
+            store_credit::reopen(&mut tx, self.pricing()?, owner).await?;
         }
         tx.commit().await.map_err(internal)?;
         Ok(PaymentOutcome {
@@ -913,13 +969,42 @@ impl PaymentPort for Payments {
         self.finish_webhook(ctx, ports, webhook).await
     }
 
+    async fn set_store_credit(&self, tx: &mut Tx, owner: PurchaseRef, draws: &[StoreCreditDraw]) -> Result<Vec<Uuid>, WorkflowError> {
+        store_credit::set(tx, owner, draws).await
+    }
+
+    async fn store_credit_draws(&self, tx: &Tx, owner: PurchaseRef) -> Result<Vec<StoreCreditDraw>, WorkflowError> {
+        store_credit::draws(tx, owner).await
+    }
+
+    async fn invalidate_store_credit_draws(&self, tx: &mut Tx, ports: &Ports, credit: Uuid) -> Result<(), WorkflowError> {
+        store_credit::invalidate(tx, ports, credit).await
+    }
+
+    async fn reopen_store_credit(&self, tx: &mut Tx, order: Uuid) -> Result<(), WorkflowError> {
+        let pricing = self.pricing()?;
+        store_credit::reopen(tx, pricing, order).await
+    }
+
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
         sync_owner(tx, owner).await
     }
 
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
         let payments = load_owner_payments(tx, owner).await?;
-        if payments.iter().any(|row| row.status != "void") || owes_nothing(tx, owner).await? {
+        let mut chosen = !payments.is_empty();
+        if chosen && payments.iter().all(|p| p.credit.is_some()) {
+            let row = sql::one(
+                tx,
+                "SELECT total FROM orders WHERE store_id = $1 AND id = $2 UNION ALL SELECT total FROM carts WHERE store_id = $1 AND id = $2",
+                args![owner],
+            )
+            .await?;
+            let total = match row { Some(row) => amount(&row, tx.dialect(), "total")?, None => Decimal::ZERO };
+            let covered: Decimal = payments.iter().map(|p| Decimal::from_str(&p.amount).unwrap_or(Decimal::ZERO)).sum();
+            chosen = covered >= total;
+        }
+        if chosen || owes_nothing(tx, owner).await? {
             Ok(Vec::new())
         } else {
             Ok(vec![Requirement {

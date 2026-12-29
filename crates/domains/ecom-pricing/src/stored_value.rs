@@ -3,7 +3,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use ecom_kernel::Tx;
 use ecom_kernel::ports::Ports;
-use ecom_kernel::ports::dto::WorkflowError;
+use ecom_kernel::ports::dto::{HeldGiftCard, PurchaseRef, StoreCreditDraw, StoredValuePurchase, WorkflowError};
 use ecom_types::{CurrencyCode, Money};
 use rand::RngCore;
 use rust_decimal::Decimal;
@@ -416,6 +416,7 @@ struct Credit {
     authorized: Money,
     memo: Option<String>,
     origin: Option<String>,
+    origin_id: Option<Uuid>,
     deleted: bool,
     spent: bool,
     created_at: String,
@@ -468,7 +469,7 @@ pub struct StoreCredit {
 fn credit_columns(tx: &Tx) -> String {
     // A capture that was not voided marks the credit as used, even after a refund.
     format!(
-        "id, customer_id, currency, amount, amount_used, amount_authorized, memo, originator_type, \
+        "id, customer_id, currency, amount, amount_used, amount_authorized, memo, originator_type, originator_id, \
          CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END AS deleted, \
          (SELECT COUNT(*) FROM store_credit_events e WHERE e.store_id = store_credits.store_id AND e.store_credit_id = store_credits.id \
           AND e.action = 'capture' AND NOT EXISTS (SELECT 1 FROM store_credit_events v WHERE v.store_id = e.store_id \
@@ -488,6 +489,7 @@ fn read_credit(tx: &Tx, r: &QueryResult) -> Result<Credit> {
         authorized: stored(tx, r, "amount_authorized", c)?,
         memo: get(r, "memo")?,
         origin: get(r, "originator_type")?,
+        origin_id: opt_id(r, "originator_id")?,
         deleted: count(r, "deleted")? != 0,
         spent: count(r, "spent")? > 0,
         created_at: get(r, "created_at")?,
@@ -585,12 +587,16 @@ pub async fn create_store_credit(tx: &mut Tx, ports: &Ports, customer: Uuid, inp
     Ok(c.body())
 }
 
-pub async fn destroy_store_credit(tx: &mut Tx, customer: Uuid, credit_id: Uuid) -> Result<()> {
+pub async fn destroy_store_credit(tx: &mut Tx, ports: &Ports, customer: Uuid, credit_id: Uuid) -> Result<()> {
     begin_write(tx).await?;
     let found = credit(tx, credit_id).await?;
     if found.deleted || found.from_gift_card() || found.customer != Some(customer) {
         return Err(err("not_found", "store credit was not found"));
     }
+    if !found.editable() {
+        return Err(err("store_credit_in_use", "store credit has been used"));
+    }
+    ports.payment.invalidate_store_credit_draws(tx, ports, credit_id).await?;
     let c = lock_credit(tx, credit_id).await?;
     if c.deleted {
         return Err(err("not_found", "store credit was not found"));
@@ -631,6 +637,359 @@ pub(crate) async fn remove_customer(tx: &mut Tx, customer: Uuid) -> Result<()> {
         let credit_id = id(row, "id")?;
         exec(tx, "DELETE FROM store_credit_events WHERE store_id = $1 AND store_credit_id = $2", args![credit_id]).await?;
         exec(tx, "DELETE FROM store_credits WHERE store_id = $1 AND id = $2", args![credit_id]).await?;
+    }
+    Ok(())
+}
+
+struct Hold {
+    id: Uuid,
+    card: Uuid,
+    credit: Uuid,
+    amount: Money,
+    status: String,
+}
+
+async fn hold(tx: &Tx, owner: PurchaseRef) -> Result<Option<Hold>> {
+    let (col, owner) = crate::discounts::owner(owner);
+    let row = one(
+        tx,
+        &format!("SELECT id, gift_card_id, store_credit_id, currency, amount, status FROM gift_card_holds WHERE store_id = $1 AND {col} = $2"),
+        args![owner],
+    )
+    .await?;
+    row.map(|r| {
+        Ok(Hold {
+            id: id(&r, "id")?,
+            card: id(&r, "gift_card_id")?,
+            credit: id(&r, "store_credit_id")?,
+            amount: stored(tx, &r, "amount", currency_code(&get::<String>(&r, "currency")?)?)?,
+            status: get(&r, "status")?,
+        })
+    })
+    .transpose()
+}
+
+fn draw(credit: Uuid, value: Money) -> StoreCreditDraw {
+    StoreCreditDraw { store_credit: credit, amount: amount(value), currency: value.currency.as_str().into() }
+}
+
+fn drawn(d: &StoreCreditDraw) -> Result<Money> {
+    crate::discounts::read_money(&d.amount, currency_code(&d.currency)?)
+}
+
+fn total_of(p: &StoredValuePurchase) -> Result<Money> {
+    crate::discounts::read_money(&p.total, currency_code(&p.currency)?)
+}
+
+fn lesser(a: Money, b: Money) -> Money {
+    with(a, a.amount.min(b.amount))
+}
+
+async fn set_used(tx: &Tx, c: &Card, used: Decimal) -> Result<()> {
+    exec(tx, "UPDATE gift_cards SET amount_used = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![c.id, with(c.amount, used)]).await?;
+    Ok(())
+}
+
+pub(crate) async fn apply_gift_card(tx: &mut Tx, p: &StoredValuePurchase, code: &str, shopper: Option<Uuid>) -> Result<Option<StoreCreditDraw>> {
+    let code = normalize_code(code);
+    if code.is_empty() || code.contains('\0') {
+        return Ok(None);
+    }
+    begin_write(tx).await?;
+    let Some(row) = one(tx, "SELECT id FROM gift_cards WHERE store_id = $1 AND code = $2", args![code.clone()]).await? else {
+        return Ok(None);
+    };
+    let c = lock_card(tx, id(&row, "id")?).await?;
+    if c.code != code {
+        return Ok(None);
+    }
+    if let Some(held) = hold(tx, PurchaseRef::Cart(p.cart)).await? {
+        if held.card == c.id {
+            return Ok(Some(draw(held.credit, held.amount)));
+        }
+        return Err(err("gift_card_already_applied", "another gift card is applied"));
+    }
+    if let Some(owner) = c.customer {
+        match shopper {
+            None => return Err(err("gift_card_customer_not_logged_in", "sign in to use this gift card")),
+            Some(s) if s != owner || p.customer != Some(owner) => {
+                return Err(err("gift_card_mismatched_customer", "gift card belongs to another customer"));
+            }
+            Some(_) => {}
+        }
+    }
+    let total = total_of(p)?;
+    if total.currency != c.amount.currency {
+        return Err(err("gift_card_mismatched_currency", "gift card currency differs"));
+    }
+    match c.status.as_str() {
+        "canceled" => return Err(err("gift_card_canceled", "gift card is canceled")),
+        "redeemed" => return Err(err("gift_card_already_redeemed", "gift card is redeemed")),
+        _ if c.expired(&now()) => return Err(err("gift_card_expired", "gift card has expired")),
+        _ => {}
+    }
+    if one(tx, "SELECT id FROM gift_card_holds WHERE store_id = $1 AND gift_card_id = $2 AND status = 'held'", args![c.id]).await?.is_some() {
+        return Err(err("gift_card_held_by_another_order", "gift card is applied to another order"));
+    }
+    let left = c.remaining();
+    if left.amount <= Decimal::ZERO {
+        return Err(err("gift_card_no_amount_remaining", "gift card has no balance"));
+    }
+    if total.amount <= Decimal::ZERO {
+        return Err(err("nothing_owed", "nothing is owed"));
+    }
+    let value = lesser(left, total);
+    let drawn = insert_credit(tx, p.customer, value, None, Some(c.id)).await?;
+    set_used(tx, &c, c.used.amount + value.amount).await?;
+    exec(
+        tx,
+        "INSERT INTO gift_card_holds (id, store_id, cart_id, gift_card_id, store_credit_id, currency, amount, created_at, updated_at) \
+         VALUES ($2, $1, $3, $4, $5, $6, $7, now(), now())",
+        args![Uuid::now_v7(), p.cart, c.id, drawn.id, value.currency.as_str(), value],
+    )
+    .await?;
+    Ok(Some(draw(drawn.id, value)))
+}
+
+async fn release_hold(tx: &Tx, c: &Card, h: &Hold) -> Result<()> {
+    lock_credit(tx, h.credit).await?;
+    set_used(tx, c, c.used.amount - h.amount.amount).await?;
+    exec(tx, "DELETE FROM gift_card_holds WHERE store_id = $1 AND id = $2", args![h.id]).await?;
+    exec(tx, "UPDATE store_credits SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![h.credit]).await?;
+    Ok(())
+}
+
+pub(crate) async fn remove_gift_card(tx: &mut Tx, cart: Uuid, code: Option<&str>) -> Result<bool> {
+    begin_write(tx).await?;
+    let Some(h) = hold(tx, PurchaseRef::Cart(cart)).await? else { return Ok(false) };
+    let c = lock_card(tx, h.card).await?;
+    if code.is_some_and(|code| normalize_code(code) != c.code) {
+        return Ok(false);
+    }
+    release_hold(tx, &c, &h).await?;
+    Ok(true)
+}
+
+pub(crate) async fn held_gift_card(tx: &Tx, owner: PurchaseRef) -> Result<Option<HeldGiftCard>> {
+    let filter = match owner {
+        PurchaseRef::Cart(_) => "(h.cart_id = $2 OR h.order_id IN (SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2))",
+        PurchaseRef::Order(_) => "h.order_id = $2",
+    };
+    let row = one(
+        tx,
+        &format!(
+            "SELECT g.id, g.code, g.customer_id, h.store_credit_id FROM gift_card_holds h \
+             JOIN gift_cards g ON g.store_id = h.store_id AND g.id = h.gift_card_id WHERE h.store_id = $1 AND {filter}"
+        ),
+        args![crate::discounts::owner(owner).1],
+    )
+    .await?;
+    row.map(|r| {
+        Ok(HeldGiftCard { id: id(&r, "id")?, code: get(&r, "code")?, store_credit: id(&r, "store_credit_id")?, customer: opt_id(&r, "customer_id")? })
+    })
+    .transpose()
+}
+
+pub(crate) async fn resize_gift_card(tx: &mut Tx, p: &StoredValuePurchase) -> Result<Option<Vec<StoreCreditDraw>>> {
+    begin_write(tx).await?;
+    let Some(h) = hold(tx, PurchaseRef::Cart(p.cart)).await? else { return Ok(None) };
+    let c = lock_card(tx, h.card).await?;
+    let total = total_of(p)?;
+    let unusable = total.amount <= Decimal::ZERO
+        || total.currency != c.amount.currency
+        || c.status == "canceled"
+        || c.expired(&now())
+        || c.customer.is_some_and(|owner| p.customer != Some(owner));
+    if unusable {
+        release_hold(tx, &c, &h).await?;
+        return Ok(Some(Vec::new()));
+    }
+    let value = lesser(with(c.amount, c.remaining().amount + h.amount.amount), total);
+    if value.amount != h.amount.amount {
+        lock_credit(tx, h.credit).await?;
+        set_used(tx, &c, c.used.amount - h.amount.amount + value.amount).await?;
+        exec(tx, "UPDATE store_credits SET amount = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![h.credit, value]).await?;
+        exec(
+            tx,
+            "UPDATE store_credit_events SET amount = $3, updated_at = now() WHERE store_id = $1 AND store_credit_id = $2 AND action = 'allocation'",
+            args![h.credit, value],
+        )
+        .await?;
+        exec(tx, "UPDATE gift_card_holds SET amount = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![h.id, value]).await?;
+    }
+    Ok(Some(vec![draw(h.credit, value)]))
+}
+
+pub(crate) async fn plan_store_credit(tx: &mut Tx, p: &StoredValuePurchase) -> Result<Vec<StoreCreditDraw>> {
+    let Some(customer) = p.customer else { return Ok(Vec::new()) };
+    let total = total_of(p)?;
+    let mut budget = total.amount;
+    let mut out = Vec::new();
+    for c in issued(tx, customer, total.currency).await? {
+        let take = c.remaining().amount.min(budget);
+        if take > Decimal::ZERO {
+            out.push(draw(c.id, with(total, take)));
+            budget -= take;
+        }
+    }
+    Ok(out)
+}
+
+fn insufficient() -> WorkflowError {
+    err("insufficient_store_credit", "store credit no longer covers this payment")
+}
+
+/// Lock a credit, and the gift card behind it first.
+async fn lock_source(tx: &Tx, credit_id: Uuid) -> Result<(Credit, Option<Card>)> {
+    let found = credit(tx, credit_id).await.map_err(|e| if e.code == "not_found" { insufficient() } else { e })?;
+    let card = match found.origin_id {
+        Some(card) if found.from_gift_card() => Some(lock_card(tx, card).await?),
+        _ => None,
+    };
+    Ok((lock_credit(tx, credit_id).await?, card))
+}
+
+fn covers(c: &Credit, value: Money) -> Result<()> {
+    if c.deleted || c.amount.currency != value.currency || c.remaining().amount < value.amount {
+        return Err(insufficient());
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_store_credit(tx: &mut Tx, draws: &[StoreCreditDraw]) -> Result<()> {
+    begin_write(tx).await?;
+    let mut sorted: Vec<&StoreCreditDraw> = draws.iter().collect();
+    sorted.sort_by_key(|d| d.store_credit);
+    for d in sorted {
+        let (c, card) = lock_source(tx, d.store_credit).await?;
+        covers(&c, drawn(d)?)?;
+        if let Some(card) = card
+            && (card.status == "canceled" || card.expired(&now()))
+        {
+            return Err(insufficient());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn move_hold(tx: &Tx, from: PurchaseRef, to: PurchaseRef) -> Result<()> {
+    let (src, src_id) = crate::discounts::owner(from);
+    let (dst, dst_id) = crate::discounts::owner(to);
+    exec(
+        tx,
+        &format!("UPDATE gift_card_holds SET {src} = NULL, {dst} = $3, updated_at = now() WHERE store_id = $1 AND {src} = $2 AND status = 'held'"),
+        args![src_id, dst_id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Set a card's status from what has been redeemed on it.
+async fn restate(tx: &mut Tx, card_id: Uuid) -> Result<()> {
+    let c = card(tx, card_id).await?;
+    if c.status == "canceled" {
+        return Ok(());
+    }
+    let rows = all(
+        tx,
+        "SELECT s.amount_used FROM gift_card_holds h JOIN store_credits s ON s.store_id = h.store_id AND s.id = h.store_credit_id \
+         WHERE h.store_id = $1 AND h.gift_card_id = $2 AND h.status = 'redeemed'",
+        args![card_id],
+    )
+    .await?;
+    let mut redeemed = Decimal::ZERO;
+    for r in &rows {
+        redeemed += stored(tx, r, "amount_used", c.amount.currency)?.amount;
+    }
+    let status = if redeemed.is_zero() {
+        "active"
+    } else if redeemed >= c.amount.amount {
+        "redeemed"
+    } else {
+        "partially_redeemed"
+    };
+    if status != c.status {
+        let stamp = if status == "active" { "NULL" } else { "now()" };
+        exec(tx, &format!("UPDATE gift_cards SET status = $3, redeemed_at = {stamp}, updated_at = now() WHERE store_id = $1 AND id = $2"), args![card_id, status]).await?;
+        emit(tx, "gift_card", if status == "active" { "updated" } else { status }, card_id).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn redeem_hold(tx: &mut Tx, order: Uuid) -> Result<()> {
+    let Some(h) = hold(tx, PurchaseRef::Order(order)).await? else { return Ok(()) };
+    if h.status == "redeemed" {
+        return Ok(());
+    }
+    lock_card(tx, h.card).await?;
+    exec(tx, "UPDATE gift_card_holds SET status = 'redeemed', updated_at = now() WHERE store_id = $1 AND id = $2", args![h.id]).await?;
+    restate(tx, h.card).await
+}
+
+async fn set_spent(tx: &Tx, c: &Credit, used: Decimal) -> Result<()> {
+    exec(tx, "UPDATE store_credits SET amount_used = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![c.id, with(c.amount, used)]).await?;
+    Ok(())
+}
+
+async fn event_of(tx: &Tx, c: &Credit, payment: Uuid, action: &str) -> Result<Option<Money>> {
+    let row = one(
+        tx,
+        "SELECT amount FROM store_credit_events WHERE store_id = $1 AND authorization_code = $2 AND action = $3",
+        args![payment.to_string(), action],
+    )
+    .await?;
+    row.map(|r| stored(tx, &r, "amount", c.amount.currency)).transpose()
+}
+
+pub(crate) async fn capture(tx: &mut Tx, d: &StoreCreditDraw, payment: Uuid) -> Result<String> {
+    begin_write(tx).await?;
+    let (c, card) = lock_source(tx, d.store_credit).await?;
+    let code = payment.to_string();
+    if event_of(tx, &c, payment, "capture").await?.is_some() {
+        return Ok(code);
+    }
+    let value = drawn(d)?;
+    covers(&c, value)?;
+    if card.is_some_and(|card| card.status == "canceled" || card.expired(&now())) {
+        return Err(insufficient());
+    }
+    set_spent(tx, &c, c.used.amount + value.amount).await?;
+    record(tx, &c, Event { action: "capture", amount: value, code: &code, payment: Some(payment), refund: None }).await?;
+    Ok(code)
+}
+
+pub(crate) async fn void(tx: &mut Tx, credit_id: Uuid, payment: Uuid) -> Result<()> {
+    begin_write(tx).await?;
+    let (c, _) = lock_source(tx, credit_id).await?;
+    let Some(value) = event_of(tx, &c, payment, "capture").await? else { return Ok(()) };
+    if event_of(tx, &c, payment, "void").await?.is_some() {
+        return Ok(());
+    }
+    set_spent(tx, &c, c.used.amount - value.amount).await?;
+    record(tx, &c, Event { action: "void", amount: value, code: &payment.to_string(), payment: Some(payment), refund: None }).await
+}
+
+pub(crate) async fn refund(tx: &mut Tx, d: &StoreCreditDraw, payment: Uuid, refund: Uuid) -> Result<()> {
+    begin_write(tx).await?;
+    let (c, card) = lock_source(tx, d.store_credit).await?;
+    if one(tx, "SELECT id FROM store_credit_events WHERE store_id = $1 AND refund_id = $2", args![refund]).await?.is_some() {
+        return Ok(());
+    }
+    let value = drawn(d)?;
+    let captured = event_of(tx, &c, payment, "capture").await?.ok_or_else(insufficient)?;
+    let code = payment.to_string();
+    let mut back = Decimal::ZERO;
+    for r in all(tx, "SELECT amount FROM store_credit_events WHERE store_id = $1 AND authorization_code = $2 AND action = 'credit'", args![code.clone()]).await? {
+        back += stored(tx, &r, "amount", c.amount.currency)?.amount;
+    }
+    if back + value.amount > captured.amount {
+        return Err(err("refund_amount_exceeds_balance", "refund exceeds the spent store credit"));
+    }
+    set_spent(tx, &c, c.used.amount - value.amount).await?;
+    record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
+    if let Some(card) = card {
+        set_used(tx, &card, card.used.amount - value.amount).await?;
+        restate(tx, card.id).await?;
     }
     Ok(())
 }

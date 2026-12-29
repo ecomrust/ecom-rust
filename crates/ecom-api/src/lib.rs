@@ -142,6 +142,16 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::cart_remove_code,
         )
         .post(
+            "/carts/{id}/store_credits",
+            Access::Customer,
+            surfaces::store::cart_apply_store_credit,
+        )
+        .delete(
+            "/carts/{id}/store_credits",
+            Access::Customer,
+            surfaces::store::cart_remove_store_credit,
+        )
+        .post(
             "/carts/{id}/associate",
             Access::Customer,
             surfaces::store::cart_associate,
