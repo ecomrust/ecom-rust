@@ -410,9 +410,6 @@ impl RouteClass {
             "/auth/password_resets" => Self::ResetRequest,
             "/auth/password_resets/complete" => Self::ResetComplete,
             "/carts/{id}/discount_codes" if spec.surface == Surface::Store => Self::DiscountCode,
-            path if path.starts_with("/webhooks/") || path.starts_with("/api/v1/webhooks/") => {
-                Self::Webhook
-            }
             _ => return None,
         })
     }
@@ -431,16 +428,14 @@ impl RouteClass {
     fn refunds_success(self) -> bool {
         !matches!(self, Self::Register | Self::ResetRequest | Self::Webhook)
     }
-
-    fn interval(self) -> Duration {
-        Duration::from_secs(60) / self.per_minute()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Client {
     Address(IpAddr),
     Digest([u8; 32]),
+    Key(Uuid),
+    Endpoint(Uuid),
 }
 
 impl Client {
@@ -450,6 +445,9 @@ impl Client {
     }
 }
 
+/// A server-side key may spread this many clients' worth of attempts across buyer addresses.
+const KEY_CEILING: u32 = 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Bucket {
     store: Option<Uuid>,
@@ -457,80 +455,158 @@ struct Bucket {
     client: Client,
 }
 
+impl Bucket {
+    fn limit(&self) -> u32 {
+        match self.client {
+            Client::Key(_) => self.class.per_minute() * KEY_CEILING,
+            _ => self.class.per_minute(),
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::from_secs(60) / self.limit()
+    }
+}
+
 const MAX_BUCKETS: usize = 10_000;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    tat: Instant,
+    /// Changes whenever the bucket starts over, so a late refund cannot touch newer charges.
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct Table {
+    buckets: std::collections::HashMap<Bucket, Entry>,
+    epoch: u64,
+}
 
 /// In-process GCRA limiter holding each bucket's theoretical arrival time.
 #[derive(Default)]
 pub struct RateLimiter {
-    buckets: std::sync::Mutex<std::collections::HashMap<Bucket, Instant>>,
+    table: std::sync::Mutex<Table>,
 }
 
 struct Decision {
     allowed: bool,
+    limit: u32,
     remaining: u32,
     reset_after: Duration,
+    interval: Duration,
+}
+
+struct Charge {
+    bucket: Bucket,
+    epoch: u64,
 }
 
 impl RateLimiter {
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Bucket, Instant>> {
-        self.buckets.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Charges every bucket or none.
-    fn check(&self, buckets: &[Bucket], now: Instant) -> Decision {
-        let mut map = self.lock();
-        let mut decision = Decision {
-            allowed: true,
-            remaining: u32::MAX,
-            reset_after: Duration::ZERO,
-        };
+    fn check(&self, buckets: &[Bucket], now: Instant) -> (Decision, Vec<Charge>) {
+        let mut guard = self.lock();
+        let table = &mut *guard;
+        let mut decision: Option<Decision> = None;
         for bucket in buckets {
-            let interval = bucket.class.interval();
-            let tolerance = interval * (bucket.class.per_minute() - 1);
-            let tat = map.get(bucket).map_or(now, |tat| (*tat).max(now));
+            let interval = bucket.interval();
+            let tolerance = interval * (bucket.limit() - 1);
+            let tat = table.buckets.get(bucket).map_or(now, |e| e.tat.max(now));
             let ahead = tat - now;
             if ahead > tolerance {
-                return Decision {
+                let refused = Decision {
                     allowed: false,
+                    limit: bucket.limit(),
                     remaining: 0,
                     reset_after: ahead - tolerance,
+                    interval,
                 };
+                return (refused, Vec::new());
             }
             let used = ahead + interval;
             let left = (tolerance + interval).saturating_sub(used);
             let remaining = (left.as_nanos() / interval.as_nanos()) as u32;
-            decision.remaining = decision.remaining.min(remaining);
-            decision.reset_after = decision.reset_after.max(used);
+            if decision.as_ref().is_none_or(|d| remaining < d.remaining) {
+                decision = Some(Decision {
+                    allowed: true,
+                    limit: bucket.limit(),
+                    remaining,
+                    reset_after: used,
+                    interval,
+                });
+            }
         }
+        let mut charges = Vec::with_capacity(buckets.len());
         for bucket in buckets {
+            let map = &mut table.buckets;
             if !map.contains_key(bucket) && map.len() >= MAX_BUCKETS {
-                map.retain(|_, tat| *tat > now);
+                map.retain(|_, e| e.tat > now);
                 if map.len() >= MAX_BUCKETS {
                     // Drop the least loaded quarter at once so a full table is not rescanned per insert.
-                    let mut times: Vec<Instant> = map.values().copied().collect();
+                    let mut times: Vec<Instant> = map.values().map(|e| e.tat).collect();
                     let cut = *times.select_nth_unstable(MAX_BUCKETS / 4).1;
-                    map.retain(|_, tat| *tat > cut);
+                    map.retain(|_, e| e.tat > cut);
                 }
             }
-            let tat = map.entry(*bucket).or_insert(now);
-            *tat = (*tat).max(now) + bucket.class.interval();
+            let entry = match map.get(bucket) {
+                Some(e) if e.tat > now => Entry {
+                    tat: e.tat + bucket.interval(),
+                    epoch: e.epoch,
+                },
+                _ => {
+                    table.epoch += 1;
+                    Entry {
+                        tat: now + bucket.interval(),
+                        epoch: table.epoch,
+                    }
+                }
+            };
+            map.insert(*bucket, entry);
+            charges.push(Charge {
+                bucket: *bucket,
+                epoch: entry.epoch,
+            });
         }
-        decision
+        (decision.expect("at least one bucket"), charges)
     }
 
-    fn refund(&self, buckets: &[Bucket]) {
-        let mut map = self.lock();
-        for bucket in buckets {
-            if let Some(tat) = map.get_mut(bucket) {
-                *tat = tat.checked_sub(bucket.class.interval()).unwrap_or(*tat);
+    fn refund(&self, charges: &[Charge]) {
+        let mut table = self.lock();
+        for charge in charges {
+            if let Some(entry) = table.buckets.get_mut(&charge.bucket)
+                && entry.epoch == charge.epoch
+            {
+                entry.tat = entry
+                    .tat
+                    .checked_sub(charge.bucket.interval())
+                    .unwrap_or(entry.tat);
             }
         }
+    }
+}
+
+/// Charges one inbound webhook against a resolved endpoint. Call it only after the endpoint is found.
+pub fn limit_webhook(state: &AppState, store_id: Uuid, endpoint_id: Uuid) -> Result<(), Response> {
+    let bucket = Bucket {
+        store: Some(store_id),
+        class: RouteClass::Webhook,
+        client: Client::Endpoint(endpoint_id),
+    };
+    let (decision, _) = state.limiter.check(&[bucket], Instant::now());
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(refusal(&decision))
     }
 }
 
 struct Ticket {
     class: RouteClass,
-    buckets: Vec<Bucket>,
+    charges: Vec<Charge>,
     decision: Decision,
 }
 
@@ -538,18 +614,24 @@ impl Ticket {
     fn settle(self, limiter: &RateLimiter, mut response: Response) -> Response {
         let mut decision = self.decision;
         if self.class.refunds_success() && response.status().is_success() {
-            limiter.refund(&self.buckets);
+            limiter.refund(&self.charges);
             decision.remaining += 1;
-            decision.reset_after = decision.reset_after.saturating_sub(self.class.interval());
+            decision.reset_after = decision.reset_after.saturating_sub(decision.interval);
         }
-        limit_headers(self.class, &decision, response.headers_mut());
+        limit_headers(&decision, response.headers_mut());
         response
     }
 }
 
-fn limit_headers(class: RouteClass, decision: &Decision, headers: &mut HeaderMap) {
+fn refusal(decision: &Decision) -> Response {
+    let mut refused = ApiError::rate_limit_exceeded().into_response();
+    limit_headers(decision, refused.headers_mut());
+    refused
+}
+
+fn limit_headers(decision: &Decision, headers: &mut HeaderMap) {
     let reset = decision.reset_after.as_secs_f64().ceil() as u64;
-    headers.insert("ratelimit-limit", class.per_minute().into());
+    headers.insert("ratelimit-limit", decision.limit.into());
     headers.insert("ratelimit-remaining", decision.remaining.into());
     headers.insert("ratelimit-reset", reset.into());
     if !decision.allowed {
@@ -557,18 +639,129 @@ fn limit_headers(class: RouteClass, decision: &Decision, headers: &mut HeaderMap
     }
 }
 
-fn client_address(req: &Request) -> IpAddr {
-    // shortcut: socket address only, honor X-Forwarded-For and X-Ecom-Buyer-IP once proxies and the storefront forward them.
+/// An address or CIDR range whose `X-Forwarded-For` the server believes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustedProxy {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl std::str::FromStr for TrustedProxy {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, ()> {
+        let (address, prefix) = match raw.trim().split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (raw.trim(), None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| ())?;
+        let bits = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u8>().ok().filter(|p| *p <= bits).ok_or(())?,
+            None => bits,
+        };
+        Ok(Self {
+            network: address,
+            prefix,
+        })
+    }
+}
+
+impl TrustedProxy {
+    fn contains(&self, ip: IpAddr) -> bool {
+        let same = |a: u128, b: u128, bits: u32| {
+            let shift = bits - u32::from(self.prefix);
+            a.checked_shr(shift).unwrap_or(0) == b.checked_shr(shift).unwrap_or(0)
+        };
+        match (self.network, ip) {
+            (IpAddr::V4(net), ip) => match ip.to_canonical() {
+                IpAddr::V4(ip) => same(u32::from(net).into(), u32::from(ip).into(), 32),
+                IpAddr::V6(_) => false,
+            },
+            (IpAddr::V6(net), IpAddr::V6(ip)) => same(net.into(), ip.into(), 128),
+            (IpAddr::V6(net), IpAddr::V4(ip)) => {
+                net.to_ipv4_mapped().is_some() && same(net.into(), ip.to_ipv6_mapped().into(), 128)
+            }
+        }
+    }
+}
+
+fn grouped(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
+fn client_address(req: &Request, proxies: &[TrustedProxy]) -> IpAddr {
     let Some(info) = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
     else {
         return IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     };
-    match info.0.ip().to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
-        v4 => v4,
+    let trusted = |ip: IpAddr| proxies.iter().any(|proxy| proxy.contains(ip));
+    let mut client = info.0.ip();
+    if trusted(client) {
+        let hops: Vec<&str> = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .flat_map(|value| value.to_str().unwrap_or("").split(','))
+            .collect();
+        for hop in hops.into_iter().rev() {
+            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                break;
+            };
+            client = ip;
+            if !trusted(ip) {
+                break;
+            }
+        }
     }
+    grouped(client)
+}
+
+/// The shopper address a server-side Store key forwards.
+async fn buyer_address(
+    state: &AppState,
+    spec: &RouteSpec,
+    auth: &RequestAuth,
+    headers: &HeaderMap,
+) -> Result<Option<(Uuid, IpAddr)>, ApiError> {
+    if spec.surface != Surface::Store || !headers.contains_key("x-ecom-buyer-ip") {
+        return Ok(None);
+    }
+    let (Some(store_id), Some(key_id)) = (auth.store_id, auth.api_key_id) else {
+        return Ok(None);
+    };
+    let ctx = TenantContext::new(store_id, format!("api_key:{key_id}"));
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let server_side = ecom_identity::api_keys::is_server_side(&tx, key_id)
+        .await
+        .map_err(ApiError::from_identity)?;
+    tx.rollback().await.map_err(|_| ApiError::internal())?;
+    if !server_side {
+        return Ok(None);
+    }
+    let mut values = headers.get_all("x-ecom-buyer-ip").iter();
+    let ip = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .filter(|_| values.next().is_none())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_buyer_ip",
+                "X-Ecom-Buyer-IP is invalid",
+            )
+        })?;
+    Ok(Some((key_id, grouped(ip))))
 }
 
 async fn rate_limit(
@@ -577,6 +770,7 @@ async fn rate_limit(
     auth: &RequestAuth,
     mut req: Request,
 ) -> Result<Result<(Request, Option<Ticket>), Response>, ApiError> {
+    let buyer = buyer_address(state, spec, auth, req.headers()).await?;
     let Some(class) = RouteClass::of(spec) else {
         return Ok(Ok((req, None)));
     };
@@ -585,35 +779,35 @@ async fn rate_limit(
         class,
         client,
     };
-    let mut buckets = vec![bucket(match class {
-        RouteClass::Webhook => Client::digest(req.uri().path()),
-        _ => Client::Address(client_address(&req)),
-    })];
+    let mut buckets = match buyer {
+        Some((key_id, ip)) => vec![bucket(Client::Address(ip)), bucket(Client::Key(key_id))],
+        None => vec![bucket(Client::Address(client_address(
+            &req,
+            &state.settings.trusted_proxies,
+        )))],
+    };
     if matches!(class, RouteClass::Login | RouteClass::ResetRequest) {
-        #[derive(serde::Deserialize)]
-        struct Email {
-            email: String,
-        }
         let (parts, body) = req.into_parts();
         let bytes = axum::body::to_bytes(body, spec.body_limit)
             .await
             .map_err(|_| ApiError::request_too_large())?;
-        if let Ok(Email { email }) = serde_json::from_slice(&bytes) {
+        // A JSON value keeps the last repeated key, as the store login handler reads it.
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(email) = value["email"].as_str()
+        {
             buckets.push(bucket(Client::digest(&email.trim().to_ascii_lowercase())));
         }
         req = Request::from_parts(parts, axum::body::Body::from(bytes));
     }
-    let decision = state.limiter.check(&buckets, Instant::now());
+    let (decision, charges) = state.limiter.check(&buckets, Instant::now());
     if !decision.allowed {
-        let mut refused = ApiError::rate_limit_exceeded().into_response();
-        limit_headers(class, &decision, refused.headers_mut());
-        return Ok(Err(refused));
+        return Ok(Err(refusal(&decision)));
     }
     Ok(Ok((
         req,
         Some(Ticket {
             class,
-            buckets,
+            charges,
             decision,
         }),
     )))
@@ -1174,14 +1368,30 @@ mod tests {
         let now = Instant::now();
         let key = [bucket(RouteClass::Login, "a")];
         for left in (0..5).rev() {
-            let decision = limiter.check(&key, now);
+            let (decision, _) = limiter.check(&key, now);
             assert!(decision.allowed);
             assert_eq!(decision.remaining, left);
         }
-        let refused = limiter.check(&key, now);
+        let (refused, _) = limiter.check(&key, now);
         assert!(!refused.allowed);
         assert_eq!(refused.reset_after, Duration::from_secs(12));
-        assert!(limiter.check(&key, now + Duration::from_secs(12)).allowed);
+        assert!(limiter.check(&key, now + Duration::from_secs(12)).0.allowed);
+    }
+
+    #[test]
+    fn late_refund_keeps_newer_charges() {
+        let limiter = RateLimiter::default();
+        let now = Instant::now();
+        let key = [bucket(RouteClass::Refresh, "a")];
+        let (_, slow) = limiter.check(&key, now);
+        let later = now + Duration::from_secs(3);
+        limiter.check(&key, later);
+        limiter.refund(&slow);
+        assert_eq!(limiter.lock().buckets[&key[0]].tat, later + key[0].interval());
+
+        let (_, quick) = limiter.check(&key, later);
+        limiter.refund(&quick);
+        assert_eq!(limiter.lock().buckets[&key[0]].tat, later + key[0].interval());
     }
 
     #[test]
@@ -1191,7 +1401,7 @@ mod tests {
         for n in 0..MAX_BUCKETS + 10 {
             limiter.check(&[bucket(RouteClass::Login, &n.to_string())], now);
         }
-        assert!(limiter.lock().len() <= MAX_BUCKETS);
+        assert!(limiter.lock().buckets.len() <= MAX_BUCKETS);
     }
 
     #[test]
@@ -1211,7 +1421,6 @@ mod tests {
             ("/auth/password_resets", RouteClass::ResetRequest),
             ("/auth/password_resets/complete", RouteClass::ResetComplete),
             ("/carts/{id}/discount_codes", RouteClass::DiscountCode),
-            ("/api/v1/webhooks/{endpoint}", RouteClass::Webhook),
         ] {
             assert_eq!(class(Surface::Store, "POST", path), Some(expected));
         }
@@ -1219,16 +1428,32 @@ mod tests {
         assert_eq!(class(Surface::Admin, "POST", "/auth/logout"), None);
     }
 
+    fn address(ip: &str, forwarded: &str, proxies: &[&str]) -> IpAddr {
+        let mut req = Request::new(axum::body::Body::empty());
+        let socket = std::net::SocketAddr::new(ip.parse().unwrap(), 1);
+        req.extensions_mut().insert(axum::extract::ConnectInfo(socket));
+        req.headers_mut().insert("x-forwarded-for", forwarded.parse().unwrap());
+        let proxies: Vec<TrustedProxy> = proxies.iter().map(|p| p.parse().unwrap()).collect();
+        client_address(&req, &proxies)
+    }
+
     #[test]
     fn ipv6_clients_share_a_prefix() {
-        let address = |ip: &str| {
-            let mut req = Request::new(axum::body::Body::empty());
-            let socket = std::net::SocketAddr::new(ip.parse().unwrap(), 1);
-            req.extensions_mut().insert(axum::extract::ConnectInfo(socket));
-            client_address(&req)
-        };
+        let address = |ip| address(ip, "", &[]);
         assert_eq!(address("2001:db8::1"), address("2001:db8::ffff"));
         assert_ne!(address("2001:db8::1"), address("2001:db8:0:1::1"));
         assert_eq!(address("::ffff:192.0.2.1"), address("192.0.2.1"));
+    }
+
+    #[test]
+    fn only_trusted_proxies_forward_clients() {
+        let ip = |raw: &str| raw.parse::<IpAddr>().unwrap();
+        let chain = "203.0.113.9, 198.51.100.7, 10.0.0.2";
+        assert_eq!(address("10.0.0.1", chain, &[]), ip("10.0.0.1"));
+        assert_eq!(address("10.0.0.1", chain, &["10.0.0.0/8"]), ip("198.51.100.7"));
+        assert_eq!(address("10.0.0.1", "junk", &["10.0.0.1"]), ip("10.0.0.1"));
+        assert_eq!(address("fd00::1", "198.51.100.7", &["fd00::/8"]), ip("198.51.100.7"));
+        assert!("10.0.0.0/33".parse::<TrustedProxy>().is_err());
+        assert!("proxy".parse::<TrustedProxy>().is_err());
     }
 }

@@ -493,8 +493,6 @@ pub struct Ports {
     pub search: Arc<dyn SearchPort>,
     pub file: Arc<dyn FilePort>,
     pub provider_binding: Arc<dyn ProviderBindingPort>,
-    /// Provider calls for domains that receive `&Ports`.
-    pub plugins: Arc<crate::Plugins>,
 }
 
 impl Ports {
@@ -516,7 +514,6 @@ impl Ports {
             search: Arc::new(Unimplemented),
             file: Arc::new(Unimplemented),
             provider_binding: Arc::new(Unimplemented),
-            plugins: Arc::new(crate::Plugins::new(Arc::new(crate::EmptyPluginHost))),
         }
     }
 }

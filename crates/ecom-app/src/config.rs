@@ -54,6 +54,40 @@ pub struct ServerConfig {
     pub bind: String,
     #[serde(default)]
     pub public_url: Option<String>,
+    #[serde(default, deserialize_with = "string_list")]
+    pub trusted_proxies: Vec<String>,
+}
+
+/// Accepts a TOML list or a comma-separated environment string.
+fn string_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(raw) => Ok(raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        other => serde_json::from_value(other)
+            .map_err(|_| D::Error::custom("expected a list of strings")),
+    }
+}
+
+pub(crate) fn trusted_proxies(
+    server: &ServerConfig,
+) -> Result<Vec<ecom_api::TrustedProxy>, figment::Error> {
+    server
+        .trusted_proxies
+        .iter()
+        .map(|raw| {
+            raw.parse().map_err(|()| {
+                figment::Error::from(
+                    "invalid configuration at server.trusted_proxies: expected IP addresses or CIDR ranges",
+                )
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -190,6 +224,7 @@ impl Default for Config {
             server: ServerConfig {
                 bind: "0.0.0.0:8080".into(),
                 public_url: None,
+                trusted_proxies: Vec::new(),
             },
             database: DatabaseConfig::default(),
             auth: AuthConfig::default(),
@@ -210,6 +245,7 @@ pub fn load_config() -> Result<Config, figment::Error> {
             .merge(Env::prefixed("ECOM_").split("__")),
     )?;
     validate_mode(&config.mode)?;
+    trusted_proxies(&config.server)?;
     if config.mode == "production" && config.plugins.dev_http_overrides {
         return Err(figment::Error::from(
             "invalid configuration at plugins.dev_http_overrides: refused in production",
@@ -287,6 +323,22 @@ mod tests {
         assert!(!env.contains("hunter2secret") && env.contains("at secrets"), "{env}");
         let mode = validate_mode("hunter2secret").unwrap_err().to_string();
         assert!(!mode.contains("hunter2secret"));
+    }
+
+    #[test]
+    fn trusted_proxies_accept_lists_and_strings() {
+        assert!(Config::default().server.trusted_proxies.is_empty());
+        let listed = extract(Figment::from(Toml::string(
+            "[server]\ntrusted_proxies = [\"10.0.0.0/8\", \"::1\"]\n",
+        )));
+        assert_eq!(trusted_proxies(&listed.server).unwrap().len(), 2);
+        let joined = extract(Figment::from(Serialized::default(
+            "server.trusted_proxies",
+            "10.0.0.0/8, 192.0.2.1",
+        )));
+        assert_eq!(trusted_proxies(&joined.server).unwrap().len(), 2);
+        let bad = extract(Figment::from(Serialized::default("server.trusted_proxies", "nope")));
+        assert!(trusted_proxies(&bad.server).is_err());
     }
 
     #[test]

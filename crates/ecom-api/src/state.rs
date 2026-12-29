@@ -16,6 +16,7 @@ pub struct AppState {
 pub struct ServerSettings {
     pub public_url: String,
     pub development: bool,
+    pub trusted_proxies: Vec<crate::middleware::TrustedProxy>,
     /// The first key encrypts; the rest only decrypt during rotation.
     pub secret_keys: Vec<[u8; 32]>,
     pub signing_key: [u8; 32],
@@ -35,6 +36,7 @@ impl ServerSettings {
         Self {
             public_url: String::new(),
             development: false,
+            trusted_proxies: Vec::new(),
             secrets: ecom_kernel::SecretBox::new(secret_keys.clone()).expect("derived secret key"),
             secret_keys,
             signing_key: derive("ecom:signing-key"),

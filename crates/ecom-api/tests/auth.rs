@@ -275,3 +275,101 @@ async fn login_rate_limit_returns_429() {
     let same_email = login_from(app, [192, 0, 2, 2], " Staff@Example.com ", Some("correct-horse")).await;
     assert_eq!(same_email.status(), 429);
 }
+
+async fn publishable(fixture: &Fixture, server_side: bool) -> String {
+    ecom_identity::api_keys::create_publishable(
+        &fixture.db,
+        &fixture.keys,
+        fixture.store_id,
+        "storefront",
+        None,
+        server_side,
+    )
+    .await
+    .expect("publishable key")
+    .plaintext_token
+}
+
+async fn store_post(app: &axum::Router, path: &str, ip: [u8; 4], headers: &[(&str, &str)], body: &str) -> (u16, serde_json::Value) {
+    let mut builder = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/store{path}"))
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(axum::body::Body::from(body.to_string())).unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((ip, 4000))));
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+async fn repeated_email_key_keeps_the_account_limit() {
+    let fixture = seeded().await;
+    let key = publishable(&fixture, false).await;
+    let body = r#"{"email":"decoy@example.com","email":"victim@example.com"}"#;
+    for n in 0..5 {
+        let (status, out) = store_post(&fixture.app, "/auth/login", [192, 0, 2, n], &[("x-ecom-api-key", &key)], body).await;
+        assert_eq!(status, 422, "{out}");
+    }
+    let (status, out) = store_post(&fixture.app, "/auth/login", [192, 0, 2, 9], &[("x-ecom-api-key", &key)], body).await;
+    assert_eq!(status, 429, "{out}");
+}
+
+#[tokio::test]
+async fn server_side_keys_forward_buyer_addresses() {
+    let fixture = seeded().await;
+    let app = &fixture.app;
+    let server = publishable(&fixture, true).await;
+    let browser = publishable(&fixture, false).await;
+    let register = async |key: &str, buyer: &str| {
+        store_post(app, "/auth/register", [192, 0, 2, 1], &[("x-ecom-api-key", key), ("x-ecom-buyer-ip", buyer)], "{}").await
+    };
+
+    let (status, out) = register(&server, "not-an-ip").await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"], "invalid_buyer_ip");
+
+    for _ in 0..3 {
+        assert_eq!(register(&browser, "not-an-ip").await.0, 422);
+    }
+    assert_eq!(register(&browser, "198.51.100.1").await.0, 429);
+
+    for n in 0..60 {
+        let (status, out) = register(&server, &format!("198.51.100.{n}")).await;
+        assert_eq!(status, 422, "{n}: {out}");
+    }
+    // The ceiling refills once a second while these requests run.
+    let mut status = 0;
+    for n in 0..60 {
+        status = register(&server, &format!("203.0.113.{n}")).await.0;
+        if status == 429 {
+            break;
+        }
+    }
+    assert_eq!(status, 429);
+}
+
+#[tokio::test]
+async fn webhook_limit_is_per_endpoint() {
+    let fixture = seeded().await;
+    let state = AppState::foundation(fixture.db.clone(), fixture.keys.clone());
+    let endpoint = Uuid::now_v7();
+    for _ in 0..600 {
+        assert!(ecom_api::limit_webhook(&state, fixture.store_id, endpoint).is_ok());
+    }
+    let mut refused = None;
+    for _ in 0..100 {
+        if let Err(response) = ecom_api::limit_webhook(&state, fixture.store_id, endpoint) {
+            refused = Some(response);
+            break;
+        }
+    }
+    assert_eq!(refused.expect("endpoint limit").status(), 429);
+    assert!(ecom_api::limit_webhook(&state, fixture.store_id, Uuid::now_v7()).is_ok());
+}

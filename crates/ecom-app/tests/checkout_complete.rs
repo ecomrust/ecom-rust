@@ -128,7 +128,6 @@ async fn build_shop(
         Arc::new(host.plugins())
     };
     let mut ports = ecom_api::commerce_ports(db.clone(), plugins.clone());
-    assert!(Arc::ptr_eq(&ports.plugins, &plugins));
     ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files));
     let kernel = Kernel::with_ports(db.clone(), plugins, ports.clone());
     let app = build_router(AppState::new(db.clone(), keys, kernel));

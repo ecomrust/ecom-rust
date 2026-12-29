@@ -44,7 +44,7 @@ async fn build_shop(email: &str, store: &str, live_host: bool) -> Shop {
     let state = if live_host {
         let plugins = ecom_test_support::fixture_plugins(&db).await;
         let state = AppState::commerce_with_plugins(db.clone(), keys, files, plugins.clone());
-        assert!(std::sync::Arc::ptr_eq(&state.kernel.ports.plugins, &plugins));
+        assert!(std::sync::Arc::ptr_eq(&state.kernel.plugins, &plugins));
         state
     } else {
         AppState::commerce(db.clone(), keys, files)

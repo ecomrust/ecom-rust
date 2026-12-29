@@ -113,6 +113,7 @@ pub fn resolve_secrets(config: &Config, dir: &Path) -> Result<ResolvedSecrets, S
     let settings = ServerSettings {
         public_url,
         development,
+        trusted_proxies: crate::config::trusted_proxies(&config.server).map_err(|e| e.to_string())?,
         secret_keys,
         signing_key: decode_key("secrets.signing_key", signing_key)?,
         secrets,
