@@ -3,12 +3,8 @@
 mod sql;
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-
-/// Set after the claim commit and before the provider call. Tests read this during invoke.
-pub static CLAIM_COMMITTED_BEFORE_INVOKE: AtomicBool = AtomicBool::new(false);
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{
@@ -28,12 +24,13 @@ pub fn name() -> &'static str {
 
 #[derive(Clone)]
 pub struct Payments {
+    db: Db,
     plugins: Arc<Plugins>,
 }
 
 impl Payments {
-    pub fn new(_db: Db, plugins: Arc<Plugins>) -> Self {
-        Self { plugins }
+    pub fn new(db: Db, plugins: Arc<Plugins>) -> Self {
+        Self { db, plugins }
     }
 }
 
@@ -490,34 +487,8 @@ async fn line_stats(tx: &Tx, owner: Uuid) -> Result<(i32, i32, Option<Uuid>), Wo
     Ok((lines as i32, qty as i32, cart_id))
 }
 
-async fn commit_conn(tx: &Tx) -> Result<(), WorkflowError> {
-    tx.conn()
-        .execute_unprepared("COMMIT")
-        .await
-        .map_err(db_err)?;
-    Ok(())
-}
-
-async fn reopen_tenant(tx: &Tx) -> Result<(), WorkflowError> {
-    let begin = match tx.dialect() {
-        Dialect::Postgres => "BEGIN",
-        Dialect::Sqlite => "BEGIN IMMEDIATE",
-    };
-    tx.conn().execute_unprepared(begin).await.map_err(db_err)?;
-    if tx.dialect() == Dialect::Postgres {
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                "SELECT set_config('app.store_id', $1, true), set_config('app.actor', $2, true)",
-                [
-                    tx.store_id().to_string().into(),
-                    tx.ctx().actor().to_string().into(),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-    }
-    Ok(())
+fn internal(err: ecom_db::DbError) -> WorkflowError {
+    WorkflowError::new("internal_error", err.to_string())
 }
 
 /// A claim still processing after ten minutes was likely abandoned by a crash.
@@ -547,47 +518,39 @@ async fn expire_claim(tx: &Tx, payment_id: Uuid) -> Result<bool, WorkflowError> 
         ))
         .await
         .map_err(db_err)?;
-    if expired.rows_affected() == 0 {
-        return Ok(false);
-    }
-    // The caller rolls back its handle, so the expired claim commits here.
-    commit_conn(tx).await?;
-    Ok(true)
+    Ok(expired.rows_affected() > 0)
 }
 
 impl Payments {
     async fn process_owner(
         &self,
-        tx: &mut Tx,
+        ctx: &TenantContext,
         owner: Uuid,
     ) -> Result<PaymentOutcome, WorkflowError> {
-        let payments = load_owner_payments(tx, owner).await?;
-        let (lines, qty, cart_id) = line_stats(tx, owner).await?;
+        let tx = self.db.begin(ctx).await.map_err(internal)?;
+        let payments = load_owner_payments(&tx, owner).await?;
+        let (lines, qty, cart_id) = line_stats(&tx, owner).await?;
         if payments.is_empty() {
             return Err(WorkflowError::new("no_payment_found", "no payment found"));
         }
-        let mut pending = false;
-        let mut committed = false;
-        for payment in payments {
-            if committed && (payment.status == "processing" || payment.status == "checkout") {
-                reopen_tenant(tx).await?;
-                committed = false;
-            }
-            if payment.status == "pending" {
-                pending = true;
-                continue;
-            }
-            if payment.status == "completed" {
-                continue;
-            }
+        for payment in &payments {
             if payment.status == "processing" {
                 // The caller waits outside any transaction for a claim that is still running.
                 let outcome_unknown =
-                    payment.outcome_unknown || expire_claim(tx, payment.id).await?;
+                    payment.outcome_unknown || expire_claim(&tx, payment.id).await?;
+                tx.commit().await.map_err(internal)?;
                 return Ok(PaymentOutcome {
                     status: "processing".into(),
                     outcome_unknown,
                 });
+            }
+        }
+        tx.commit().await.map_err(internal)?;
+        let mut pending = false;
+        for payment in payments {
+            if payment.status == "pending" {
+                pending = true;
+                continue;
             }
             if payment.status == "failed" {
                 return Err(WorkflowError::new("payment_failed", "payment failed"));
@@ -595,7 +558,9 @@ impl Payments {
             if payment.status != "checkout" {
                 continue;
             }
-            let outcome = self.process_one(tx, &payment, lines, qty, cart_id).await?;
+            let outcome = self
+                .process_one(ctx, owner, &payment, lines, qty, cart_id)
+                .await?;
             if outcome.outcome_unknown || outcome.status == "processing" {
                 return Ok(outcome);
             }
@@ -605,7 +570,6 @@ impl Payments {
             if outcome.status == "pending" {
                 pending = true;
             }
-            committed = true;
         }
         Ok(PaymentOutcome {
             status: if pending {
@@ -619,7 +583,8 @@ impl Payments {
 
     async fn process_one(
         &self,
-        tx: &mut Tx,
+        ctx: &TenantContext,
+        owner: Uuid,
         payment: &Claim,
         lines: i32,
         qty: i32,
@@ -631,46 +596,53 @@ impl Payments {
         } else {
             "authorize"
         };
-        // Claim commits before the provider call so a crash cannot hide an in-flight payment.
+        // Claim commits and releases its connection before the provider call,
+        // so a crash cannot hide an in-flight payment and the pool stays free.
+        let tx = self.db.begin(ctx).await.map_err(internal)?;
         let claim = match tx.dialect() {
             Dialect::Postgres => {
                 "UPDATE payments SET status = 'processing', operation = $1, operation_id = $2::uuid, \
                  operation_started_at = now(), operation_sent_at = now(), previous_status = status, \
                  attempt = attempt + 1, outcome_unknown = FALSE, updated_at = now() \
-                 WHERE store_id = $3::uuid AND id = $4::uuid AND status = 'checkout'"
+                 WHERE store_id = $3::uuid AND id = $4::uuid AND (order_id = $5::uuid OR cart_id = $5::uuid) AND status = 'checkout'"
             }
             Dialect::Sqlite => {
                 "UPDATE payments SET status = 'processing', operation = ?, operation_id = ?, \
                  operation_started_at = datetime('now'), operation_sent_at = datetime('now'), previous_status = status, \
                  attempt = attempt + 1, outcome_unknown = 0, updated_at = datetime('now') \
-                 WHERE store_id = ? AND id = ? AND status = 'checkout'"
+                 WHERE store_id = ? AND id = ? AND (order_id = ? OR cart_id = ?) AND status = 'checkout'"
             }
         };
+        let mut values = vec![
+            operation.into(),
+            uuid_val(tx.dialect(), operation_id),
+            uuid_val(tx.dialect(), tx.store_id()),
+            uuid_val(tx.dialect(), payment.id),
+            uuid_val(tx.dialect(), owner),
+        ];
+        if tx.dialect() == Dialect::Sqlite {
+            values.push(uuid_val(tx.dialect(), owner));
+        }
         let claimed = tx
             .conn()
             .execute_raw(Statement::from_sql_and_values(
                 backend(tx.dialect()),
                 claim,
-                [
-                    operation.into(),
-                    uuid_val(tx.dialect(), operation_id),
-                    uuid_val(tx.dialect(), tx.store_id()),
-                    uuid_val(tx.dialect(), payment.id),
-                ],
+                values,
             ))
             .await
             .map_err(db_err)?;
         if claimed.rows_affected() == 0 {
+            let _ = tx.rollback().await;
             return Ok(PaymentOutcome {
                 status: "processing".into(),
                 outcome_unknown: false,
             });
         }
-        commit_conn(tx).await?;
-        CLAIM_COMMITTED_BEFORE_INVOKE.store(true, Ordering::SeqCst);
+        tx.commit().await.map_err(internal)?;
 
         let input = serde_json::json!({
-            "store_id": tx.store_id().to_string(),
+            "store_id": ctx.store_id().to_string(),
             "payment_id": payment.id.to_string(),
             "amount": payment.amount,
             "currency": payment.currency,
@@ -713,7 +685,7 @@ impl Payments {
             }
             Err(_) => ("processing", true, None),
         };
-        reopen_tenant(tx).await?;
+        let tx = self.db.begin(ctx).await.map_err(internal)?;
         let timing = if record_timing { Some(elapsed) } else { None };
         let update = match tx.dialect() {
             Dialect::Postgres => {
@@ -744,7 +716,7 @@ impl Payments {
             .await
             .map_err(db_err)?;
         let _ = reference;
-        commit_conn(tx).await?;
+        tx.commit().await.map_err(internal)?;
         Ok(PaymentOutcome {
             status: status.into(),
             outcome_unknown: unknown,
@@ -754,10 +726,12 @@ impl Payments {
 
 #[async_trait::async_trait]
 impl PaymentPort for Payments {
-    async fn process(&self, tx: &mut Tx, owner: Uuid) -> Result<PaymentOutcome, WorkflowError> {
-        // The port still receives a Tx for store context. Claim and outcome use this handle's
-        // tenant and commit on their own connections so the provider call stays outside a transaction.
-        self.process_owner(tx, owner).await
+    async fn process(
+        &self,
+        ctx: &TenantContext,
+        owner: Uuid,
+    ) -> Result<PaymentOutcome, WorkflowError> {
+        self.process_owner(ctx, owner).await
     }
 
     async fn available_methods(

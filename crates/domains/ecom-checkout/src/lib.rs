@@ -1275,17 +1275,10 @@ pub async fn complete(
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
 
-    // Payment stays outside the prepare transaction. Process commits the claim on this handle
-    // before the provider call, then reopens it to record the outcome.
+    // Payments owns the claim and outcome transactions and holds none during the provider call.
     let mut backoff = Duration::from_millis(50);
     let outcome = loop {
-        let mut pay_tx = db
-            .begin(ctx)
-            .await
-            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-        let result = ports.payment.process(&mut pay_tx, draft.order_id).await;
-        let _ = pay_tx.rollback().await;
-        let outcome = result?;
+        let outcome = ports.payment.process(ctx, draft.order_id).await?;
         if outcome.status != "processing" || outcome.outcome_unknown {
             break outcome;
         }

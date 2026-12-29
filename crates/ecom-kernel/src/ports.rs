@@ -332,7 +332,12 @@ pub trait OrderPort: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait PaymentPort: Send + Sync {
-    async fn process(&self, tx: &mut Tx, owner: Uuid) -> Result<PaymentOutcome, WorkflowError>;
+    /// Process owns its transactions, so callers hold none while the provider runs.
+    async fn process(
+        &self,
+        ctx: &TenantContext,
+        owner: Uuid,
+    ) -> Result<PaymentOutcome, WorkflowError>;
     async fn available_methods(
         &self,
         tenant: &TenantContext,
@@ -639,7 +644,11 @@ impl OrderPort for Unimplemented {
 
 #[async_trait::async_trait]
 impl PaymentPort for Unimplemented {
-    async fn process(&self, _tx: &mut Tx, _owner: Uuid) -> Result<PaymentOutcome, WorkflowError> {
+    async fn process(
+        &self,
+        _ctx: &TenantContext,
+        _owner: Uuid,
+    ) -> Result<PaymentOutcome, WorkflowError> {
         Err(missing("PaymentPort"))
     }
     async fn available_methods(

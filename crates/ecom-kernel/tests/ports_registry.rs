@@ -26,6 +26,13 @@ async fn kernel_holds_unimplemented_ports_and_marketplace_ports_stay_none() {
         .expect_err("store port starts unimplemented");
     assert_eq!(err.code, "port_unimplemented");
     tx.commit().await.expect("commit");
+    let err = kernel
+        .ports
+        .payment
+        .process(&ctx, Uuid::now_v7())
+        .await
+        .expect_err("payment port starts unimplemented");
+    assert_eq!(err.code, "port_unimplemented");
 }
 
 #[test]

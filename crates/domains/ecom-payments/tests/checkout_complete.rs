@@ -8,7 +8,25 @@ use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
 
 struct ClaimProbe {
+    db: Db,
+    ctx: TenantContext,
     saw_processing: std::sync::Mutex<bool>,
+    pool_idle: std::sync::Mutex<bool>,
+}
+
+fn checked_out(db: &Db) -> usize {
+    let pool = db.pool();
+    let (size, idle) = match pool.dialect() {
+        ecom_db::Dialect::Postgres => {
+            let p = pool.conn().get_postgres_connection_pool();
+            (p.size(), p.num_idle())
+        }
+        ecom_db::Dialect::Sqlite => {
+            let p = pool.conn().get_sqlite_connection_pool();
+            (p.size(), p.num_idle())
+        }
+    };
+    size as usize - idle
 }
 
 #[async_trait::async_trait]
@@ -23,10 +41,42 @@ impl PluginHost for ClaimProbe {
         _operation: &str,
         _input: &str,
     ) -> Result<String, ecom_kernel::PluginInvokeError> {
-        // SQLite test pools hold one connection, so the probe reads the claim flag
-        // set after the claim commit rather than opening a second transaction.
-        *self.saw_processing.lock().expect("lock") =
-            ecom_payments::CLAIM_COMMITTED_BEFORE_INVOKE.load(std::sync::atomic::Ordering::SeqCst);
+        // sqlx returns a released connection on a spawned task, so give it a moment.
+        let mut idle = false;
+        for _ in 0..100 {
+            if checked_out(&self.db) == 0 {
+                idle = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        *self.pool_idle.lock().expect("lock") = idle;
+        let tx = tokio::time::timeout(std::time::Duration::from_secs(5), self.db.begin(&self.ctx))
+            .await
+            .expect("pool is free during the provider call")
+            .expect("begin");
+        let (backend, sql) = match tx.dialect() {
+            ecom_db::Dialect::Postgres => (
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT status FROM payments WHERE store_id = $1::uuid AND operation_sent_at IS NOT NULL",
+            ),
+            ecom_db::Dialect::Sqlite => (
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT status FROM payments WHERE store_id = ? AND operation_sent_at IS NOT NULL",
+            ),
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [uuid_val(&tx, tx.store_id())],
+            ))
+            .await
+            .expect("claim");
+        let status = row.map(|row| row.try_get::<String>("", "status").expect("status"));
+        tx.commit().await.expect("commit");
+        *self.saw_processing.lock().expect("lock") = status.as_deref() == Some("processing");
         Ok(r#"{"outcome":"succeeded","reference":"offline-test"}"#.into())
     }
 }
@@ -84,42 +134,41 @@ async fn cart_payment(email: &str) -> (TestDb, Db, TenantContext, Uuid) {
 async fn declined_payment_stays_failed() {
     let (_test_db, db, ctx, cart_id) = cart_payment("decline@example.com").await;
     let payments = Payments::new(db.clone(), Arc::new(Plugins::new(Arc::new(DeclineProbe))));
-    let mut pay_tx = db.begin(&ctx).await.expect("begin");
-    let err = ecom_kernel::ports::PaymentPort::process(&payments, &mut pay_tx, cart_id)
+    let err = ecom_kernel::ports::PaymentPort::process(&payments, &ctx, cart_id)
         .await
         .expect_err("decline");
-    let _ = pay_tx.rollback().await;
     assert_eq!(err.code, "payment_failed");
 
     // A later process of the declined payment does not charge again.
     let probe = Arc::new(ClaimProbe {
+        db: db.clone(),
+        ctx: ctx.clone(),
         saw_processing: std::sync::Mutex::new(false),
+        pool_idle: std::sync::Mutex::new(false),
     });
     let payments = Payments::new(db.clone(), Arc::new(Plugins::new(probe.clone())));
-    ecom_payments::CLAIM_COMMITTED_BEFORE_INVOKE.store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut pay_tx = db.begin(&ctx).await.expect("begin");
-    let err = ecom_kernel::ports::PaymentPort::process(&payments, &mut pay_tx, cart_id)
+    let err = ecom_kernel::ports::PaymentPort::process(&payments, &ctx, cart_id)
         .await
         .expect_err("still declined");
-    let _ = pay_tx.rollback().await;
     assert_eq!(err.code, "payment_failed");
-    assert!(!*probe.saw_processing.lock().expect("lock"));
+    assert!(!*probe.pool_idle.lock().expect("lock"));
 }
 
 #[tokio::test]
 async fn claim_is_committed_before_provider_invoke() {
     let (_test_db, db, ctx, cart_id) = cart_payment("claim@example.com").await;
-    ecom_payments::CLAIM_COMMITTED_BEFORE_INVOKE.store(false, std::sync::atomic::Ordering::SeqCst);
     let probe = Arc::new(ClaimProbe {
+        db: db.clone(),
+        ctx: ctx.clone(),
         saw_processing: std::sync::Mutex::new(false),
+        pool_idle: std::sync::Mutex::new(false),
     });
     let payments = Payments::new(db.clone(), Arc::new(Plugins::new(probe.clone())));
-    let mut pay_tx = db.begin(&ctx).await.expect("begin");
-    let outcome = ecom_kernel::ports::PaymentPort::process(&payments, &mut pay_tx, cart_id)
+    let outcome = ecom_kernel::ports::PaymentPort::process(&payments, &ctx, cart_id)
         .await
         .expect("process");
-    let _ = pay_tx.rollback().await;
     assert_eq!(outcome.status, "pending");
+    assert!(*probe.pool_idle.lock().expect("lock"));
     assert!(*probe.saw_processing.lock().expect("lock"));
 }
 
