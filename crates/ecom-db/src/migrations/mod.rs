@@ -29,6 +29,7 @@ mod m20261229_000076_webhooks;
 mod m20261229_000077_delivery_recovery;
 mod m20261229_000078_delivery_parking;
 mod m20261229_000080_customer_tokens;
+mod m20261229_000081_customer_accounts;
 
 use sea_orm_migration::prelude::*;
 
@@ -69,6 +70,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000077_delivery_recovery::Migration),
             Box::new(m20261229_000078_delivery_parking::Migration),
             Box::new(m20261229_000080_customer_tokens::Migration),
+            Box::new(m20261229_000081_customer_accounts::Migration),
         ]
     }
 }

@@ -1,3 +1,4 @@
+pub mod account;
 pub mod auth;
 pub mod sessions;
 
@@ -544,7 +545,16 @@ pub async fn cart_update(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let cart = ecom_checkout::update(&mut tx, &state.kernel.ports, cart_id, parse_update(&body)?)
+    let mut patch = parse_update(&body)?;
+    if let Some(saved) = body.get("shipping_address_id").filter(|v| !v.is_null()) {
+        let saved = saved
+            .as_str()
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .ok_or_else(|| ApiError::validation().with_field("shipping_address_id", "is not an id"))?;
+        let customer = auth.customer_id.ok_or_else(ApiError::authentication_required)?;
+        patch.saved_shipping_address = Some((customer, saved));
+    }
+    let cart = ecom_checkout::update(&mut tx, &state.kernel.ports, cart_id, patch)
         .await
         .map_err(ApiError::from_workflow)?;
     edited_cart(&state, &ctx, tx, cart, true).await
@@ -850,6 +860,7 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
     Ok(ecom_checkout::UpdateCart {
         email,
         shipping_address,
+        saved_shipping_address: None,
         delivery_method_id,
     })
 }

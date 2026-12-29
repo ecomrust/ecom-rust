@@ -242,6 +242,21 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             }
         });
     }
+    let ports = kernel.ports.clone();
+    jobs.subscribe("customers.refresh_metrics", &[ORDER_PLACED, ORDER_CANCELED], move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let order = id(&ctx.payload["order_id"])?;
+            let mut tx = ctx.db.begin(ctx.tenant()?).await?;
+            ports
+                .customer
+                .refresh_metrics(&mut tx, &*ports.order, order)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+            tx.commit().await?;
+            Ok(())
+        }
+    });
     use ecom_platform::{email, retry, webhooks};
     let mailer = kernel.ports.email.clone();
     jobs.handle(email::RETRY, move |ctx| {

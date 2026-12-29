@@ -76,6 +76,8 @@ pub use ecom_kernel::ports::dto::LineBody;
 pub struct UpdateCart {
     pub email: Option<String>,
     pub shipping_address: Option<AddressInput>,
+    /// A saved address and the signed-in customer choosing it.
+    pub saved_shipping_address: Option<(Uuid, Uuid)>,
     pub delivery_method_id: Option<Uuid>,
 }
 
@@ -327,8 +329,21 @@ pub async fn update(
             .await
             .map_err(db_err)?;
     }
-    if let Some(address) = patch.shipping_address {
-        let address_id = save_address(tx, &address).await?;
+    let address_id = match (patch.shipping_address, patch.saved_shipping_address) {
+        (Some(_), Some(_)) => {
+            return Err(WorkflowError::invalid("shipping_address_id", "cannot be sent with shipping_address"));
+        }
+        (Some(address), None) => Some(save_address(tx, &address).await?),
+        (None, Some((customer, saved))) => {
+            let owner = load_access(tx, cart_id).await?.and_then(|c| c.customer_id);
+            if owner != Some(customer) {
+                return Err(WorkflowError::new("not_found", "address was not found"));
+            }
+            Some(ports.customer.snapshot_address(tx, customer, saved).await?)
+        }
+        (None, None) => None,
+    };
+    if let Some(address_id) = address_id {
         let sql = match tx.dialect() {
             Dialect::Postgres => {
                 "UPDATE carts SET ship_address_id = $1::uuid, updated_at = now() WHERE store_id = $2::uuid AND id = $3::uuid"

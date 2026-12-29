@@ -22,6 +22,7 @@ pub enum Arg {
     Int(Option<i32>),
     Json(String),
     Bytes(Vec<u8>),
+    Money(rust_decimal::Decimal),
     /// Unix seconds.
     Time(Option<i64>),
 }
@@ -49,6 +50,7 @@ from_arg! {
     &serde_json::Value => v => Arg::Json(v.to_string()),
     Vec<u8> => v => Arg::Bytes(v),
     i64 => v => Arg::Time(Some(v)),
+    rust_decimal::Decimal => v => Arg::Money(v),
 }
 
 /// PostgreSQL-style SQL where `$1` is the store id and `$2..` are `args`.
@@ -72,6 +74,7 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Statement {
             (Dialect::Sqlite, _) => text.push_str(&format!("?{n}")),
             (Dialect::Postgres, Arg::Time(_)) => text.push_str(&format!("to_timestamp(${n}::bigint)")),
             (Dialect::Postgres, Arg::Id(_)) => text.push_str(&format!("${n}::uuid")),
+            (Dialect::Postgres, Arg::Money(_)) => text.push_str(&format!("CAST(${n} AS numeric)")),
             (Dialect::Postgres, Arg::Json(_)) => text.push_str(&format!("${n}::jsonb")),
             (Dialect::Postgres, _) => text.push_str(&format!("${n}")),
         }
@@ -87,12 +90,16 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Statement {
             (_, Arg::Json(v)) => v.into(),
             (_, Arg::Bytes(v)) => v.into(),
             (_, Arg::Time(v)) => v.into(),
+            (Dialect::Postgres, Arg::Money(v)) => v.to_string().into(),
+            (Dialect::Sqlite, Arg::Money(v)) => ecom_db::DbDecimal::<4>::new(v)
+                .and_then(|d| d.sqlite_integer())
+                .expect("bounded money")
+                .into(),
         })
         .collect();
     Statement::from_sql_and_values(backend(dialect), text, values)
 }
 
-#[allow(dead_code)]
 pub async fn all(tx: &Tx, sql: &str, args: Vec<Arg>) -> Res<Vec<QueryResult>> {
     tx.conn().query_all_raw(statement(tx, sql, args)).await.map_err(internal)
 }
@@ -122,6 +129,10 @@ pub fn id(tx: &Tx, row: &QueryResult, col: &str) -> Res<Uuid> {
     opt_id(tx, row, col)?.ok_or_else(|| internal(format!("{col} is null")))
 }
 
+pub fn stamp(tx: &Tx, col: &str) -> String {
+    format!("{} AS {col}", ecom_db::dialect::rfc3339_expr(tx.dialect(), col))
+}
+
 /// Take the SQLite write lock before any read, so a writer never has to upgrade.
 pub async fn begin_write(tx: &Tx, table: &str) -> Res<()> {
     if tx.dialect() == Dialect::Sqlite {
@@ -134,5 +145,12 @@ pub fn backend(dialect: Dialect) -> sea_orm::DatabaseBackend {
     match dialect {
         Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
         Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
+    }
+}
+
+pub fn money(tx: &Tx, row: &QueryResult, col: &str) -> Res<rust_decimal::Decimal> {
+    match tx.dialect() {
+        Dialect::Postgres => get(row, col),
+        Dialect::Sqlite => Ok(ecom_db::DbDecimal::<4>::from_sqlite_integer(get(row, col)?).0),
     }
 }

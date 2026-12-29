@@ -382,6 +382,13 @@ impl ApiError {
                 "Code is already used",
             )
             .with_field("code", "is already used"),
+            "label_taken" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "label_taken", "Label is already used")
+                .with_field("label", "is already used"),
+            "customer_has_orders" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "customer_has_orders",
+                "Customer has orders",
+            ),
             "promotion_already_used" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "promotion_already_used",

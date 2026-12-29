@@ -264,6 +264,15 @@ pub mod dto {
         pub phone: Option<String>,
     }
 
+    /// A customer's completed orders. `total_spent` is a decimal string in the asked currency.
+    #[derive(Clone, Debug, Default)]
+    pub struct CustomerTotals {
+        pub orders_count: i32,
+        pub total_spent: String,
+        /// Unix seconds.
+        pub last_order_completed_at: Option<i64>,
+    }
+
     #[derive(Clone, Debug)]
     pub struct SearchRequest {
         pub query: String,
@@ -931,6 +940,19 @@ pub trait OrderPort: Send + Sync {
         Ok(())
     }
     async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError>;
+    /// The customer an order belongs to.
+    async fn customer_of(&self, tx: &Tx, id: Uuid) -> Result<Option<Uuid>, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
+    async fn has_customer_orders(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, customer);
+        Err(missing("OrderPort"))
+    }
+    async fn customer_totals(&self, tx: &Tx, customer: Uuid, currency: &str) -> Result<CustomerTotals, WorkflowError> {
+        let _ = (tx, customer, currency);
+        Err(missing("OrderPort"))
+    }
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
     /// Lock the order row, which every fulfillment write takes before stock levels.
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
@@ -1161,6 +1183,16 @@ pub trait CustomerPort: Send + Sync {
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<CustomerInfo, WorkflowError> {
         let _ = (tx, id);
         Err(missing("CustomerPort"))
+    }
+    /// Copy one of `customer`'s saved addresses into an ownerless snapshot.
+    async fn snapshot_address(&self, tx: &mut Tx, customer: Uuid, id: Uuid) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, customer, id);
+        Err(missing("CustomerPort"))
+    }
+    /// Recompute the order metrics of the customer who placed `order`.
+    async fn refresh_metrics(&self, tx: &mut Tx, orders: &dyn OrderPort, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, orders, order);
+        Ok(())
     }
 }
 

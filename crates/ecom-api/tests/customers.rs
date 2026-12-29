@@ -372,3 +372,114 @@ async fn guest_checkout_still_places() {
     assert_eq!(order["status"], "placed");
     assert!(shop.rows("SELECT id FROM customers WHERE store_id = $1").await.is_empty());
 }
+
+#[tokio::test]
+async fn address_crud_replay() {
+    let shop = Shop::new().await;
+    let ada = shop.register("ada@example.com").await;
+    let bob = shop.register("bob@example.com").await;
+    for path in ["/customers/me", "/customers/me/addresses", "/customers/me/orders"] {
+        assert_eq!(shop.store("GET", path, &[], Value::Null).await.0, 401, "{path}");
+    }
+    let (status, me) = shop.me(&ada, "GET", "/customers/me", Value::Null).await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!((&me["email"], &me["full_name"]), (&json!("ada@example.com"), &json!("Ada Lovelace")));
+    let (status, me) = shop.me(&ada, "PATCH", "/customers/me", json!({"phone": " 555 ", "last_name": null})).await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!((&me["phone"], &me["last_name"]), (&json!("555"), &Value::Null));
+    assert_eq!(shop.outbox("customer.updated").await.len(), 1);
+
+    let bearer = format!("Bearer {}", ada["access_token"].as_str().unwrap());
+    let keyed = [("authorization", bearer.as_str()), ("idempotency-key", "addr-1")];
+    let mut home = address();
+    home["label"] = json!("Home");
+    let first = shop.store("POST", "/customers/me/addresses", &keyed, home.clone()).await;
+    assert_eq!(first.0, 201, "{}", first.1);
+    assert_eq!(shop.store("POST", "/customers/me/addresses", &keyed, home.clone()).await, first);
+    let home_id = first.1["id"].as_str().unwrap().to_string();
+    assert_eq!((&first.1["is_default_billing"], &first.1["is_default_shipping"]), (&json!(true), &json!(true)));
+    assert_eq!(shop.me(&ada, "POST", "/customers/me/addresses", home.clone()).await.1["id"], json!(home_id));
+
+    let mut work = address();
+    work["label"] = json!("home");
+    work["address1"] = json!("2 Work");
+    let (status, out) = shop.me(&ada, "POST", "/customers/me/addresses", work.clone()).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("label_taken")));
+    work["label"] = json!("Work");
+    work["is_default_shipping"] = json!(true);
+    let (status, saved) = shop.me(&ada, "POST", "/customers/me/addresses", work).await;
+    assert_eq!(status, 201, "{saved}");
+    assert_eq!((&saved["is_default_billing"], &saved["is_default_shipping"]), (&json!(false), &json!(true)));
+    let work_path = format!("/customers/me/addresses/{}", saved["id"].as_str().unwrap());
+    let (status, out) = shop.me(&ada, "POST", "/customers/me/addresses", json!({"city": "Austin"})).await;
+    assert_eq!(status, 422, "{out}");
+
+    for method in ["GET", "PATCH", "DELETE"] {
+        assert_eq!(shop.me(&bob, method, &work_path, json!({})).await.0, 404, "{method}");
+    }
+
+    let (cart, token) = shop.cart("USD").await;
+    let choice = json!({"shipping_address_id": saved["id"]});
+    let headers = [("authorization", bearer.as_str()), ("x-ecom-cart-token", token.as_str())];
+    assert_eq!(shop.store("PATCH", &cart, &[("x-ecom-cart-token", &token)], choice.clone()).await.0, 401);
+    assert_eq!(shop.store("PATCH", &cart, &headers, choice.clone()).await.0, 404);
+    assert_eq!(shop.store("POST", &format!("{cart}/associate"), &headers, json!({})).await.0, 200);
+    let (status, out) = shop.me(&ada, "PATCH", &cart, choice.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["shipping_address"]["address1"], "2 Work");
+    assert_ne!(out["shipping_address"]["id"], saved["id"]);
+    let both = json!({"shipping_address_id": saved["id"], "shipping_address": address()});
+    assert_eq!(shop.me(&ada, "PATCH", &cart, both).await.0, 422);
+
+    let (status, out) = shop.me(&ada, "PATCH", &work_path, json!({"address1": "3 Work"})).await;
+    assert_eq!((status, &out["address1"]), (200, &json!("3 Work")));
+    let (_, out) = shop.me(&ada, "GET", &cart, Value::Null).await;
+    assert_eq!(out["shipping_address"]["address1"], "2 Work");
+
+    assert_eq!(shop.me(&ada, "DELETE", &work_path, Value::Null).await.0, 204);
+    assert_eq!(shop.me(&ada, "DELETE", &work_path, Value::Null).await.0, 404);
+    assert_eq!(shop.me(&ada, "PATCH", &cart, choice).await.0, 404);
+    let (_, list) = shop.me(&ada, "GET", "/customers/me/addresses", Value::Null).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["is_default_shipping"], true);
+    let (_, list) = shop.me(&bob, "GET", "/customers/me/addresses", Value::Null).await;
+    assert!(list["data"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn other_customer_order_is_404() {
+    let shop = Shop::in_country("JP").await;
+    let ada = shop.register("ada@example.com").await;
+    let bob = shop.register("bob@example.com").await;
+    let one = shop.place(Some(&ada), "JPY").await;
+    let two = shop.place(Some(&ada), "JPY").await;
+    let theirs = shop.place(Some(&bob), "JPY").await;
+
+    let (status, page) = shop.me(&ada, "GET", "/customers/me/orders?limit=1", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["data"][0]["id"], two["id"]);
+    assert_eq!(page["data"][0]["total"], "18");
+    assert_eq!(page["meta"]["has_more"], true);
+    let next = page["meta"]["next_cursor"].as_str().unwrap();
+    let (_, page) = shop.me(&ada, "GET", &format!("/customers/me/orders?limit=1&cursor={next}"), Value::Null).await;
+    assert_eq!(page["data"][0]["id"], one["id"]);
+    assert_eq!(page["meta"], json!({"next_cursor": null, "has_more": false}));
+
+    let mine = format!("/customers/me/orders/{}", one["id"].as_str().unwrap());
+    let (status, detail) = shop.me(&ada, "GET", &mine, Value::Null).await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(detail["items"].is_array() && detail["shipping_address"].is_object());
+    let other = format!("/customers/me/orders/{}", theirs["id"].as_str().unwrap());
+    assert_eq!(shop.me(&ada, "GET", &other, Value::Null).await.0, 404);
+    assert_eq!(shop.me(&ada, "GET", &format!("/orders/{}", theirs["id"].as_str().unwrap()), Value::Null).await.0, 404);
+
+    let ports = &shop.state.kernel.ports;
+    let order: Uuid = one["id"].as_str().unwrap().parse().unwrap();
+    let customer: Uuid = ada["customer_id"].as_str().unwrap().parse().unwrap();
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    ports.customer.refresh_metrics(&mut tx, &*ports.order, order).await.unwrap();
+    let c = ecom_customers::show(&tx, customer).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!((c.orders_count, c.total_spent.as_str(), c.currency.as_str()), (2, "36", "JPY"));
+    assert!(c.last_order_completed_at.is_some());
+}

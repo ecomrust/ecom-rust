@@ -388,23 +388,27 @@ pub async fn status_of(tx: &Tx, order_id: Uuid) -> Result<String, WorkflowError>
 
 /// Read orders; `only` narrows to one id and `drafts` lets draft rows through.
 async fn read_orders(tx: &Tx, only: Option<Uuid>, drafts: bool) -> Result<Vec<OrderBody>, WorkflowError> {
-    let dialect = tx.dialect();
-    let stamp = |col: &str| format!("{} AS {col}", ecom_db::dialect::rfc3339_expr(dialect, col));
     let filter = match (only.is_some(), drafts) {
         (true, false) => " AND id = $2 AND status <> 'draft'",
         (true, true) => " AND id = $2",
         (false, false) => " AND status <> 'draft'",
         (false, true) => "",
     };
+    select_orders(tx, &format!("{filter} ORDER BY created_at DESC, id DESC"), only.as_slice()).await
+}
+
+async fn select_orders(tx: &Tx, tail: &str, args: &[Uuid]) -> Result<Vec<OrderBody>, WorkflowError> {
+    let dialect = tx.dialect();
+    let stamp = |col: &str| format!("{} AS {col}", ecom_db::dialect::rfc3339_expr(dialect, col));
     let sql = format!(
         "SELECT id, number, status, payment_status, fulfillment_status, cart_id, email, currency, total, total_quantity, \
          item_total, delivery_total, discount_total, additional_tax_total, {}, {}, {} \
-         FROM orders WHERE store_id = $1{filter} ORDER BY created_at DESC, id DESC",
+         FROM orders WHERE store_id = $1{tail}",
         stamp("completed_at"),
         stamp("canceled_at"),
         stamp("created_at"),
     );
-    let ids: Vec<Uuid> = std::iter::once(tx.store_id()).chain(only).collect();
+    let ids: Vec<Uuid> = std::iter::once(tx.store_id()).chain(args.iter().copied()).collect();
     let rows = tx.conn().query_all_raw(ids_statement(dialect, &sql, &ids)).await.map_err(db_err)?;
     rows.iter()
         .map(|row| {
@@ -435,7 +439,7 @@ async fn read_orders(tx: &Tx, only: Option<Uuid>, drafts: bool) -> Result<Vec<Or
 
 fn ids_statement(dialect: Dialect, sql: &str, ids: &[Uuid]) -> Statement {
     let text = match dialect {
-        Dialect::Postgres => sql.replace("$1", "$1::uuid").replace("$2", "$2::uuid"),
+        Dialect::Postgres => sql.replace("$1", "$1::uuid").replace("$2", "$2::uuid").replace("$3", "$3::uuid"),
         Dialect::Sqlite => sql.replace('$', "?"),
     };
     let values: Vec<sea_orm::Value> = ids.iter().map(|id| uuid_val(dialect, *id)).collect();
@@ -475,6 +479,27 @@ pub async fn admin_order(tx: &Tx, ports: &Ports, order_id: Uuid) -> Result<Order
 
 pub async fn admin_list_orders(tx: &Tx, ports: &Ports) -> Result<Vec<OrderBody>, WorkflowError> {
     admin_orders(tx, ports, None).await
+}
+
+/// A customer's placed orders, newest first, and the cursor of the next page.
+pub async fn customer_orders(
+    tx: &Tx,
+    customer: Uuid,
+    cursor: Option<Uuid>,
+    limit: i32,
+) -> Result<(Vec<OrderBody>, Option<Uuid>), WorkflowError> {
+    let mut args = vec![customer];
+    let mut tail = " AND customer_id = $2 AND status <> 'draft'".to_string();
+    if let Some(cursor) = cursor {
+        args.push(cursor);
+        tail.push_str(" AND id < $3");
+    }
+    tail.push_str(&format!(" ORDER BY id DESC LIMIT {}", limit + 1));
+    let mut orders = select_orders(tx, &tail, &args).await?;
+    let more = orders.len() > limit as usize;
+    orders.truncate(limit as usize);
+    let next = if more { orders.last().map(|o| o.id) } else { None };
+    Ok((orders, next))
 }
 
 /// The order's own line snapshots, so later catalog edits and deletes leave them intact.
@@ -997,6 +1022,55 @@ impl OrderPort for Orders {
         let body = load_order(tx, id).await?;
         emit_order(tx, ecom_kernel::ports::ORDER_PLACED, &body).await?;
         Ok(PlacedOrders { order_id: id })
+    }
+
+    async fn customer_of(&self, tx: &Tx, id: Uuid) -> Result<Option<Uuid>, WorkflowError> {
+        let dialect = tx.dialect();
+        let sql = "SELECT customer_id FROM orders WHERE store_id = $1 AND id = $2";
+        let row = tx.conn().query_one_raw(ids_statement(dialect, sql, &[tx.store_id(), id])).await.map_err(db_err)?;
+        match row {
+            Some(row) => opt_uuid(dialect, &row, "customer_id").map_err(parse_err),
+            None => Ok(None),
+        }
+    }
+
+    async fn has_customer_orders(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
+        // Drafts count too, so a checkout in progress keeps its customer.
+        let sql = "SELECT id FROM orders WHERE store_id = $1 AND customer_id = $2 LIMIT 1";
+        let row = tx.conn().query_one_raw(ids_statement(tx.dialect(), sql, &[tx.store_id(), customer])).await.map_err(db_err)?;
+        Ok(row.is_some())
+    }
+
+    async fn customer_totals(
+        &self,
+        tx: &Tx,
+        customer: Uuid,
+        currency: &str,
+    ) -> Result<ecom_kernel::ports::dto::CustomerTotals, WorkflowError> {
+        let dialect = tx.dialect();
+        let epoch = match dialect {
+            Dialect::Postgres => "CAST(FLOOR(EXTRACT(EPOCH FROM completed_at)) AS bigint)",
+            Dialect::Sqlite => "CAST(strftime('%s', completed_at) AS INTEGER)",
+        };
+        let sql = format!(
+            "SELECT currency, total, {epoch} AS completed FROM orders \
+             WHERE store_id = $1 AND customer_id = $2 AND status = 'placed'"
+        );
+        let rows = tx.conn().query_all_raw(ids_statement(dialect, &sql, &[tx.store_id(), customer])).await.map_err(db_err)?;
+        let mut spent = Decimal::ZERO;
+        let mut last: Option<i64> = None;
+        for row in &rows {
+            if row.try_get::<String>("", "currency").map_err(db_err)? == currency {
+                spent += Decimal::from_str(&money_text(dialect, row, "total")?).map_err(|e| parse_err(e.to_string()))?;
+            }
+            let at: Option<i64> = row.try_get("", "completed").map_err(db_err)?;
+            last = last.max(at);
+        }
+        Ok(ecom_kernel::ports::dto::CustomerTotals {
+            orders_count: i32::try_from(rows.len()).unwrap_or(i32::MAX),
+            total_spent: spent.normalize().to_string(),
+            last_order_completed_at: last,
+        })
     }
 
     async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<ecom_kernel::ports::dto::OrderEmail>, WorkflowError> {

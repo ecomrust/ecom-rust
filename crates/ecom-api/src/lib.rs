@@ -59,6 +59,51 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::auth::auth_password_reset_complete,
         )
         .get(
+            "/customers/me",
+            Access::Customer,
+            surfaces::store::account::customer_me_show,
+        )
+        .patch(
+            "/customers/me",
+            Access::Customer,
+            surfaces::store::account::customer_me_update,
+        )
+        .get(
+            "/customers/me/addresses",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_index,
+        )
+        .post(
+            "/customers/me/addresses",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_create,
+        )
+        .get(
+            "/customers/me/addresses/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_show,
+        )
+        .patch(
+            "/customers/me/addresses/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_update,
+        )
+        .delete(
+            "/customers/me/addresses/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_destroy,
+        )
+        .get(
+            "/customers/me/orders",
+            Access::Customer,
+            surfaces::store::account::customer_me_orders_index,
+        )
+        .get(
+            "/customers/me/orders/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_orders_show,
+        )
+        .get(
             "/delivery_methods",
             Access::Storefront,
             surfaces::store::delivery_methods_index,
