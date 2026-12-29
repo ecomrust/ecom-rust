@@ -456,6 +456,16 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_stock")),
             surfaces::admin::stock_transfers_cancel,
         )
+        .get(
+            "/prices",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::pricing::prices_index,
+        )
+        .post(
+            "/prices/bulk_upsert",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::pricing::prices_bulk_upsert,
+        )
         .finish();
     Router::new()
         .nest("/api/v1/store", store)

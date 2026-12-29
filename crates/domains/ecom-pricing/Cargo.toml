@@ -18,3 +18,8 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
 rust_decimal = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+ecom-test-support = { path = "../../ecom-test-support" }
+tokio = { workspace = true }
