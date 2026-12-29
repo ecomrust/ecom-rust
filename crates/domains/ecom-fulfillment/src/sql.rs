@@ -198,6 +198,13 @@ pub fn json(row: &QueryResult, col: &str) -> Result<Json> {
     serde_json::from_str(&text(row, col)?).map_err(db_err)
 }
 
+/// A money amount at its currency's number of decimals.
+pub fn money_amount(money: ecom_types::Money) -> String {
+    let mut value = money.amount;
+    value.rescale(money.currency.exponent());
+    value.to_string()
+}
+
 /// The decimal string format carts already use.
 pub fn amount(value: Decimal) -> String {
     let mut text = value.normalize().to_string();

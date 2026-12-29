@@ -447,21 +447,15 @@ pub async fn cart_show(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let stale = state
-        .kernel
-        .ports
-        .fulfillment
-        .is_stale(&tx, cart_id)
-        .await
-        .map_err(ApiError::from_workflow)?;
-    if stale {
-        tx.commit().await.map_err(|_| ApiError::internal())?;
-        return quoted_cart(&state, &ctx, cart_id, false).await;
-    }
     let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, false)
         .await
         .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    // Another request may requote between this read and the staleness check.
+    if cart.requirements.iter().any(|r| r.code == "delivery_unavailable") {
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+        return quoted_cart(&state, &ctx, cart_id, false).await;
+    }
+    edited_cart(&state, &ctx, tx, cart, false).await
 }
 
 /// Quotes delivery outside any transaction and returns the refreshed cart.
@@ -472,17 +466,29 @@ async fn quoted_cart(
     completing: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ports = &state.kernel.ports;
-    ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)
-        .await
-        .map_err(ApiError::from_workflow)?;
-    let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
-    let cart = ecom_checkout::get(&tx, ports, cart_id, completing)
-        .await
-        .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
+        let cart = ecom_checkout::get(&tx, ports, cart_id, completing)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        if attempts < 3
+            && ecom_checkout::delivery_stale(&tx, ports, cart_id)
+                .await
+                .map_err(ApiError::from_workflow)?
+        {
+            tx.commit().await.map_err(|_| ApiError::internal())?;
+            continue;
+        }
+        return cart_response(tx, &cart, None).await;
+    }
 }
 
-/// Commits a cart edit, then quotes delivery for it.
+/// Commits `tx` and returns the cart, requoting delivery first when its quote is stale.
 async fn edited_cart(
     state: &crate::state::AppState,
     ctx: &TenantContext,
@@ -490,7 +496,11 @@ async fn edited_cart(
     cart: ecom_checkout::CartBody,
     completing: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if cart.ship_address_id.is_none() && cart.fulfillments.is_empty() {
+    let ports = &state.kernel.ports;
+    if !ecom_checkout::delivery_stale(&tx, ports, cart.id)
+        .await
+        .map_err(ApiError::from_workflow)?
+    {
         return cart_response(tx, &cart, None).await;
     }
     tx.commit().await.map_err(|_| ApiError::internal())?;
@@ -565,7 +575,7 @@ pub async fn cart_update_fulfillment(
     )
     .await
     .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    edited_cart(&state, &ctx, tx, cart, true).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/items", responses((status = 200, description = "Item added")), tag = "store")]
@@ -699,7 +709,7 @@ pub async fn cart_associate(
     let cart = ecom_checkout::associate(&mut tx, &state.kernel.ports, cart_id, customer_id, &email)
         .await
         .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    edited_cart(&state, &ctx, tx, cart, false).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/auth/register", responses((status = 201, description = "Customer registered")), tag = "store")]
@@ -868,14 +878,33 @@ pub async fn cart_payment(
         .map_err(|_| ApiError::validation())?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
-    refresh_for(&state, &ctx, &auth, cart_id).await?;
-    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
-    if let Some(claim) = &claim {
-        idempotency::mark_committed(&tx, claim.id).await?;
-    }
-    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
-        .await
-        .map_err(ApiError::from_workflow)?;
+    let mut attempts = 0;
+    let mut tx = loop {
+        attempts += 1;
+        refresh_for(&state, &ctx, &auth, cart_id).await?;
+        let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+        if let Some(claim) = &claim {
+            idempotency::mark_committed(&tx, claim.id).await?;
+        }
+        ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        let ports = &state.kernel.ports;
+        ports.cart.lock(&mut tx, cart_id).await.map_err(ApiError::from_workflow)?;
+        if !ecom_checkout::delivery_stale(&tx, ports, cart_id)
+            .await
+            .map_err(ApiError::from_workflow)?
+        {
+            break tx;
+        }
+        tx.rollback().await.map_err(|_| ApiError::internal())?;
+        if attempts == 3 {
+            return Err(ApiError::from_workflow(ecom_kernel::ports::dto::WorkflowError::new(
+                "cart_changed",
+                "cart delivery keeps changing",
+            )));
+        }
+    };
     let payment = ecom_payments::create_for_cart(
         &mut tx,
         &state.kernel.ports,
@@ -935,6 +964,9 @@ pub async fn cart_complete(
         Err(err) => {
             let mut err = ApiError::from_workflow(err);
             if err.code == "checkout_incomplete" {
+                ecom_checkout::refresh_delivery(&state.db, &state.kernel.ports, &ctx, cart_id)
+                    .await
+                    .map_err(ApiError::from_workflow)?;
                 let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
                 let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, true)
                     .await

@@ -2554,3 +2554,100 @@ async fn seeded_standard_method_still_completes() {
     assert!(rate.selected);
     assert_eq!(rate.name, "Standard");
 }
+
+/// Reports the delivery quote stale from a chosen check until it is requoted.
+struct StalingFulfillment {
+    inner: Arc<dyn ecom_kernel::ports::FulfillmentPort>,
+    checks: std::sync::atomic::AtomicUsize,
+    stale: std::sync::atomic::AtomicBool,
+    requotes: std::sync::atomic::AtomicUsize,
+    at: usize,
+    always: bool,
+}
+
+type Outcome<T> = Result<T, ecom_kernel::ports::dto::WorkflowError>;
+
+#[async_trait::async_trait]
+impl ecom_kernel::ports::FulfillmentPort for StalingFulfillment {
+    async fn quote(
+        &self,
+        tenant: &TenantContext,
+        purchase: &ecom_kernel::ports::dto::PurchaseView,
+    ) -> Outcome<ecom_kernel::ports::dto::DeliveryPlan> {
+        self.inner.quote(tenant, purchase).await
+    }
+    async fn requirements(&self, tx: &ecom_kernel::Tx, owner: Uuid) -> Outcome<Vec<ecom_kernel::ports::dto::Requirement>> {
+        if self.stale.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(vec![ecom_kernel::ports::dto::Requirement { code: "delivery_unavailable".into() }]);
+        }
+        self.inner.requirements(tx, owner).await
+    }
+    async fn finalize(&self, tx: &mut ecom_kernel::Tx, order: Uuid) -> Outcome<()> {
+        self.inner.finalize(tx, order).await
+    }
+    async fn stock_lines(&self, tx: &ecom_kernel::Tx, owner: Uuid) -> Outcome<Vec<ecom_kernel::ports::dto::StockLine>> {
+        self.inner.stock_lines(tx, owner).await
+    }
+    async fn plan(
+        &self,
+        tx: &mut ecom_kernel::Tx,
+        cart: Uuid,
+        plan: &ecom_kernel::ports::dto::DeliveryPlan,
+        method: Option<Uuid>,
+    ) -> Outcome<Option<ecom_kernel::ports::dto::DeliveryRateView>> {
+        use std::sync::atomic::Ordering;
+        self.requotes.fetch_add(1, Ordering::SeqCst);
+        self.stale.store(self.always, Ordering::SeqCst);
+        self.inner.plan(tx, cart, plan, method).await
+    }
+    async fn is_stale(&self, tx: &ecom_kernel::Tx, cart: Uuid) -> Outcome<bool> {
+        use std::sync::atomic::Ordering;
+        if self.checks.fetch_add(1, Ordering::SeqCst) == self.at {
+            self.stale.store(true, Ordering::SeqCst);
+        }
+        Ok(self.stale.load(Ordering::SeqCst) || self.inner.is_stale(tx, cart).await?)
+    }
+    async fn fulfillments(&self, tx: &ecom_kernel::Tx, owner: Uuid) -> Outcome<Vec<ecom_kernel::ports::dto::FulfillmentView>> {
+        self.inner.fulfillments(tx, owner).await
+    }
+}
+
+#[tokio::test]
+async fn completion_requotes_a_delivery_quote_staled_midway() {
+    let (shop, _) = fake_shop("stalequote@example.com", "Stale Quote").await;
+    let variant = live_variant(&shop, "Stale Tote", 10).await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    // The first check is preflight; the second runs under the cart lock.
+    for (at, always) in [(0, false), (1, false), (0, true)] {
+        let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+        pay(&shop, &cart_id, &token, false).await;
+        let staling = Arc::new(StalingFulfillment {
+            inner: shop.ports.fulfillment.clone(),
+            checks: Default::default(),
+            stale: Default::default(),
+            requotes: Default::default(),
+            at,
+            always,
+        });
+        let mut ports = shop.ports.clone();
+        ports.fulfillment = staling.clone();
+        let result = ecom_checkout::complete(
+            &shop.kernel_db,
+            &ports,
+            &ctx,
+            Uuid::parse_str(&cart_id).unwrap(),
+            Some(&token),
+            None,
+            None,
+        )
+        .await;
+        let requotes = staling.requotes.load(std::sync::atomic::Ordering::SeqCst);
+        if always {
+            assert_eq!(result.expect_err("quote stays stale").code, "cart_changed");
+            assert!(requotes > 1);
+        } else {
+            assert_eq!(result.expect("completion requotes").status, "placed");
+            assert_eq!(requotes, 1);
+        }
+    }
+}

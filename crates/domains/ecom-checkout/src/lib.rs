@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
-pub use delivery::{refresh_delivery, select_delivery_rate};
+pub use delivery::{delivery_stale, refresh_delivery, select_delivery_rate};
 pub use purchase::{remove_item, update_item};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
@@ -1429,6 +1429,31 @@ pub async fn complete(
     customer_id: Option<Uuid>,
     expected_total: Option<&str>,
 ) -> Result<CompletedOrder, WorkflowError> {
+    let changed = || WorkflowError::new("cart_changed", "cart delivery keeps changing");
+    for _ in 0..4 {
+        let attempt = complete_once(db, ports, ctx, cart_id, token, customer_id, expected_total).await;
+        match attempt {
+            Err(err) if err.code == delivery::STALE => {
+                match refresh_delivery(db, ports, ctx, cart_id).await {
+                    Err(err) if err.code == "concurrent_update" => return Err(changed()),
+                    other => other?,
+                }
+            }
+            other => return other,
+        }
+    }
+    Err(changed())
+}
+
+async fn complete_once(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    token: Option<&str>,
+    customer_id: Option<Uuid>,
+    expected_total: Option<&str>,
+) -> Result<CompletedOrder, WorkflowError> {
     let tx = db
         .begin(ctx)
         .await
@@ -1457,18 +1482,7 @@ pub async fn complete(
             return Err(err);
         }
     }
-    let tx = if ports.fulfillment.is_stale(&tx, cart_id).await? {
-        tx.commit()
-            .await
-            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-        refresh_delivery(db, ports, ctx, cart_id).await?;
-        db.begin(ctx)
-            .await
-            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?
-    } else {
-        tx
-    };
-    let body = match load_body(&tx, ports, cart_id, true).await {
+    let body = match delivery::quoted_body(&tx, ports, cart_id).await {
         Ok(body) => body,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -1582,7 +1596,7 @@ pub async fn complete(
                 }
             }
             // Edits may have landed between preflight and this lock.
-            let locked = load_body(&tx, ports, cart_id, true).await?;
+            let locked = delivery::quoted_body(&tx, ports, cart_id).await?;
             if locked.total != body.total {
                 let _ = tx.rollback().await;
                 return Err(WorkflowError::new("cart_changed", "cart total changed"));

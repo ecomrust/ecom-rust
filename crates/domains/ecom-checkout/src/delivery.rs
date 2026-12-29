@@ -225,3 +225,40 @@ pub(crate) async fn delivery_requirements(
     out.splice(at..at, found.into_iter().map(|r| req("delivery", &r.code)));
     Ok(())
 }
+
+/// Signals `complete` to release its transaction and requote.
+pub(crate) const STALE: &str = "delivery_quote_stale";
+
+/// Whether an editable cart is waiting for a new delivery quote.
+pub async fn delivery_stale(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<bool, WorkflowError> {
+    Ok(ports.fulfillment.is_stale(tx, cart_id).await? && editable(tx, ports, cart_id).await?)
+}
+
+/// The cart as completion sees it, or `STALE` when its delivery quote is out of date.
+pub(crate) async fn quoted_body(
+    tx: &Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+) -> Result<CartBody, WorkflowError> {
+    let stale = || WorkflowError::new(STALE, "delivery quote is out of date");
+    if delivery_stale(tx, ports, cart_id).await? {
+        return Err(stale());
+    }
+    let body = load_body(tx, ports, cart_id, true).await?;
+    if body
+        .requirements
+        .iter()
+        .any(|r| r.code == "delivery_unavailable")
+    {
+        // An edit may have landed and been requoted while this body was read.
+        if delivery_stale(tx, ports, cart_id).await? {
+            return Err(stale());
+        }
+        let body = load_body(tx, ports, cart_id, true).await?;
+        if delivery_stale(tx, ports, cart_id).await? {
+            return Err(stale());
+        }
+        return Ok(body);
+    }
+    Ok(body)
+}

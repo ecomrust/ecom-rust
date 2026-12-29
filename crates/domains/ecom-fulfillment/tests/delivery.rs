@@ -357,7 +357,13 @@ impl PluginHost for Recorder {
         self.calls.lock().unwrap().push(call.clone());
         let mut answer = self.inner.invoke_provider(tenant, call).await?;
         // A changed answer proves the quote came from the guest.
-        answer[0][0]["cost"]["amount"] = "7.25".into();
+        let cost = &mut answer[0][0]["cost"];
+        cost["amount"] = if cost["currency"] == "JPY" {
+            "725"
+        } else {
+            "7.25"
+        }
+        .into();
         Ok(answer)
     }
     async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
@@ -395,4 +401,40 @@ async fn shipping_guest_quotes_flat_rate() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].contract, "delivery_rate");
     assert_eq!(calls[0].payload[0]["calculator_amount"]["amount"], "5.00");
+}
+
+#[tokio::test]
+async fn shipping_guest_quotes_currencies_without_decimals() {
+    let f = fixture().await;
+    let tx = f.db.begin(&f.a).await.unwrap();
+    run(
+        &tx,
+        "INSERT INTO markets (id, store_id, name, currency, default_locale, default_country_code, is_default, created_at, updated_at) \
+         VALUES ($1, $2, 'Japan', 'JPY', 'ja', 'JP', TRUE, now(), now())",
+        &[Uuid::now_v7(), f.a.store_id()],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    method(&f, "Flat", None, "flat_rate", "500").await;
+    let mut purchase = cart(&f, &f.a, "JP", 1).await;
+    let tx = f.db.begin(&f.a).await.unwrap();
+    run(
+        &tx,
+        "UPDATE carts SET currency = 'JPY' WHERE store_id = $1",
+        &[f.a.store_id()],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    purchase.currency = "JPY".into();
+
+    let plugins = ecom_test_support::fixture_plugins(&f.db).await;
+    let recorder = Arc::new(Recorder {
+        inner: plugins,
+        calls: Mutex::default(),
+    });
+    let recorded = Fulfillment::new(f.db.clone(), Arc::new(Plugins::new(recorder.clone())));
+    let plan = recorded.quote(&f.a, &purchase).await.unwrap();
+    assert_eq!(plan.parcels[0].rates[0].cost, "725.00");
+    let calls = recorder.calls.lock().unwrap();
+    assert_eq!(calls[0].payload[0]["calculator_amount"]["amount"], "500");
 }

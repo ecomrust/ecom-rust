@@ -19,6 +19,10 @@ struct Shop {
 
 impl Shop {
     async fn new() -> Self {
+        Self::in_country("US").await
+    }
+
+    async fn in_country(country: &str) -> Self {
         let test_db = TestDb::new().await;
         let db = Db::new(test_db.db().clone());
         let keys = AuthKeys::generate().expect("keys");
@@ -32,7 +36,7 @@ impl Shop {
                 first_name: "Delivery".into(),
                 last_name: "Shop".into(),
                 store_name: "Delivery".into(),
-                country_code: "US".into(),
+                country_code: country.into(),
             },
         )
         .await
@@ -166,8 +170,12 @@ impl Shop {
 
     /// A cart with two units of a 10.00 product, addressed to `country`.
     async fn cart(&self, country: &str) -> (String, String, Value) {
+        self.cart_in(country, "USD").await
+    }
+
+    async fn cart_in(&self, country: &str, currency: &str) -> (String, String, Value) {
         let product = self
-            .ok("POST", "/products", Some(json!({"name": "Tote", "stock": 20, "price": {"amount": "10.00", "currency": "USD"}})))
+            .ok("POST", "/products", Some(json!({"name": "Tote", "stock": 20, "price": {"amount": "10", "currency": currency}})))
             .await;
         let id = product["id"].as_str().unwrap();
         self.ok("POST", &format!("/products/{id}/activate"), Some(json!({})))
@@ -283,7 +291,7 @@ async fn delivery_setup_crud_follows_permissions() {
     assert_eq!(shown["delivery_zone"]["name"], "North");
     assert_eq!(
         shown["calculator"],
-        json!({"kind": "flat_rate", "amount": "7.5", "currency": "USD"})
+        json!({"kind": "flat_rate", "amount": "7.50", "currency": "USD"})
     );
     let updated = shop.ok("PATCH", &path, Some(json!({"delivery_zone_id": null, "calculator": {"kind": "per_item", "amount": "2"}}))).await;
     assert!(updated["delivery_zone_id"].is_null());
@@ -630,4 +638,127 @@ async fn concurrent_rate_choices_keep_one_selection() {
         .await;
     assert_eq!(status, 200, "{done}");
     assert_eq!(done["order"]["delivery_total"], out["delivery_total"]);
+}
+
+#[tokio::test]
+async fn currencies_without_decimals_offer_configured_rates() {
+    let shop = Shop::in_country("JP").await;
+    let methods = shop.ok("GET", "/delivery_methods", None).await;
+    let standard = &methods["data"][0];
+    assert_eq!(
+        standard["calculator"],
+        json!({"kind": "flat_rate", "amount": "0", "currency": "JPY"})
+    );
+    let path = format!("/delivery_methods/{}", standard["id"].as_str().unwrap());
+    shop.ok(
+        "PATCH",
+        &path,
+        Some(json!({"calculator": standard["calculator"]})),
+    )
+    .await;
+
+    let express = shop.method("Express", None, "flat_rate", "500").await;
+    let path = format!("/delivery_methods/{express}");
+    let shown = shop.ok("GET", &path, None).await;
+    assert_eq!(shown["calculator"]["amount"], "500");
+    shop.ok(
+        "PATCH",
+        &path,
+        Some(json!({"calculator": shown["calculator"]})),
+    )
+    .await;
+
+    let (cart_path, token, cart) = shop.cart_in("JP", "JPY").await;
+    assert_eq!(cart["currency"], "JPY");
+    assert_eq!(rate(&cart, "Express")["cost"], "500.00");
+    let (status, out) = shop
+        .store(
+            "PATCH",
+            &cart_path,
+            &token,
+            Some(json!({"delivery_method_id": express})),
+        )
+        .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["delivery_total"], "500.00");
+    assert_eq!(out["total"], "520.00");
+}
+
+#[tokio::test]
+async fn rates_that_overflow_the_total_are_left_out() {
+    let shop = Shop::new().await;
+    let huge = shop
+        .method("Huge", None, "flat_rate", "922337203685477.00")
+        .await;
+    let (path, token, cart) = shop.cart("US").await;
+    let rates = cart["fulfillments"][0]["delivery_rates"]
+        .as_array()
+        .unwrap();
+    assert!(rates.iter().all(|r| r["name"] != "Huge"), "{cart}");
+    let (status, out) = shop
+        .store(
+            "PATCH",
+            &path,
+            &token,
+            Some(json!({"delivery_method_id": huge})),
+        )
+        .await;
+    assert_eq!(
+        (status, &out["error"]["code"]),
+        (422, &json!("delivery_unavailable"))
+    );
+    let (status, out) = shop.store("GET", &path, &token, None).await;
+    assert_eq!(status, 200, "{out}");
+    assert!(out["delivery_method_id"].is_null());
+}
+
+#[tokio::test]
+async fn associating_a_cart_refreshes_its_delivery_quote() {
+    let shop = Shop::new().await;
+    let express = shop.method("Express", None, "flat_rate", "5.00").await;
+    let (path, token, _) = shop.cart("US").await;
+    shop.store(
+        "PATCH",
+        &path,
+        &token,
+        Some(json!({"delivery_method_id": express})),
+    )
+    .await;
+    shop.ok(
+        "PATCH",
+        &format!("/delivery_methods/{express}"),
+        Some(json!({"calculator": {"kind": "flat_rate", "amount": "7.00"}})),
+    )
+    .await;
+    let (status, customer) = shop
+        .store(
+            "POST",
+            "/auth/register",
+            "",
+            Some(json!({"email": "buyer@example.com", "password": "correct-horse"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{customer}");
+    let bearer = format!("Bearer {}", customer["access_token"].as_str().unwrap());
+    let (status, out) = shop
+        .call(
+            "POST",
+            &format!("/store{path}/associate"),
+            &[
+                ("x-ecom-api-key", &shop.publishable),
+                ("x-ecom-cart-token", &token),
+                ("authorization", &bearer),
+            ],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["delivery_total"], "7.00");
+    assert_eq!(rate(&out, "Express")["cost"], "7.00");
+    assert!(
+        !out["requirements"]
+            .to_string()
+            .contains("delivery_unavailable"),
+        "{out}"
+    );
 }

@@ -51,16 +51,16 @@ pub struct Method {
 impl Method {
     /// The configured amount in `currency`; an empty config costs nothing.
     pub fn amount_in(&self, currency: &str) -> Option<String> {
+        let code = CurrencyCode::parse(currency).ok()?;
         if self
             .calculator_config
             .as_object()
             .is_some_and(|c| c.is_empty())
         {
-            return Some("0.00".into());
+            return Some(sql::money_amount(Money::zero(code)));
         }
-        self.calculator_config["amounts"][currency]
-            .as_str()
-            .map(str::to_string)
+        let raw = self.calculator_config["amounts"][currency].as_str()?;
+        crate::calculator::parse(raw, code).map(sql::money_amount)
     }
 
     pub fn editable(&self) -> bool {
@@ -466,7 +466,7 @@ async fn calculator(tx: &Tx, input: CalculatorInput) -> Result<(String, Value)> 
         })?;
     Ok((
         kind,
-        json!({ "amounts": { code: sql::amount(money.amount) } }),
+        json!({ "amounts": { code: sql::money_amount(money) } }),
     ))
 }
 

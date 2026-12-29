@@ -12,7 +12,13 @@ pub struct Load {
 }
 
 fn read(value: &Value, currency: CurrencyCode) -> Option<Money> {
-    let money = Money::parse(value.as_str()?, currency).ok()?;
+    parse(value.as_str()?, currency)
+}
+
+/// A non-negative amount in `currency`, ignoring redundant trailing zeros.
+pub fn parse(raw: &str, currency: CurrencyCode) -> Option<Money> {
+    let amount = ecom_types::parse_canonical_amount(raw).ok()?.normalize();
+    let money = Money::parse(&amount.to_string(), currency).ok()?;
     (!money.amount.is_sign_negative()).then_some(money)
 }
 

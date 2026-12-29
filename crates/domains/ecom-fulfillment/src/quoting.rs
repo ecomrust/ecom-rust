@@ -45,6 +45,13 @@ struct Inputs {
     offers: Vec<(Method, Money)>,
     fingerprint: String,
     stored: Option<String>,
+    today: i64,
+}
+
+fn fits_total(item_total: Decimal, cost: Money) -> bool {
+    item_total
+        .checked_add(cost.amount)
+        .is_some_and(|total| Money::new(total, cost.currency).is_ok())
 }
 
 async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
@@ -141,7 +148,9 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
             if !serves {
                 continue;
             }
-            if let Some(cost) = compute(&method.calculator_kind, &method.calculator_config, load) {
+            if let Some(cost) = compute(&method.calculator_kind, &method.calculator_config, load)
+                && fits_total(load.item_total, cost)
+            {
                 offers.push((method, cost));
             }
         }
@@ -171,6 +180,17 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
             method.transit_max
         ));
     }
+    let today = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or_default();
+    // Estimated delivery dates move with the calendar.
+    if offers
+        .iter()
+        .any(|(method, _)| method.transit_max.is_some())
+    {
+        put(today.to_string());
+    }
     let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     Ok(Inputs {
         cart,
@@ -182,11 +202,12 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
         offers,
         fingerprint,
         stored,
+        today,
     })
 }
 
 fn wire(money: Money) -> Value {
-    json!({ "amount": sql::amount(money.amount), "currency": money.currency.as_str() })
+    json!({ "amount": sql::money_amount(money), "currency": money.currency.as_str() })
 }
 
 fn parcel_json(inputs: &Inputs, address: &Address) -> Value {
@@ -199,7 +220,10 @@ fn parcel_json(inputs: &Inputs, address: &Address) -> Value {
                 "variant_id": line.variant_id,
                 "quantity": line.quantity,
                 "value": {
-                    "amount": sql::amount(line.price * Decimal::from(line.quantity)),
+                    "amount": sql::money_amount(Money {
+                        amount: line.price * Decimal::from(line.quantity),
+                        currency: inputs.currency,
+                    }),
                     "currency": inputs.currency.as_str(),
                 },
             })
@@ -229,7 +253,16 @@ async fn estimates(
     address: &Address,
 ) -> Vec<Money> {
     let fallback = || inputs.offers.iter().map(|(_, cost)| *cost).collect();
+    let warn = |reason: &str| {
+        tracing::warn!(
+            store_id = %tenant.store_id(),
+            cart_id = %inputs.cart,
+            reason,
+            "delivery rate provider failed; using calculator amounts"
+        );
+    };
     let Some(info) = f.plugins.provider_info("delivery_rate", "internal").await else {
+        warn("provider is not installed");
         return fallback();
     };
     if !info
@@ -237,6 +270,7 @@ async fn estimates(
         .iter()
         .any(|feature| feature == "uses_calculator")
     {
+        warn("provider does not use calculators");
         return fallback();
     }
     let parcel = parcel_json(inputs, address);
@@ -254,12 +288,22 @@ async fn estimates(
         idempotency_key: inputs.fingerprint.clone(),
         payload: Value::Array(payload),
     };
-    let Ok(Value::Array(answers)) = f.plugins.invoke_provider(tenant, call).await else {
-        return fallback();
+    let answers = match f.plugins.invoke_provider(tenant, call).await {
+        Ok(Value::Array(answers)) if answers.len() == inputs.offers.len() => answers,
+        Ok(_) => {
+            warn("provider answered with the wrong number of estimates");
+            return fallback();
+        }
+        Err(err) => {
+            warn(&err.to_string());
+            return fallback();
+        }
     };
-    if answers.len() != inputs.offers.len() {
-        return fallback();
-    }
+    let item_total: Decimal = inputs
+        .lines
+        .iter()
+        .map(|l| l.price * Decimal::from(l.quantity))
+        .sum();
     answers
         .iter()
         .zip(&inputs.offers)
@@ -268,9 +312,12 @@ async fn estimates(
             quoted["amount"]
                 .as_str()
                 .filter(|_| quoted["currency"] == inputs.currency.as_str())
-                .and_then(|amount| Money::parse(amount, inputs.currency).ok())
-                .filter(|money| !money.amount.is_sign_negative())
-                .unwrap_or(*cost)
+                .and_then(|amount| crate::calculator::parse(amount, inputs.currency))
+                .filter(|money| fits_total(item_total, *money))
+                .unwrap_or_else(|| {
+                    warn("provider returned an unusable estimate");
+                    *cost
+                })
         })
         .collect()
 }
@@ -325,10 +372,7 @@ pub(crate) async fn quote(
         return Ok(plan);
     }
     let costs = estimates(f, tenant, &inputs, address).await;
-    let today = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or_default();
+    let today = inputs.today;
     let mut rates: Vec<(Decimal, RateQuote)> = inputs
         .offers
         .iter()
