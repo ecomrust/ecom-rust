@@ -8,6 +8,7 @@ fn main() {
     let repo = manifest_dir.join("../..");
     build_guest(&repo, "ecom.tax", "ecom_tax.wasm");
     build_guest(&repo, "ecom.payments", "ecom_payments.wasm");
+    build_guest(&repo, "ecom.shipping", "ecom_shipping.wasm");
 }
 
 fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str) {
@@ -55,8 +56,12 @@ fn guest_build(repo: &std::path::Path, dir: &std::path::Path, extra: &[&str]) ->
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
     let mut flags = vec!["-C".to_string(), "strip=symbols".to_string()];
     if let Some(home) = cargo_home {
-        let home = home.canonicalize().unwrap_or(home);
-        flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
+        let resolved = home.canonicalize().unwrap_or_else(|_| home.clone());
+        // Cargo keeps a symlinked Cargo home as given in dependency paths.
+        if resolved != home {
+            flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
+        }
+        flags.push(format!("--remap-path-prefix={}=/cargo", resolved.display()));
     }
     flags.push(format!("--remap-path-prefix={}=/ecom", repo.display()));
     flags.extend(extra.iter().map(|flag| flag.to_string()));

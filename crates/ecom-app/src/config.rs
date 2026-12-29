@@ -381,11 +381,13 @@ pub fn load_config() -> Result<Config, figment::Error> {
         .merge(Toml::file("ecom.toml"))
         .merge(Env::prefixed("ECOM_").split("__"));
     // Figment parses numeric-looking values, which would reject or alter credentials.
-    for (var, key) in [
-        ("ECOM_MAIL__SMTP__USERNAME", "mail.smtp.username"),
-        ("ECOM_MAIL__SMTP__PASSWORD", "mail.smtp.password"),
-    ] {
-        if let Ok(raw) = std::env::var(var) {
+    for (name, raw) in std::env::vars_os() {
+        let key = match name.to_string_lossy().to_ascii_uppercase().as_str() {
+            "ECOM_MAIL__SMTP__USERNAME" => "mail.smtp.username",
+            "ECOM_MAIL__SMTP__PASSWORD" => "mail.smtp.password",
+            _ => continue,
+        };
+        if let Ok(raw) = raw.into_string() {
             figment = figment.merge(Serialized::default(key, raw));
         }
     }
