@@ -22,7 +22,7 @@ members = [
     "crates/ecom-plugin-sdk",
     "crates/ecom-jobs",
     "crates/ecom-test-support",
-    "crates/ecom-leptos-pin",
+    "ui/ecom-ui",
 ]
 
 [workspace.package]
