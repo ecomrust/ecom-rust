@@ -52,6 +52,29 @@ pub struct SetupResult {
     pub market_id: Uuid,
     pub publishable_key: String,
     pub access_token: String,
+    pub refresh_token: String,
+    pub session_id: Uuid,
+}
+
+/// True until the first user exists.
+pub async fn setup_required(db: &Db) -> Result<bool, IdentityError> {
+    let users = user_count(db.pool().conn(), db.pool().dialect())
+        .await
+        .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    Ok(users == 0)
+}
+
+async fn lock_setup(tx: &ecom_kernel::GlobalTx) -> Result<(), IdentityError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => format!("SELECT pg_advisory_xact_lock({SETUP_LOCK})"),
+        // A write first, because SQLite cannot upgrade a transaction that has already read.
+        Dialect::Sqlite => "UPDATE setup_tokens SET status = status WHERE 0".into(),
+    };
+    tx.conn()
+        .execute_unprepared(&sql)
+        .await
+        .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    Ok(())
 }
 
 pub async fn issue_setup_token(db: &Db, keys: &AuthKeys) -> Result<String, IdentityError> {
@@ -59,6 +82,7 @@ pub async fn issue_setup_token(db: &Db, keys: &AuthKeys) -> Result<String, Ident
         .begin_global()
         .await
         .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
+    lock_setup(&tx).await?;
     if user_count(tx.conn(), tx.dialect())
         .await
         .map_err(|e| IdentityError::new("internal_error", e.to_string()))?
@@ -127,6 +151,20 @@ pub async fn consume_setup(
     if email.is_empty() || !email.contains('@') {
         return Err(IdentityError::new("validation_error", "email is required"));
     }
+    for (field, value) in [
+        ("first_name", &input.first_name),
+        ("last_name", &input.last_name),
+        ("store_name", &input.store_name),
+    ] {
+        if value.trim().is_empty() {
+            return Err(IdentityError::new(
+                "validation_error",
+                format!("{field} is required"),
+            ));
+        }
+    }
+    let country = ecom_types::geo::find_country(&input.country_code)
+        .ok_or_else(|| IdentityError::new("validation_error", "unknown country_code"))?;
     let password_hash = hash_password(&input.password)
         .map_err(|e| IdentityError::new("validation_error", e))?;
     let digest = keys.digest(&input.setup_token);
@@ -135,13 +173,7 @@ pub async fn consume_setup(
         .begin_global()
         .await
         .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
-    if global.dialect() == Dialect::Postgres {
-        global
-            .conn()
-            .execute_unprepared(&format!("SELECT pg_advisory_xact_lock({SETUP_LOCK})"))
-            .await
-            .map_err(|e| IdentityError::new("internal_error", e.to_string()))?;
-    }
+    lock_setup(&global).await?;
 
     if user_count(global.conn(), global.dialect())
         .await
@@ -161,8 +193,8 @@ pub async fn consume_setup(
         user_id,
         &email,
         &password_hash,
-        &input.first_name,
-        &input.last_name,
+        input.first_name.trim(),
+        input.last_name.trim(),
     )
     .await?;
 
@@ -177,7 +209,7 @@ pub async fn consume_setup(
         NewStore {
             id: store_id,
             name: input.store_name,
-            country_code: input.country_code,
+            country_code: country.code.into(),
             currency: None,
             locale: None,
         },
@@ -222,6 +254,8 @@ pub async fn consume_setup(
         market_id: created.market_id,
         publishable_key,
         access_token,
+        refresh_token: refresh,
+        session_id,
     })
 }
 
@@ -474,11 +508,11 @@ async fn insert_session_on_tenant(
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'admin', 'password', 1, 'body', now(), now() + interval '30 days', now(), now())"
+             VALUES ($1::uuid, $2::uuid, 'admin', 'password', 1, 'cookie', now(), now() + interval '30 days', now(), now())"
         }
         Dialect::Sqlite => {
             "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
-             VALUES (?, ?, 'admin', 'password', 1, 'body', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
+             VALUES (?, ?, 'admin', 'password', 1, 'cookie', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
         }
     };
     tx.conn()

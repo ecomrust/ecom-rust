@@ -10,6 +10,7 @@ use utoipa_axum::routes;
     info(title = "Ecom Store API", version = "0.1.0"),
     paths(
         crate::surfaces::store::store_get,
+        crate::surfaces::store::store_show,
         crate::surfaces::store::products_index,
         crate::surfaces::store::products_filters,
         crate::surfaces::store::product_show,
@@ -36,6 +37,12 @@ struct StoreApiDoc;
     paths(
         crate::surfaces::admin::admin_get,
         crate::surfaces::admin::auth::login,
+        crate::surfaces::admin::auth::refresh,
+        crate::surfaces::admin::auth::logout,
+        crate::surfaces::admin::auth::setup_status,
+        crate::surfaces::admin::auth::setup,
+        crate::surfaces::admin::auth::setup_countries,
+        crate::surfaces::admin::auth::dashboard_context,
         crate::surfaces::admin::auth::me,
         crate::surfaces::admin::products_index,
         crate::surfaces::admin::products_create,

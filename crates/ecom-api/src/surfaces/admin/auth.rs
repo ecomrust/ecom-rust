@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ecom_identity::LoginResult;
 use ecom_kernel::TenantContext;
@@ -63,14 +63,6 @@ fn internal<E>(_: E) -> ApiError {
     ApiError::internal()
 }
 
-fn identity_error(err: ecom_identity::IdentityError) -> ApiError {
-    match err.code {
-        "invalid_credentials" => ApiError::invalid_credentials(),
-        "invalid_token" => ApiError::invalid_token(),
-        _ => ApiError::internal(),
-    }
-}
-
 async fn stores(state: &AppState, ids: &[Uuid], actor: &str) -> Result<Vec<Store>, ApiError> {
     let mut out = Vec::with_capacity(ids.len());
     // One at a time so SQLite never waits on a connection this request holds.
@@ -95,7 +87,7 @@ async fn stores(state: &AppState, ids: &[Uuid], actor: &str) -> Result<Vec<Store
 async fn profile(state: &AppState, user_id: Uuid) -> Result<(User, Vec<Store>), ApiError> {
     let account = ecom_identity::sessions::account(&state.db, user_id)
         .await
-        .map_err(identity_error)?;
+        .map_err(ApiError::from_identity)?;
     let stores = stores(state, &account.stores, &format!("user:{user_id}")).await?;
     let user = User {
         id: account.id.to_string(),
@@ -128,6 +120,201 @@ async fn signed_in(state: &AppState, login: LoginResult) -> Result<Response, Api
     Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
 }
 
+fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .filter_map(|pair| std::str::from_utf8(pair).ok())
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, value)| *name == REFRESH_COOKIE && !value.is_empty())
+        .map(|(_, value)| value)
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SetupStatus {
+    pub setup_required: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Country {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub currency: &'static str,
+    pub locale: &'static str,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CountryList {
+    pub data: Vec<Country>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SetupRequest {
+    pub setup_token: String,
+    pub email: String,
+    pub password: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub store_name: String,
+    pub country_code: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DashboardContext {
+    pub store_id: String,
+    pub name: String,
+    pub timezone: String,
+    pub default_currency: String,
+    pub currencies: Vec<String>,
+    pub content_locale: String,
+    pub locales: Vec<String>,
+    pub default_country: String,
+}
+
+type JsonBody<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/auth/setup",
+    responses((status = 200, description = "Whether setup is pending", body = SetupStatus)),
+    tag = "admin"
+)]
+pub async fn setup_status(State(state): State<AppState>) -> Result<Json<SetupStatus>, ApiError> {
+    let setup_required = ecom_identity::setup_required(&state.db)
+        .await
+        .map_err(ApiError::from_identity)?;
+    Ok(Json(SetupStatus { setup_required }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/auth/setup/countries",
+    responses((status = 200, description = "Countries offered at setup", body = CountryList)),
+    tag = "admin"
+)]
+pub async fn setup_countries() -> Json<CountryList> {
+    let data = ecom_types::geo::COUNTRIES
+        .iter()
+        .map(|country| Country {
+            code: country.code,
+            name: country.name,
+            currency: country.currency,
+            locale: country.locale,
+        })
+        .collect();
+    Json(CountryList { data })
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/auth/setup",
+    request_body = SetupRequest,
+    responses(
+        (status = 200, description = "First staff member signed in", body = AuthResponse),
+        (status = 404, description = "Setup is unavailable"),
+        (status = 422, description = "Invalid input"),
+    ),
+    tag = "admin"
+)]
+pub async fn setup(
+    State(state): State<AppState>,
+    body: JsonBody<SetupRequest>,
+) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|_| ApiError::validation())?;
+    let input = ecom_identity::SetupInput {
+        setup_token: body.setup_token,
+        email: body.email,
+        password: body.password,
+        first_name: body.first_name,
+        last_name: body.last_name,
+        store_name: body.store_name,
+        country_code: body.country_code,
+    };
+    let result = ecom_identity::consume_setup(&state.db, &state.keys, input)
+        .await
+        .map_err(ApiError::from_identity)?;
+    let login = LoginResult {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+        user_id: result.user_id,
+        session_id: result.session_id,
+    };
+    signed_in(&state, login).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/auth/refresh",
+    responses(
+        (status = 200, description = "Session refreshed", body = AuthResponse),
+        (status = 401, description = "Refresh token is invalid"),
+        (status = 409, description = "Refresh is already in progress"),
+    ),
+    tag = "admin"
+)]
+pub async fn refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = cookie_token(&headers).ok_or_else(ApiError::invalid_refresh_token)?;
+    let login = ecom_identity::sessions::refresh(&state.db, &state.keys, token)
+        .await
+        .map_err(ApiError::from_identity)?;
+    signed_in(&state, login).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/auth/logout",
+    responses((status = 204, description = "Signed out")),
+    tag = "admin"
+)]
+pub async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let bearer = crate::middleware::bearer(&headers);
+    ecom_identity::sessions::logout(
+        &state.db,
+        &state.keys,
+        cookie_token(&headers),
+        bearer.as_deref(),
+    )
+    .await
+    .map_err(ApiError::from_identity)?;
+    let cleared = refresh_cookie(&state, "", 0);
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cleared)]).into_response())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/dashboard_context",
+    params(("X-Ecom-Store-Id" = String, Header, description = "Selected store")),
+    responses((status = 200, description = "Store context for any member", body = DashboardContext)),
+    tag = "admin"
+)]
+pub async fn dashboard_context(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<DashboardContext>, ApiError> {
+    let ctx = super::admin_tenant(&req)?;
+    let tx = state.db.begin_read(&ctx).await.map_err(internal)?;
+    let store = ecom_stores::store_context(&tx).await.map_err(internal)?;
+    tx.rollback().await.map_err(internal)?;
+    let store = store.ok_or_else(ApiError::not_found)?;
+    Ok(Json(DashboardContext {
+        store_id: ctx.store_id().to_string(),
+        name: store.name,
+        timezone: "UTC".into(),
+        default_currency: store.default_currency,
+        currencies: store.currencies,
+        content_locale: store.content_locale,
+        locales: store.locales,
+        default_country: store.default_country,
+    }))
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/admin/auth/login",
@@ -137,11 +324,12 @@ async fn signed_in(state: &AppState, login: LoginResult) -> Result<Response, Api
 )]
 pub async fn login(
     State(state): State<AppState>,
-    Json(body): Json<LoginRequest>,
+    body: JsonBody<LoginRequest>,
 ) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|_| ApiError::validation())?;
     let result = ecom_identity::login(&state.db, &state.keys, &body.email, &body.password)
         .await
-        .map_err(identity_error)?;
+        .map_err(ApiError::from_identity)?;
     signed_in(&state, result).await
 }
 

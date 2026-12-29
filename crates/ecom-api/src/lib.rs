@@ -20,6 +20,7 @@ pub fn build_router(state: AppState) -> Router {
         .get("/openapi.json", Access::Public, openapi::store_openapi)
         .layer_group(Group::Tenant)
         .get("/", Access::Storefront, surfaces::store::store_get)
+        .get("/store", Access::Storefront, surfaces::store::store_show)
         .get(
             "/products/filters",
             Access::Storefront,
@@ -77,6 +78,15 @@ pub fn build_router(state: AppState) -> Router {
         .layer_group(Group::Public)
         .get("/openapi.json", Access::Public, openapi::admin_openapi)
         .post("/auth/login", Access::Public, surfaces::admin::auth::login)
+        .post("/auth/refresh", Access::Public, surfaces::admin::auth::refresh)
+        .post("/auth/logout", Access::Public, surfaces::admin::auth::logout)
+        .get("/auth/setup", Access::Public, surfaces::admin::auth::setup_status)
+        .post("/auth/setup", Access::Public, surfaces::admin::auth::setup)
+        .get(
+            "/auth/setup/countries",
+            Access::Public,
+            surfaces::admin::auth::setup_countries,
+        )
         .layer_group(Group::Account)
         .get("/me", Access::Authenticated, surfaces::admin::auth::me)
         .layer_group(Group::Tenant)
@@ -84,6 +94,11 @@ pub fn build_router(state: AppState) -> Router {
             "/",
             Access::Permission(PermissionKey::from_static("read_settings")),
             surfaces::admin::admin_get,
+        )
+        .get(
+            "/dashboard_context",
+            Access::Authenticated,
+            surfaces::admin::auth::dashboard_context,
         )
         .get(
             "/products",

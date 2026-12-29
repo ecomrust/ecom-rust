@@ -64,6 +64,14 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         .cloned()
         .ok_or_else(ApiError::internal)?;
 
+    if spec.surface == Surface::Admin
+        && spec.method == "POST"
+        && spec.path.starts_with("/auth/")
+        && !trusted_origin(&state.settings, req.headers(), req.uri())
+    {
+        return Err(ApiError::origin_not_allowed());
+    }
+
     // Authenticate → ResolveTenant → PluginSnapshot → RateLimit →
     // LoadPermissions → LocaleContext → Authorize → Idempotency.
     let mut auth = authenticate(&state, &spec, req.headers()).await?;
@@ -137,6 +145,38 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     })
     .await
     .map_err(|_| ApiError::internal())?
+}
+
+fn trusted_origin(
+    settings: &crate::state::ServerSettings,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return !headers.contains_key("sec-fetch-site");
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    if let Some((scheme, rest)) = settings.public_url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if origin.eq_ignore_ascii_case(&format!("{scheme}://{authority}")) {
+            return true;
+        }
+    }
+    if !settings.development {
+        return false;
+    }
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| uri.authority().map(|authority| authority.as_str()));
+    match (origin.split_once("://"), host) {
+        (Some(("http" | "https", authority)), Some(host)) => {
+            !authority.is_empty() && authority.eq_ignore_ascii_case(host)
+        }
+        _ => false,
+    }
 }
 
 async fn authenticate(
@@ -691,7 +731,7 @@ fn publishable_key(headers: &HeaderMap) -> Option<String> {
     bearer(headers).filter(|token| token.starts_with("pk_"))
 }
 
-fn bearer(headers: &HeaderMap) -> Option<String> {
+pub fn bearer(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()

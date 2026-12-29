@@ -81,3 +81,26 @@ fn current_surface(prefix: &str) -> Option<&'static str> {
         (None, None) => None,
     }
 }
+
+#[test]
+fn session_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    let route = |src: &'static str, registration: &str| {
+        registration_chunk(&src[src.find(registration).expect(registration)..])
+    };
+    for registration in [
+        ".post(\"/auth/login\"",
+        ".post(\"/auth/refresh\"",
+        ".post(\"/auth/logout\"",
+        ".get(\"/auth/setup\"",
+        ".post(\"/auth/setup\"",
+        "\"/auth/setup/countries\"",
+    ] {
+        assert!(route(admin, registration).contains("Access::Public"), "{registration}");
+    }
+    for registration in ["\"/me\"", "\"/dashboard_context\""] {
+        assert!(route(admin, registration).contains("Access::Authenticated"), "{registration}");
+    }
+    assert!(!LIB[..LIB.find("Surface::Admin").unwrap()].contains("Access::Authenticated"));
+    assert!(route(LIB, "\"/store\"").contains("Access::Storefront"));
+}

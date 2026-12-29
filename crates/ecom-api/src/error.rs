@@ -160,6 +160,42 @@ impl ApiError {
         }
     }
 
+    pub fn from_identity(err: ecom_identity::IdentityError) -> Self {
+        match err.code {
+            "invalid_credentials" => Self::invalid_credentials(),
+            "invalid_token" => Self::invalid_token(),
+            "validation_error" => Self::validation(),
+            "setup_unavailable" => Self::new(
+                StatusCode::NOT_FOUND,
+                "setup_unavailable",
+                "Setup is unavailable",
+            ),
+            "invalid_refresh_token" => Self::invalid_refresh_token(),
+            "refresh_in_progress" => Self::new(
+                StatusCode::CONFLICT,
+                "refresh_in_progress",
+                "Refresh is already in progress",
+            ),
+            _ => Self::internal(),
+        }
+    }
+
+    pub fn invalid_refresh_token() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_refresh_token",
+            "Refresh token is invalid",
+        )
+    }
+
+    pub fn origin_not_allowed() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin is not allowed",
+        )
+    }
+
     pub fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

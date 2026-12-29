@@ -1494,6 +1494,7 @@ dependencies = [
  "ecom-pricing",
  "ecom-stores",
  "ecom-test-support",
+ "ecom-types",
  "http-body-util",
  "rand 0.8.8",
  "sea-orm",

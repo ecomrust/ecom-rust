@@ -28,6 +28,10 @@ impl Reply {
         self.headers["set-cookie"].to_str().unwrap()
     }
 
+    fn cookie(&self) -> String {
+        self.set_cookie().split(';').next().unwrap().to_string()
+    }
+
     fn code(&self) -> &str {
         self.body["error"]["code"].as_str().unwrap_or_default()
     }
@@ -259,4 +263,374 @@ async fn me_works_with_and_without_a_store() {
     assert_eq!(robot.body["api_key"], json!({ "id": key.id.to_string() }));
     assert_eq!(robot.body["current"], store);
     assert_eq!(robot.body["permissions"], json!(["read_products"]));
+}
+
+fn setup_body(token: &str) -> Value {
+    json!({
+        "setup_token": token,
+        "email": "owner@example.com",
+        "password": "correct-horse",
+        "first_name": "Ada",
+        "last_name": "Lovelace",
+        "store_name": "Northwind",
+        "country_code": "IN",
+    })
+}
+
+async fn refresh(app: &Router, cookie: &str) -> Reply {
+    call(app, "POST", "/auth/refresh", &[("cookie", cookie)], None).await
+}
+
+async fn me(app: &Router, session: &Reply) -> Reply {
+    call(
+        app,
+        "GET",
+        "/me",
+        &[("authorization", &bearer(session))],
+        None,
+    )
+    .await
+}
+
+async fn sql(fixture: &Fixture, postgres: &str, sqlite: &str) {
+    use sea_orm::ConnectionTrait;
+    let pool = fixture.db.pool();
+    let statement = match pool.dialect() {
+        ecom_db::Dialect::Postgres => postgres,
+        ecom_db::Dialect::Sqlite => sqlite,
+    };
+    pool.conn().execute_unprepared(statement).await.unwrap();
+}
+
+fn app_with(fixture: &Fixture, development: bool, public_url: &str) -> Router {
+    let state = AppState::foundation(fixture.db.clone(), fixture.keys.clone());
+    let settings = ServerSettings {
+        public_url: public_url.into(),
+        development,
+        ..(*state.settings).clone()
+    };
+    build_router(state.with_settings(settings))
+}
+
+#[tokio::test]
+async fn setup_creates_the_owner_and_a_refreshable_session() {
+    let fixture = empty().await;
+    let app = &fixture.app;
+    let status = call(app, "GET", "/auth/setup", &[], None).await;
+    assert_eq!(status.body, json!({ "setup_required": true }));
+    assert_eq!(status.headers["cache-control"], "no-store");
+
+    let countries = call(app, "GET", "/auth/setup/countries", &[], None).await;
+    let india = countries.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|country| country["code"] == "IN")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        india,
+        json!({ "code": "IN", "name": "India", "currency": "INR", "locale": "en" })
+    );
+
+    let token = issue_setup_token(&fixture.db, &fixture.keys).await.unwrap();
+    let bad = call(app, "POST", "/auth/setup", &[], Some(setup_body("st_bad"))).await;
+    assert_eq!((bad.status, bad.code()), (404, "setup_unavailable"));
+
+    let mut short = setup_body(&token);
+    short["password"] = json!("short");
+    let short = call(app, "POST", "/auth/setup", &[], Some(short)).await;
+    assert_eq!((short.status, short.code()), (422, "validation_error"));
+
+    let done = call(app, "POST", "/auth/setup", &[], Some(setup_body(&token))).await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert_eq!(done.body["expires_in"], 300);
+    assert_eq!(done.body["stores"][0]["name"], "Northwind");
+    assert!(done.body.get("publishable_key").is_none());
+
+    let status = call(app, "GET", "/auth/setup", &[], None).await;
+    assert_eq!(status.body, json!({ "setup_required": false }));
+    let reused = call(app, "POST", "/auth/setup", &[], Some(setup_body(&token))).await;
+    assert_eq!((reused.status, reused.code()), (404, "setup_unavailable"));
+
+    let refreshed = refresh(app, &format!("theme=dark; {}", done.cookie())).await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.body);
+    let store = done.body["stores"][0]["id"].as_str().unwrap();
+    let context = call(
+        app,
+        "GET",
+        "/dashboard_context",
+        &[
+            ("authorization", &bearer(&refreshed)),
+            ("x-ecom-store-id", store),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(context.status, 200, "{}", context.body);
+    assert_eq!(
+        context.body,
+        json!({
+            "store_id": store,
+            "name": "Northwind",
+            "timezone": "UTC",
+            "default_currency": "INR",
+            "currencies": ["INR"],
+            "content_locale": "en",
+            "locales": ["en"],
+            "default_country": "IN",
+        })
+    );
+    let foreign = Uuid::now_v7().to_string();
+    let denied = call(
+        app,
+        "GET",
+        "/dashboard_context",
+        &[
+            ("authorization", &bearer(&refreshed)),
+            ("x-ecom-store-id", &foreign),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!((denied.status, denied.code()), (403, "access_denied"));
+}
+
+#[tokio::test]
+async fn refresh_rotates_and_reuse_revokes_the_session() {
+    let (fixture, _) = seeded().await;
+    let app = &fixture.app;
+    let missing = call(app, "POST", "/auth/refresh", &[], None).await;
+    assert_eq!(
+        (missing.status, missing.code()),
+        (401, "invalid_refresh_token")
+    );
+
+    let first = login(app).await;
+    let body_only = call(
+        app,
+        "POST",
+        "/auth/refresh",
+        &[],
+        Some(json!({ "refresh_token": first.cookie().split('=').nth(1).unwrap() })),
+    )
+    .await;
+    assert_eq!(body_only.status, 401);
+
+    let second = refresh(app, &first.cookie()).await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_ne!(second.cookie(), first.cookie());
+    assert_ne!(second.body["access_token"], first.body["access_token"]);
+    assert_eq!(second.body["user"], first.body["user"]);
+
+    let racing = refresh(app, &first.cookie()).await;
+    assert_eq!((racing.status, racing.code()), (409, "refresh_in_progress"));
+    assert!(!racing.headers.contains_key("set-cookie"));
+    assert_eq!(me(app, &second).await.status, 200);
+
+    sql(
+        &fixture,
+        "UPDATE refresh_tokens SET consumed_at = now() - interval '11 seconds' WHERE consumed_at IS NOT NULL",
+        "UPDATE refresh_tokens SET consumed_at = datetime('now', '-11 seconds') WHERE consumed_at IS NOT NULL",
+    )
+    .await;
+    let reused = refresh(app, &first.cookie()).await;
+    assert_eq!(
+        (reused.status, reused.code()),
+        (401, "invalid_refresh_token")
+    );
+    assert_eq!(me(app, &second).await.status, 401);
+    assert_eq!(refresh(app, &second.cookie()).await.status, 401);
+}
+
+#[tokio::test]
+async fn refresh_refuses_changed_credentials_and_expired_tokens() {
+    let (fixture, _) = seeded().await;
+    let session = login(&fixture.app).await;
+    sql(
+        &fixture,
+        "UPDATE refresh_tokens SET expires_at = now() - interval '1 second'",
+        "UPDATE refresh_tokens SET expires_at = datetime('now', '-1 second')",
+    )
+    .await;
+    assert_eq!(refresh(&fixture.app, &session.cookie()).await.status, 401);
+
+    let session = login(&fixture.app).await;
+    let bump = "UPDATE users SET credential_version = credential_version + 1";
+    sql(&fixture, bump, bump).await;
+    let refused = refresh(&fixture.app, &session.cookie()).await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (401, "invalid_refresh_token")
+    );
+}
+
+#[tokio::test]
+async fn logout_clears_the_cookie_for_any_token() {
+    let (fixture, _) = seeded().await;
+    let app = &fixture.app;
+    let session = login(app).await;
+    let cookie = session.cookie();
+    for headers in [
+        vec![("cookie", cookie.as_str())],
+        vec![("cookie", "ecom_admin_refresh=rt_unknown")],
+        vec![],
+    ] {
+        let out = call(app, "POST", "/auth/logout", &headers, None).await;
+        assert_eq!(out.status, 204);
+        let cleared = out.set_cookie();
+        assert!(cleared.starts_with("ecom_admin_refresh=;"), "{cleared}");
+        assert!(cleared.contains("Max-Age=0") && cleared.contains("Path=/api/v1/admin/auth"));
+    }
+    assert_eq!(me(app, &session).await.status, 401);
+    assert_eq!(refresh(app, &cookie).await.status, 401);
+
+    let session = login(app).await;
+    let auth = bearer(&session);
+    let out = call(
+        app,
+        "POST",
+        "/auth/logout",
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(out.status, 204);
+    assert_eq!(refresh(app, &session.cookie()).await.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_refreshes_have_one_winner() {
+    let (fixture, _) = seeded().await;
+    let session = login(&fixture.app).await;
+    let cookie = session.cookie();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (app, cookie) = (fixture.app.clone(), cookie.clone());
+        tasks.spawn(async move { refresh(&app, &cookie).await });
+    }
+    let mut winner = None;
+    while let Some(reply) = tasks.join_next().await {
+        let reply = reply.unwrap();
+        match reply.status {
+            200 => assert!(winner.replace(reply).is_none()),
+            409 => assert_eq!(reply.code(), "refresh_in_progress"),
+            other => panic!("{other} {}", reply.body),
+        }
+    }
+    let winner = winner.unwrap();
+    assert_eq!(refresh(&fixture.app, &winner.cookie()).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_wins_against_a_concurrent_refresh() {
+    let (fixture, _) = seeded().await;
+    let app = &fixture.app;
+    for _ in 0..8 {
+        let session = login(app).await;
+        let cookie = session.cookie();
+        let headers = [("cookie", cookie.as_str())];
+        let (refreshed, out) = tokio::join!(
+            refresh(app, &cookie),
+            call(app, "POST", "/auth/logout", &headers, None),
+        );
+        assert_eq!(out.status, 204);
+        assert_eq!(me(app, &session).await.status, 401);
+        match refreshed.status {
+            200 => {
+                assert_eq!(me(app, &refreshed).await.status, 401);
+                assert_eq!(refresh(app, &refreshed.cookie()).await.status, 401);
+            }
+            401 => {}
+            other => panic!("{other} {}", refreshed.body),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_setups_create_one_owner() {
+    let fixture = empty().await;
+    let token = issue_setup_token(&fixture.db, &fixture.keys).await.unwrap();
+    let (a, b) = tokio::join!(
+        call(
+            &fixture.app,
+            "POST",
+            "/auth/setup",
+            &[],
+            Some(setup_body(&token))
+        ),
+        call(
+            &fixture.app,
+            "POST",
+            "/auth/setup",
+            &[],
+            Some(setup_body(&token))
+        ),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [200, 404], "{} {}", a.body, b.body);
+}
+
+#[tokio::test]
+async fn auth_posts_require_a_trusted_origin() {
+    let (fixture, _) = seeded().await;
+    let app = app_with(&fixture, false, "https://shop.example.com");
+    for path in [
+        "/auth/login",
+        "/auth/setup",
+        "/auth/refresh",
+        "/auth/logout",
+    ] {
+        for headers in [
+            vec![("origin", "https://evil.example.com")],
+            vec![("origin", "null")],
+            vec![("sec-fetch-site", "same-site")],
+            vec![
+                ("origin", "http://other.example.com"),
+                ("host", "other.example.com"),
+            ],
+        ] {
+            let reply = call(&app, "POST", path, &headers, credentials()).await;
+            assert_eq!(
+                (reply.status, reply.code()),
+                (403, "origin_not_allowed"),
+                "{path}"
+            );
+        }
+        let ok = call(
+            &app,
+            "POST",
+            path,
+            &[
+                ("origin", "https://shop.example.com"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            credentials(),
+        )
+        .await;
+        assert_ne!(ok.status, 403, "{path}");
+    }
+
+    let dev = app_with(&fixture, true, "http://localhost:8080");
+    let local = [
+        ("origin", "http://127.0.0.1:8080"),
+        ("host", "127.0.0.1:8080"),
+    ];
+    assert_eq!(
+        call(&dev, "POST", "/auth/logout", &local, None)
+            .await
+            .status,
+        204
+    );
+    let foreign = [
+        ("origin", "http://127.0.0.1:9000"),
+        ("host", "127.0.0.1:8080"),
+    ];
+    assert_eq!(
+        call(&dev, "POST", "/auth/logout", &foreign, None)
+            .await
+            .status,
+        403
+    );
 }

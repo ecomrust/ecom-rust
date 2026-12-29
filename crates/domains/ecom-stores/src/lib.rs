@@ -179,33 +179,80 @@ pub async fn store_name(tx: &Tx) -> Result<Option<String>, StoreError> {
         .map_err(|e| StoreError(e.to_string()))
 }
 
-fn default_currency(country: &str) -> &'static str {
-    match country {
-        "US" => "USD",
-        "GB" => "GBP",
-        "CA" => "CAD",
-        "AU" => "AUD",
-        "JP" => "JPY",
-        _ => "EUR",
+#[derive(Debug, Clone)]
+pub struct StoreContext {
+    pub name: String,
+    pub content_locale: String,
+    pub default_currency: String,
+    pub default_country: String,
+    pub currencies: Vec<String>,
+    pub locales: Vec<String>,
+}
+
+/// The store's identity and the currencies and locales its markets offer.
+pub async fn store_context(tx: &Tx) -> Result<Option<StoreContext>, StoreError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT s.name, s.content_locale, m.currency::text AS currency, m.default_locale, \
+             m.default_country_code FROM stores s JOIN markets m ON m.store_id = s.id \
+             WHERE s.id = $1::uuid AND s.deleted_at IS NULL AND m.deleted_at IS NULL \
+             ORDER BY m.is_default DESC, m.position"
+        }
+        Dialect::Sqlite => {
+            "SELECT s.name, s.content_locale, m.currency, m.default_locale, \
+             m.default_country_code FROM stores s JOIN markets m ON m.store_id = s.id \
+             WHERE s.id = ? AND s.deleted_at IS NULL AND m.deleted_at IS NULL \
+             ORDER BY m.is_default DESC, m.position"
+        }
+    };
+    let db = |e: sea_orm::DbErr| StoreError(e.to_string());
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            sql::backend(tx.dialect()),
+            sql,
+            [sql::uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(db)?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let text = |row: &sea_orm::QueryResult, col: &str| row.try_get::<String>("", col).map_err(db);
+    let content_locale = text(first, "content_locale")?;
+    let mut context = StoreContext {
+        name: text(first, "name")?,
+        default_currency: text(first, "currency")?,
+        default_country: text(first, "default_country_code")?,
+        currencies: Vec::new(),
+        locales: vec![content_locale.clone()],
+        content_locale,
+    };
+    for row in &rows {
+        let currency = text(row, "currency")?;
+        if !context.currencies.contains(&currency) {
+            context.currencies.push(currency);
+        }
+        let locale = text(row, "default_locale")?;
+        if !context.locales.contains(&locale) {
+            context.locales.push(locale);
+        }
     }
+    Ok(Some(context))
+}
+
+fn default_currency(country: &str) -> &'static str {
+    ecom_types::geo::find_country(country).map_or("EUR", |c| c.currency)
 }
 
 fn default_locale(country: &str) -> &'static str {
-    match country {
-        "US" | "GB" | "CA" | "AU" => "en",
-        "JP" => "ja",
-        "DE" => "de",
-        "FR" => "fr",
-        _ => "en",
-    }
+    ecom_types::geo::find_country(country).map_or("en", |c| c.locale)
 }
 
 fn country_name(country: &str) -> String {
-    match country {
-        "US" => "United States".into(),
-        "GB" => "United Kingdom".into(),
-        _ => country.to_string(),
-    }
+    ecom_types::geo::find_country(country)
+        .map_or(country, |c| c.name)
+        .to_string()
 }
 
 fn store_code(name: &str) -> String {

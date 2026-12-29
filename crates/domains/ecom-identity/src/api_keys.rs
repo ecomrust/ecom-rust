@@ -83,3 +83,29 @@ pub async fn create(
         plaintext_token: plaintext,
     })
 }
+
+/// Whether the publishable key is held by a storefront server.
+pub async fn is_server_side(tx: &ecom_kernel::Tx, id: Uuid) -> Result<bool, IdentityError> {
+    let internal = |e: sea_orm::DbErr| IdentityError::new("internal_error", e.to_string());
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT CASE WHEN server_side THEN 1 ELSE 0 END AS server_side FROM api_keys \
+             WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT server_side FROM api_keys WHERE store_id = ? AND id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [uuid_val(tx.dialect(), tx.store_id()), uuid_val(tx.dialect(), id)],
+        ))
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| IdentityError::new("internal_error", "api key was not found"))?;
+    let flag: i32 = row.try_get("", "server_side").map_err(internal)?;
+    Ok(flag != 0)
+}

@@ -65,6 +65,7 @@ async fn openapi_reports_3_1() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     for path in [
+        "/api/v1/store/store",
         "/api/v1/store/products",
         "/api/v1/store/products/filters",
         "/api/v1/store/categories",
@@ -96,6 +97,13 @@ async fn openapi_reports_3_1() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     for path in [
+        "/api/v1/admin/auth/login",
+        "/api/v1/admin/auth/refresh",
+        "/api/v1/admin/auth/logout",
+        "/api/v1/admin/auth/setup",
+        "/api/v1/admin/auth/setup/countries",
+        "/api/v1/admin/me",
+        "/api/v1/admin/dashboard_context",
         "/api/v1/admin/orders",
         "/api/v1/admin/orders/{id}",
         "/api/v1/admin/orders/{id}/cancel",
