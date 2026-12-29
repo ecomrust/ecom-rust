@@ -3,6 +3,7 @@ mod files;
 mod idempotency;
 mod middleware;
 mod openapi;
+mod purchase;
 mod query;
 mod routing;
 mod state;
@@ -46,6 +47,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .post("/auth/register", Access::Storefront, surfaces::store::auth_register)
         .post("/auth/login", Access::Storefront, surfaces::store::auth_login)
+        .get(
+            "/delivery_methods",
+            Access::Storefront,
+            surfaces::store::delivery_methods_index,
+        )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
         .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)
@@ -54,10 +60,25 @@ pub fn build_router(state: AppState) -> Router {
             Access::Purchase,
             surfaces::store::cart_add_item,
         )
+        .patch(
+            "/carts/{id}/items/{item_id}",
+            Access::Purchase,
+            surfaces::store::cart_update_item,
+        )
+        .delete(
+            "/carts/{id}/items/{item_id}",
+            Access::Purchase,
+            surfaces::store::cart_remove_item,
+        )
         .post(
             "/carts/{id}/associate",
             Access::Customer,
             surfaces::store::cart_associate,
+        )
+        .get(
+            "/carts/{id}/payment_methods",
+            Access::Purchase,
+            surfaces::store::cart_payment_methods,
         )
         .post(
             "/carts/{id}/payments",
@@ -216,6 +237,11 @@ pub fn build_router(state: AppState) -> Router {
             "/orders/{id}",
             Access::Permission(PermissionKey::from_static("read_orders")),
             surfaces::admin::orders_show,
+        )
+        .get(
+            "/orders/{id}/payments",
+            Access::Permission(PermissionKey::from_static("read_payments")),
+            surfaces::admin::orders_payments,
         )
         .post(
             "/orders/{id}/cancel",

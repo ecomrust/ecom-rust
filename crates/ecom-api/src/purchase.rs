@@ -1,0 +1,134 @@
+//! Cart, order and payment JSON shared by the store and admin surfaces.
+
+use ecom_checkout::{CartBody, LineBody, RequirementView};
+use ecom_kernel::Tx;
+use ecom_payments::reads::PaymentBody;
+use serde_json::{Value, json};
+
+use crate::error::ApiError;
+
+pub fn list(data: Vec<Value>) -> Value {
+    json!({ "data": data, "meta": { "next_cursor": null, "has_more": false } })
+}
+
+pub fn requirements_json(requirements: &[RequirementView]) -> Value {
+    requirements
+        .iter()
+        .map(|row| json!({ "code": row.code, "step": row.step }))
+        .collect()
+}
+
+pub fn payment_json(payment: &PaymentBody) -> Value {
+    json!({
+        "id": payment.id,
+        "payment_method_id": payment.payment_method_id,
+        "status": payment.status,
+        "amount": payment.amount,
+        "currency": payment.currency,
+        "outcome_unknown": payment.outcome_unknown,
+        "payment_method": { "id": payment.payment_method_id, "name": payment.method_name },
+    })
+}
+
+fn line_json(item: &LineBody) -> Value {
+    json!({
+        "id": item.id,
+        "variant_id": item.variant_id,
+        "product_id": item.product_id,
+        "quantity": item.quantity,
+        "price": item.price,
+        "amount": item.amount,
+        "name": item.name,
+        "sku": item.sku,
+        "options_text": item.options_text,
+    })
+}
+
+/// Commit `tx` and return the cart with its payments, read on that same transaction.
+pub async fn cart_response(
+    tx: Tx,
+    cart: &CartBody,
+    token: Option<&str>,
+) -> Result<axum::Json<Value>, ApiError> {
+    let payments = ecom_payments::reads::for_cart(&tx, cart.id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    let address = cart.shipping_address.as_ref().map(|a| {
+        json!({
+            "id": cart.ship_address_id,
+            "first_name": a.first_name,
+            "last_name": a.last_name,
+            "address1": a.address1,
+            "address2": a.address2,
+            "city": a.city,
+            "state_code": a.state_code,
+            "postal_code": a.postal_code,
+            "country_code": a.country_code,
+        })
+    });
+    Ok(axum::Json(json!({
+        "id": cart.id,
+        "token": token,
+        "email": cart.email,
+        "currency": cart.currency,
+        "item_total": cart.item_total,
+        "delivery_total": cart.delivery_total,
+        "total": cart.total,
+        "total_quantity": cart.total_quantity,
+        "totals_stale": cart.totals_stale,
+        "delivery_method_id": cart.delivery_method_id,
+        "shipping_address": address,
+        "customer_id": cart.customer_id,
+        "current_step": cart.current_step,
+        "completed_steps": cart.completed_steps,
+        "completed_at": cart.completed_at,
+        "order_id": cart.order_id,
+        "requirements": requirements_json(&cart.requirements),
+        "items": cart.items.iter().map(line_json).collect::<Vec<_>>(),
+        "payments": payments.iter().map(payment_json).collect::<Vec<_>>(),
+    })))
+}
+
+pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
+    json!({
+        "id": order.id,
+        "number": order.number,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "fulfillment_status": "unfulfilled",
+        "cart_id": order.cart_id,
+        "email": order.email,
+        "currency": order.currency,
+        "item_total": order.item_total,
+        "delivery_total": order.delivery_total,
+        "discount_total": order.discount_total,
+        "additional_tax_total": order.additional_tax_total,
+        "total": order.total,
+        "total_quantity": order.total_quantity,
+        "completed_at": order.completed_at,
+        "canceled_at": order.canceled_at,
+        "created_at": order.created_at,
+    })
+}
+
+/// Order detail with its lines. Payments are inlined only where `with_payments` allows it.
+pub async fn order_detail(
+    tx: Tx,
+    order: &ecom_orders::OrderBody,
+    with_payments: bool,
+) -> Result<Value, ApiError> {
+    let lines = ecom_orders::order_lines(&tx, order.id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let mut body = order_json(order);
+    body["items"] = lines.iter().map(line_json).collect();
+    if with_payments {
+        let payments = ecom_payments::reads::for_order(&tx, order.id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        body["payments"] = payments.iter().map(payment_json).collect();
+    }
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(body)
+}

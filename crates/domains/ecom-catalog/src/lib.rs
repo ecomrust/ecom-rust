@@ -1079,7 +1079,12 @@ pub async fn store_product(
     if !visible.contains(&id) {
         return Err(WorkflowError::new("not_found", "product was not found"));
     }
-    load_product(tx, ports, id).await
+    let product = load_product(tx, ports, id).await?;
+    // An archive may have committed since the visibility check.
+    if product.status != "active" {
+        return Err(WorkflowError::new("not_found", "product was not found"));
+    }
+    Ok(product)
 }
 
 async fn require_product(tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
@@ -1340,34 +1345,6 @@ async fn variant_views(
         .collect()
 }
 
-async fn stock_count(tx: &Tx, variant_id: Uuid) -> Result<i32, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT COALESCE(SUM(count_on_hand), 0)::bigint AS stock FROM stock_levels \
-             WHERE store_id = $1::uuid AND variant_id = $2::uuid AND deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT COALESCE(SUM(count_on_hand), 0) AS stock FROM stock_levels \
-             WHERE store_id = ? AND variant_id = ? AND deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), variant_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("internal_error", "stock missing"))?;
-    let stock: i64 = row.try_get("", "stock").map_err(db_err)?;
-    Ok(stock as i32)
-}
-
 pub async fn create_option_type(
     tx: &mut Tx,
     label: &str,
@@ -1400,7 +1377,7 @@ pub async fn create_option_type(
         .await
         .map_err(|_| WorkflowError::new("validation_error", "option type name is already used"))?;
     for (position, value_label) in values.iter().enumerate() {
-        create_option_value(tx, id, value_label, position as i32).await?;
+        create_option_value(tx, id, value_label, None, position as i32).await?;
     }
     tx.emit(
         "option_type.created",
@@ -1439,21 +1416,21 @@ pub async fn update_option_type(
     if let Some(values) = patch.option_values {
         let mut kept = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
         for (value_id, value_label) in &values {
             let value_label = require_name(value_label)?;
-            let name = match value_id {
-                Some(value_id) => {
-                    let existing = current
-                        .values
-                        .iter()
-                        .find(|v| v.id == *value_id)
-                        .ok_or_else(|| WorkflowError::new("not_found", "option value was not found"))?;
-                    kept.insert(*value_id);
-                    existing.name.clone()
+            if let Some(value_id) = value_id {
+                let existing = current
+                    .values
+                    .iter()
+                    .find(|v| v.id == *value_id)
+                    .ok_or_else(|| WorkflowError::new("not_found", "option value was not found"))?;
+                names.insert(existing.name.clone());
+                if !kept.insert(*value_id) {
+                    return Err(WorkflowError::new("validation_error", "option value is duplicated"));
                 }
-                None => slugify(&value_label),
-            };
-            if !names.insert(name) {
+            }
+            if !labels.insert(value_label.to_lowercase()) {
                 return Err(WorkflowError::new("validation_error", "option value is duplicated"));
             }
         }
@@ -1485,7 +1462,17 @@ pub async fn update_option_type(
                     )
                     .await?;
                 }
-                None => create_option_value(tx, id, value_label, position as i32).await?,
+                None => {
+                    // A kept value holds on to its internal name after a relabel.
+                    let base = slugify(value_label.trim());
+                    let mut name = base.clone();
+                    let mut n = 2;
+                    while !names.insert(name.clone()) {
+                        name = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    create_option_value(tx, id, value_label, Some(name), position as i32).await?
+                }
             }
         }
     }
@@ -1499,10 +1486,11 @@ async fn create_option_value(
     tx: &mut Tx,
     option_type_id: Uuid,
     label: &str,
+    name: Option<String>,
     position: i32,
 ) -> Result<(), WorkflowError> {
     let label = require_name(label)?;
-    let name = slugify(&label);
+    let name = name.unwrap_or_else(|| slugify(&label));
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "INSERT INTO option_values (id, store_id, option_type_id, name, label, position, metadata, created_at, updated_at) \
@@ -1846,12 +1834,47 @@ impl CatalogDomainPort for Catalog {
         ids: &[Uuid],
     ) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
         let mut out = std::collections::HashSet::new();
-        for id in ids {
-            if stock_count(tx, *id).await? > 0 {
-                out.insert(*id);
+        for chunk in ids.chunks(500) {
+            let (list, binds) = in_list(2, chunk);
+            let rows = all(
+                tx,
+                &format!(
+                    "SELECT v.id FROM variants v JOIN products p ON p.store_id = v.store_id AND p.id = v.product_id \
+                     WHERE v.store_id = $1 AND v.id IN ({list}) \
+                     AND v.deleted_at IS NULL AND p.deleted_at IS NULL AND p.status = 'active'"
+                ),
+                binds,
+            )
+            .await?;
+            for row in rows {
+                out.insert(uid(tx, &row, "id")?);
             }
         }
         Ok(out)
+    }
+
+    async fn options_text(&self, tx: &Tx, variant: Uuid) -> Result<String, WorkflowError> {
+        let rows = all(
+            tx,
+            "SELECT t.label AS type_label, o.label FROM variant_option_values vo \
+             JOIN variants v ON v.store_id = vo.store_id AND v.id = vo.variant_id \
+             JOIN option_values o ON o.store_id = vo.store_id AND o.id = vo.option_value_id \
+             JOIN option_types t ON t.store_id = o.store_id AND t.id = o.option_type_id \
+             LEFT JOIN product_option_types l ON l.store_id = t.store_id AND l.option_type_id = t.id \
+               AND l.product_id = v.product_id \
+             WHERE vo.store_id = $1 AND vo.variant_id = $2 \
+             ORDER BY l.id, t.position, t.id, o.position, o.id",
+            args![variant],
+        )
+        .await?;
+        let pairs = rows
+            .iter()
+            .map(|row| {
+                let label = |col| row.try_get::<String>("", col).map_err(db_err);
+                Ok(format!("{}: {}", label("type_label")?, label("label")?))
+            })
+            .collect::<Result<Vec<_>, WorkflowError>>()?;
+        Ok(pairs.join(", "))
     }
 
     async fn visible_products(

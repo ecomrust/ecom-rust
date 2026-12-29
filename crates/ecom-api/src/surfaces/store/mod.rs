@@ -1,6 +1,7 @@
 use crate::error::ApiError;
 use crate::idempotency::{self, IdempotencyClaim};
 use crate::middleware::{LocaleContext, RequestAuth};
+use crate::purchase::{self, cart_response};
 use crate::query::{query_pairs, query_value};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -74,6 +75,61 @@ pub async fn store_show(
     }))
 }
 
+#[utoipa::path(get, path = "/api/v1/store/delivery_methods", responses((status = 200, description = "Delivery methods")), tag = "store")]
+pub async fn delivery_methods_index(
+    State(state): State<crate::state::AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (store_id, channel) = request_scope(&req)?;
+    let tx = store_scope(&state, store_id, channel).await?;
+    let methods = ecom_checkout::delivery_methods(&tx)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    let data = methods.iter().map(|method| {
+        serde_json::json!({
+            "id": method.id,
+            "name": method.name,
+            "code": method.code,
+            "fulfillment_type": "shipping",
+            "is_default": method.is_default,
+        })
+    });
+    Ok(Json(purchase::list(data.collect())))
+}
+
+#[utoipa::path(get, path = "/api/v1/store/carts/{id}/payment_methods", responses((status = 200, description = "Payment methods")), tag = "store")]
+pub async fn cart_payment_methods(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, _) = cart_context(&req)?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let methods = ecom_payments::reads::storefront_methods(&tx)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    let data = methods.iter().map(|method| {
+        serde_json::json!({
+            "id": method.id,
+            "name": method.name,
+            "description": method.description,
+            "provider": method.provider,
+            "session_required": false,
+            "source_required": false,
+            "storefront_adapter": method.storefront_adapter,
+        })
+    });
+    Ok(Json(purchase::list(data.collect())))
+}
+
 #[utoipa::path(post, path = "/api/v1/store/carts", responses((status = 201, description = "Cart created")), tag = "store")]
 pub async fn cart_create(
     State(state): State<crate::state::AppState>,
@@ -88,16 +144,16 @@ pub async fn cart_create(
     }
     let created = ecom_checkout::create(
         &mut tx,
+        &state.kernel.ports,
         state.keys.pepper(),
         locale.channel_id,
         locale.market_id,
     )
     .await
     .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok((
         StatusCode::CREATED,
-        Json(cart_json(&created.cart, Some(&created.token))),
+        cart_response(tx, &created.cart, Some(&created.token)).await?,
     ))
 }
 
@@ -388,8 +444,7 @@ pub async fn cart_show(
     let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, false)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(cart_json(&cart, None)))
+    cart_response(tx, &cart, None).await
 }
 
 #[utoipa::path(patch, path = "/api/v1/store/carts/{id}", responses((status = 200, description = "Cart updated")), tag = "store")]
@@ -420,8 +475,7 @@ pub async fn cart_update(
     let cart = ecom_checkout::update(&mut tx, &state.kernel.ports, cart_id, parse_update(&body)?)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(cart_json(&cart, None)))
+    cart_response(tx, &cart, None).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/items", responses((status = 200, description = "Item added")), tag = "store")]
@@ -460,8 +514,66 @@ pub async fn cart_add_item(
     )
     .await
     .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(cart_json(&cart, None)))
+    cart_response(tx, &cart, None).await
+}
+
+#[utoipa::path(patch, path = "/api/v1/store/carts/{id}/items/{item_id}", responses((status = 200, description = "Item updated")), tag = "store")]
+pub async fn cart_update_item(
+    State(state): State<crate::state::AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let item_id = Uuid::parse_str(&item_id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let quantity = body["quantity"]
+        .as_i64()
+        .and_then(|quantity| i32::try_from(quantity).ok())
+        .ok_or_else(ApiError::validation)?;
+    edit_item(&state, &auth, claim, cart_id, item_id, quantity).await
+}
+
+#[utoipa::path(delete, path = "/api/v1/store/carts/{id}/items/{item_id}", responses((status = 200, description = "Item removed")), tag = "store")]
+pub async fn cart_remove_item(
+    State(state): State<crate::state::AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let item_id = Uuid::parse_str(&item_id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    edit_item(&state, &auth, claim, cart_id, item_id, 0).await
+}
+
+async fn edit_item(
+    state: &crate::state::AppState,
+    auth: &RequestAuth,
+    claim: Option<IdempotencyClaim>,
+    cart_id: Uuid,
+    item_id: Uuid,
+    quantity: i32,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let ports = &state.kernel.ports;
+    let cart = if quantity == 0 {
+        ecom_checkout::remove_item(&mut tx, ports, cart_id, item_id).await
+    } else {
+        ecom_checkout::update_item(&mut tx, ports, cart_id, item_id, quantity).await
+    }
+    .map_err(ApiError::from_workflow)?;
+    cart_response(tx, &cart, None).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/associate", responses((status = 200, description = "Cart associated")), tag = "store")]
@@ -497,8 +609,7 @@ pub async fn cart_associate(
     let cart = ecom_checkout::associate(&mut tx, &state.kernel.ports, cart_id, customer_id, &email)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(cart_json(&cart, None)))
+    cart_response(tx, &cart, None).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/auth/register", responses((status = 201, description = "Customer registered")), tag = "store")]
@@ -600,6 +711,8 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
             first_name: value["first_name"].as_str().map(str::to_string),
             last_name: value["last_name"].as_str().map(str::to_string),
             address1: value["address1"].as_str().map(str::to_string),
+            address2: value["address2"].as_str().map(str::to_string),
+            state_code: value["state_code"].as_str().map(str::to_string),
             city: value["city"].as_str().unwrap_or("").to_string(),
             postal_code: value["postal_code"].as_str().map(str::to_string),
             country_code: value["country_code"].as_str().unwrap_or("").to_string(),
@@ -610,61 +723,6 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
         email,
         shipping_address,
         delivery_method_id,
-    })
-}
-
-fn cart_json(cart: &ecom_checkout::CartBody, token: Option<&str>) -> serde_json::Value {
-    serde_json::json!({
-        "id": cart.id,
-        "token": token,
-        "email": cart.email,
-        "currency": cart.currency,
-        "item_total": cart.item_total,
-        "delivery_total": cart.delivery_total,
-        "total": cart.total,
-        "total_quantity": cart.total_quantity,
-        "delivery_method_id": cart.delivery_method_id,
-        "customer_id": cart.customer_id,
-        "current_step": cart.current_step,
-        "completed_steps": cart.completed_steps,
-        "requirements": cart.requirements.iter().map(|row| serde_json::json!({
-            "code": row.code,
-            "step": row.step,
-        })).collect::<Vec<_>>(),
-        "items": cart.items.iter().map(|item| serde_json::json!({
-            "id": item.id,
-            "variant_id": item.variant_id,
-            "quantity": item.quantity,
-            "price": item.price,
-            "name": item.name,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-fn order_json(order: &ecom_checkout::CompletedOrder) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "order",
-        "order": {
-            "id": order.order_id,
-            "number": order.number,
-            "status": order.status,
-            "total": order.total,
-            "currency": order.currency,
-        }
-    })
-}
-
-fn placed_json(order: &ecom_orders::OrderBody) -> serde_json::Value {
-    serde_json::json!({
-        "id": order.id,
-        "number": order.number,
-        "status": order.status,
-        "payment_status": order.payment_status,
-        "cart_id": order.cart_id,
-        "email": order.email,
-        "currency": order.currency,
-        "total": order.total,
-        "total_quantity": order.total_quantity,
     })
 }
 
@@ -704,7 +762,8 @@ pub async fn cart_payment(
         &state.kernel.ports,
         cart_id,
         method_id,
-        body.get("provider_data").cloned(),
+        // Shoppers cannot reach the provider's test hooks.
+        None,
     )
     .await
     .map_err(ApiError::from_workflow)?;
@@ -742,7 +801,7 @@ pub async fn cart_complete(
     let expected = body
         .get("expected_total")
         .and_then(|value| value.as_str());
-    let order = ecom_checkout::complete(
+    let completed = ecom_checkout::complete(
         &state.db,
         &state.kernel.ports,
         &ctx,
@@ -751,9 +810,28 @@ pub async fn cart_complete(
         auth.customer_id,
         expected,
     )
-    .await
-    .map_err(ApiError::from_workflow)?;
-    Ok(Json(order_json(&order)))
+    .await;
+    let order = match completed {
+        Ok(order) => order,
+        Err(err) => {
+            let mut err = ApiError::from_workflow(err);
+            if err.code == "checkout_incomplete" {
+                let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+                let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, true)
+                    .await
+                    .map_err(ApiError::from_workflow)?;
+                tx.commit().await.map_err(|_| ApiError::internal())?;
+                err.details.insert("requirements".into(), purchase::requirements_json(&cart.requirements));
+            }
+            return Err(err);
+        }
+    };
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let order = ecom_orders::load_order(&tx, order.order_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let order = purchase::order_detail(tx, &order, true).await?;
+    Ok(Json(serde_json::json!({ "kind": "order", "order": order })))
 }
 
 #[utoipa::path(get, path = "/api/v1/store/orders/{id}", responses((status = 200, description = "Store order")), tag = "store")]
@@ -773,8 +851,7 @@ pub async fn order_show(
     let order = ecom_orders::load_order(&tx, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(placed_json(&order)))
+    purchase::order_detail(tx, &order, true).await.map(Json)
 }
 
 #[utoipa::path(post, path = "/api/v1/store/orders/{id}/cancel", responses((status = 200, description = "Order canceled")), tag = "store")]
@@ -797,6 +874,5 @@ pub async fn order_cancel(
     let order = ecom_orders::cancel_order(&mut tx, &state.kernel.ports, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(placed_json(&order)))
+    purchase::order_detail(tx, &order, true).await.map(Json)
 }

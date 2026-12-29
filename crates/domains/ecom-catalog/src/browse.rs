@@ -58,7 +58,8 @@ pub async fn store_products(
     } else {
         None
     };
-    let products = load_products(tx, ports, &visible).await?;
+    let mut products = load_products(tx, ports, &visible).await?;
+    products.retain(|product| product.status == "active");
     Ok(StoreProductPage {
         products,
         next_cursor,

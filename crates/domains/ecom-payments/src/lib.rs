@@ -1,5 +1,6 @@
 //! Offline checkout payments. Claims persist before the WASM provider call.
 
+pub mod reads;
 mod sql;
 
 use std::str::FromStr;
@@ -141,11 +142,13 @@ pub async fn create_for_cart(
     if amount <= Decimal::ZERO {
         return Err(WorkflowError::new("nothing_owed", "nothing is owed"));
     }
-    let method_id = match method_id {
-        Some(id) => id,
-        None => default_method(tx).await?,
-    };
-    require_method(tx, method_id).await?;
+    // Only the methods the storefront lists can take a cart payment.
+    let method_id = reads::storefront_methods(tx)
+        .await?
+        .into_iter()
+        .map(|method| method.id)
+        .find(|id| method_id.is_none_or(|wanted| wanted == *id))
+        .ok_or_else(|| WorkflowError::new("payment_method_unavailable", "payment method is unavailable"))?;
     invalidate_checkout(tx, cart_id).await?;
     let id = Uuid::now_v7();
     let metadata = provider_data.unwrap_or(serde_json::json!({}));
@@ -210,58 +213,6 @@ pub async fn wasm_provider_ms(tx: &Tx, order_id: Uuid) -> Result<Option<i32>, Wo
             .ok()
             .flatten()
     }))
-}
-
-async fn default_method(tx: &Tx) -> Result<Uuid, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM payment_methods WHERE store_id = $1::uuid AND active AND deleted_at IS NULL ORDER BY position, id LIMIT 1"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM payment_methods WHERE store_id = ? AND active = 1 AND deleted_at IS NULL ORDER BY position, id LIMIT 1"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [uuid_val(tx.dialect(), tx.store_id())],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("payment_method_unavailable", "no payment method"))?;
-    parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)
-}
-
-async fn require_method(tx: &Tx, method_id: Uuid) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM payment_methods WHERE store_id = $1::uuid AND id = $2::uuid AND active AND deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM payment_methods WHERE store_id = ? AND id = ? AND active = 1 AND deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), method_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    if row.is_none() {
-        return Err(WorkflowError::new(
-            "payment_method_unavailable",
-            "payment method is unavailable",
-        ));
-    }
-    Ok(())
 }
 
 async fn invalidate_checkout(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
@@ -794,6 +745,38 @@ impl PaymentPort for Payments {
         Ok(vec![MethodOffer {
             method: "offline".into(),
         }])
+    }
+
+    async fn processing_owners(
+        &self,
+        tx: &Tx,
+    ) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+        reads::processing_owners(tx).await
+    }
+
+    async fn void_pending(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
+        let sql = match tx.dialect() {
+            Dialect::Postgres => {
+                "UPDATE payments SET status = 'void', previous_status = status, updated_at = now() \
+                 WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'pending'"
+            }
+            Dialect::Sqlite => {
+                "UPDATE payments SET status = 'void', previous_status = status, updated_at = datetime('now') \
+                 WHERE store_id = ? AND order_id = ? AND status = 'pending'"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), owner),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
     }
 
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {

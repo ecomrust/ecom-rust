@@ -309,11 +309,17 @@ async fn fill_cart(shop: &Shop, variant: Uuid, quantity: i32) -> (String, String
 }
 
 async fn pay(shop: &Shop, cart_id: &str, token: &str, unknown: bool) {
-    let body = if unknown {
-        serde_json::json!({ "provider_data": { "outcome": "unknown" } })
-    } else {
-        serde_json::json!({})
-    };
+    if unknown {
+        let mut tx = begin(shop).await;
+        let cart = Uuid::parse_str(cart_id).unwrap();
+        let data = serde_json::json!({ "outcome": "unknown" });
+        ecom_payments::create_for_cart(&mut tx, &shop.ports, cart, None, Some(data))
+            .await
+            .expect("seed unknown outcome");
+        tx.commit().await.expect("commit");
+        return;
+    }
+    let body = serde_json::json!({});
     let (status, paid) = call(
         shop.app.clone(),
         "POST",
@@ -1141,7 +1147,21 @@ async fn assert_edits_refused(
 ) {
     let mut member = guest(shop, token);
     member.push(("authorization", format!("Bearer {access}")));
+    let (_, cart) = call(shop.app.clone(), "GET", &format!("/api/v1/store/carts/{cart_id}"), &guest(shop, token), None).await;
+    let line = cart["items"][0]["id"].as_str().expect("line");
     let edits = [
+        (
+            "PATCH",
+            format!("/api/v1/store/carts/{cart_id}/items/{line}"),
+            guest(shop, token),
+            serde_json::json!({ "quantity": 2 }),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/store/carts/{cart_id}/items/{line}"),
+            guest(shop, token),
+            serde_json::json!({}),
+        ),
         (
             "POST",
             format!("/api/v1/store/carts/{cart_id}/items"),
@@ -1769,6 +1789,7 @@ enum Interference {
     None,
     MissingDraft,
     Decline,
+    Archive,
 }
 
 #[async_trait::async_trait]
@@ -1796,6 +1817,16 @@ impl ecom_kernel::ports::OrderPort for InterferingOrders {
                     return Ok(Some(ecom_kernel::ports::dto::PlacedOrders {
                         order_id: Uuid::now_v7(),
                     }));
+                }
+                Interference::Archive => {
+                    tx.conn()
+                        .execute_raw(sql_for(
+                            tx,
+                            "UPDATE products SET status = 'archived' WHERE store_id = $1::uuid",
+                            "UPDATE products SET status = 'archived' WHERE store_id = ?",
+                        ))
+                        .await
+                        .expect("archive");
                 }
                 Interference::Decline => {
                     // Stands in for a sibling whose attempt failed before this lock was taken.
@@ -2094,4 +2125,379 @@ async fn preflight_tolerates_a_discarded_draft() {
     .await
     .expect("complete");
     assert_eq!(placed.status, "placed");
+}
+
+async fn cart_of(shop: &Shop, cart_id: &str, token: &str) -> serde_json::Value {
+    let (status, cart) = call(shop.app.clone(), "GET", &format!("/api/v1/store/carts/{cart_id}"), &guest(shop, token), None).await;
+    assert_eq!(status, 200, "{cart}");
+    cart
+}
+
+async fn as_admin(shop: &Shop, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    call(shop.app.clone(), method, &format!("/api/v1/admin{path}"), &admin(shop), body).await
+}
+
+async fn as_store(shop: &Shop, method: &str, path: &str, token: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    call(shop.app.clone(), method, &format!("/api/v1/store{path}"), &guest(shop, token), body).await
+}
+
+#[tokio::test]
+async fn cart_reads_report_completion_and_unknown_outcomes() {
+    let (shop, provider) = fake_shop("reads@example.com", "Reads Shop").await;
+    let variant = live_variant(&shop, "Reads Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let (status, paid) = as_store(
+        &shop,
+        "POST",
+        &format!("/carts/{cart_id}/payments"),
+        &token,
+        Some(serde_json::json!({ "provider_data": { "outcome": "unknown" } })),
+    )
+    .await;
+    assert_eq!(status, 201, "{paid}");
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(provider.calls.lock().unwrap()[0]["provider_data"], serde_json::json!({}));
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert!(cart["completed_at"].as_str().unwrap().ends_with('Z'), "{cart}");
+    assert_eq!(cart["order_id"], placed["order"]["id"]);
+    assert_eq!(cart["payments"][0]["status"], "pending");
+
+    let product = cart["items"][0]["product_id"].as_str().unwrap().to_string();
+    let other = live_variant(&shop, "Gone Tote", 5).await;
+    let (gone_id, gone_token) = fill_cart(&shop, other, 1).await;
+    pay(&shop, &gone_id, &gone_token, false).await;
+    let gone = cart_of(&shop, &gone_id, &gone_token).await["items"][0]["product_id"].as_str().unwrap().to_string();
+    for id in [&product, &gone] {
+        let (status, out) = as_admin(&shop, "DELETE", &format!("/products/{id}"), None).await;
+        assert!(status < 300, "{out}");
+    }
+    let (_, read) = as_store(&shop, "GET", &format!("/carts/{cart_id}"), &token, None).await;
+    assert_eq!(read, cart);
+    let (status, refused) = complete(&shop, &gone_id, &gone_token).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "checkout_incomplete");
+    assert_eq!(refused["error"]["details"]["requirements"][0]["code"], "not_orderable");
+    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_outcome_shows_on_the_cart_read() {
+    let shop = shop("unknownread@example.com", "Unknown Read").await;
+    let variant = live_variant(&shop, "Unknown Tote", 2).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, true).await;
+    let (status, out) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(out["error"]["code"], "provider_outcome_unknown", "{status} {out}");
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    let payment = &cart["payments"][0];
+    assert_eq!(payment["status"], "processing");
+    assert_eq!(payment["outcome_unknown"], true);
+    assert!(payment.get("provider_data").is_none() && payment.get("metadata").is_none());
+    assert!(cart["order_id"].is_null());
+
+    let (_, listed) = as_admin(&shop, "GET", "/orders", None).await;
+    let draft = &listed["data"][0];
+    assert_eq!(draft["status"], "draft", "{listed}");
+    assert_eq!(draft["payment_status"], "processing");
+    let id = draft["id"].as_str().unwrap();
+    let (status, detail) = as_admin(&shop, "GET", &format!("/orders/{id}"), None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["payment_status"], "processing");
+    let (status, payments) = as_admin(&shop, "GET", &format!("/orders/{id}/payments"), None).await;
+    assert_eq!(status, 200, "{payments}");
+    assert_eq!(payments["data"][0]["status"], "processing");
+    assert_eq!(payments["data"][0]["outcome_unknown"], true);
+    assert_eq!(payments["data"][0]["payment_method"]["name"], "Pay later");
+    assert_eq!(as_store(&shop, "GET", &format!("/orders/{id}"), &token, None).await.0, 404);
+}
+
+#[tokio::test]
+async fn orders_show_lines_totals_and_payments() {
+    let (shop, _) = fake_shop("orders@example.com", "Orders Shop").await;
+    let variant = live_variant(&shop, "Order Tote", 5).await;
+    let (_, products) = as_admin(&shop, "GET", "/products", None).await;
+    let product = products["data"][0]["id"].as_str().expect("product").to_string();
+    let (_, size) = as_admin(&shop, "POST", "/option_types", Some(serde_json::json!({"label": "Size", "values": ["M"]}))).await;
+    let (status, out) = as_admin(
+        &shop,
+        "PATCH",
+        &format!("/products/{product}/variants/{variant}"),
+        Some(serde_json::json!({"options": [{"option_type_id": size["id"], "option_value_id": size["values"][0]["id"]}]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+
+    let (cart_id, token) = fill_cart(&shop, variant, 2).await;
+    pay(&shop, &cart_id, &token, false).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = &placed["order"];
+    let id = order["id"].as_str().unwrap().to_string();
+    assert_eq!(order["items"][0]["options_text"], "Size: M");
+    assert_eq!(order["items"][0]["amount"], "36.00");
+    assert_eq!(order["item_total"], "36.00");
+    assert_eq!(order["delivery_total"], "0.00");
+    assert_eq!(order["discount_total"], "0.00");
+    assert_eq!(order["additional_tax_total"], "0.00");
+    assert!(order["completed_at"].is_string() && order["created_at"].is_string());
+    assert!(order["canceled_at"].is_null());
+    assert_eq!(order["payments"].as_array().unwrap().len(), 1, "{order}");
+    let path = format!("/orders/{id}");
+    assert_eq!(&as_store(&shop, "GET", &path, &token, None).await.1, order);
+
+    // A draft with no payment in flight stays hidden.
+    let (other_id, other_token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &other_id, &other_token, false).await;
+    let mut tx = begin(&shop).await;
+    let hidden = ecom_orders::create_from_cart(&mut tx, Uuid::parse_str(&other_id).unwrap()).await.unwrap().order_id;
+    tx.commit().await.unwrap();
+    assert_eq!(as_admin(&shop, "GET", &format!("/orders/{hidden}"), None).await.0, 404);
+    assert_eq!(as_admin(&shop, "GET", &format!("/orders/{hidden}/payments"), None).await.0, 404);
+    assert_eq!(as_store(&shop, "GET", &format!("/orders/{hidden}"), &other_token, None).await.0, 404);
+
+    let (_, listed) = as_admin(&shop, "GET", "/orders", None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1, "{listed}");
+    let row = &listed["data"][0];
+    assert_eq!(row["fulfillment_status"], "unfulfilled");
+    assert_eq!(row["item_total"], "36.00");
+    assert_eq!(row["completed_at"], order["completed_at"]);
+    let (_, detail) = as_admin(&shop, "GET", &path, None).await;
+    assert_eq!(detail["items"], order["items"]);
+    assert!(detail.get("payments").is_none());
+    let (_, payments) = as_admin(&shop, "GET", &format!("{path}/payments"), None).await;
+    assert_eq!(payments["data"], order["payments"]);
+    assert_eq!(payments["data"][0]["status"], "pending");
+
+    let (status, out) = as_admin(&shop, "DELETE", &format!("/products/{product}"), None).await;
+    assert!(status < 300, "{out}");
+    assert_eq!(&as_store(&shop, "GET", &path, &token, None).await.1, order);
+    let (status, canceled) = as_store(&shop, "POST", &format!("{path}/cancel"), &token, None).await;
+    assert_eq!(status, 200, "{canceled}");
+    assert_eq!(canceled["items"], order["items"]);
+    assert!(canceled["canceled_at"].is_string());
+    assert_eq!(canceled["payments"][0]["status"], "void");
+    assert_eq!(canceled["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(allocated_count(&shop, variant).await, 0);
+
+    update_payments(
+        &shop,
+        r#"UPDATE roles SET is_owner = FALSE, permissions = '["read_orders"]'::jsonb WHERE store_id = $1::uuid"#,
+        r#"UPDATE roles SET is_owner = 0, permissions = '["read_orders"]' WHERE store_id = ?"#,
+    )
+    .await;
+    let (status, detail) = as_admin(&shop, "GET", &path, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(detail.get("payments").is_none());
+    assert_eq!(as_admin(&shop, "GET", &format!("{path}/payments"), None).await.0, 403);
+}
+
+fn spawn_store(shop: &Shop, method: &'static str, path: String, token: &str, key: Option<&str>, body: Option<serde_json::Value>) -> Complete {
+    let app = shop.app.clone();
+    let mut headers = guest(shop, token);
+    if let Some(key) = key {
+        headers.push(("idempotency-key", key.to_string()));
+    }
+    tokio::spawn(async move { call(app, method, &format!("/api/v1/store{path}"), &headers, body).await })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn line_edits_race_completion_and_cancellation() {
+    let (shop, _) = fake_shop("racelines@example.com", "Race Lines").await;
+    let first = live_variant(&shop, "Race A", 100).await;
+    let second = live_variant(&shop, "Race B", 100).await;
+    let mut placed_ids = Vec::new();
+    for round in 0..8 {
+        let (cart_id, token) = fill_cart(&shop, first, 2).await;
+        let (_, cart) = add_item(&shop, &cart_id, &token, second, 2).await;
+        pay(&shop, &cart_id, &token, false).await;
+        let line = cart["items"][round % 2]["id"].as_str().unwrap();
+        let path = format!("/carts/{cart_id}/items/{line}");
+        let edit = match round % 3 {
+            0 => spawn_store(&shop, "DELETE", path, &token, None, None),
+            1 => spawn_store(&shop, "PATCH", path, &token, None, Some(serde_json::json!({"quantity": 3}))),
+            _ => spawn_store(&shop, "PATCH", path, &token, None, Some(serde_json::json!({"quantity": 1}))),
+        };
+        let done = spawn_complete(&shop, &cart_id, &token);
+        let cancels: Vec<_> = placed_ids
+            .drain(..)
+            .map(|(id, token): (String, String)| spawn_store(&shop, "POST", format!("/orders/{id}/cancel"), &token, None, None))
+            .collect();
+        let (edited, out) = edit.await.unwrap();
+        assert!(matches!(edited, 200 | 409), "{edited} {out}");
+        let (mut status, mut placed) = done.await.unwrap();
+        if status == 409 {
+            assert_eq!(placed["error"]["code"], "cart_changed", "{placed}");
+            (status, placed) = complete(&shop, &cart_id, &token).await;
+        }
+        assert_eq!(status, 200, "{placed}");
+        for cancel in cancels {
+            let (status, out) = cancel.await.unwrap();
+            assert_eq!(status, 200, "{out}");
+            assert_eq!(out["payments"][0]["status"], "void");
+        }
+        let cart = cart_of(&shop, &cart_id, &token).await;
+        let order = &placed["order"];
+        assert_eq!(order["total"], cart["total"]);
+        assert_eq!(order["payments"][0]["amount"], cart["total"]);
+        assert_eq!(order["items"].as_array().unwrap().len(), cart["items"].as_array().unwrap().len());
+        placed_ids.push((order["id"].as_str().unwrap().to_string(), token));
+    }
+    let (status, _) = as_store(&shop, "POST", &format!("/orders/{}/cancel", placed_ids[0].0), &placed_ids[0].1, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(count(&shop, "stock_reservations", "1 = 1").await, 0);
+    assert_eq!(count(&shop, "stock_levels", "reserved_count <> 0 OR allocated_count <> 0").await, 0);
+    assert_eq!(count(&shop, "payments", "status <> 'void'").await, 0);
+
+    // Concurrent retries of one keyed edit apply once.
+    let (cart_id, token) = fill_cart(&shop, first, 1).await;
+    let line = cart_of(&shop, &cart_id, &token).await["items"][0]["id"].as_str().unwrap().to_string();
+    let path = format!("/carts/{cart_id}/items/{line}");
+    let runs: Vec<_> = (0..6).map(|_| spawn_store(&shop, "DELETE", path.clone(), &token, Some("same"), None)).collect();
+    for run in runs {
+        let (status, out) = run.await.unwrap();
+        assert!(matches!(status, 200 | 409), "{status} {out}");
+    }
+    let (status, out) = spawn_store(&shop, "DELETE", path, &token, Some("same"), None).await.unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(count(&shop, "stock_reservations", "1 = 1").await, 0);
+}
+
+#[tokio::test]
+async fn replaced_payments_survive_rollback_and_retry() {
+    use std::sync::atomic::Ordering;
+    let (shop, provider) = fake_shop("voids@example.com", "Void Shop").await;
+    let variant = live_variant(&shop, "Void Tote", 5).await;
+    let plain = live_variant(&shop, "Plain Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    // Mixed optional option snapshots on one pooled statement.
+    update_payments(
+        &shop,
+        "UPDATE line_items SET options_text = 'Size: S' WHERE store_id = $1::uuid",
+        "UPDATE line_items SET options_text = 'Size: S' WHERE store_id = ?",
+    )
+    .await;
+    add_item(&shop, &cart_id, &token, plain, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let left = "cart_id IS NOT NULL AND status = 'void'";
+    provider.decline.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, out) = complete(&shop, &cart_id, &token).await;
+        assert_eq!(out["error"]["code"], "payment_failed", "{status} {out}");
+        assert_eq!(count(&shop, "payments", left).await, 1);
+        assert_eq!(count(&shop, "payments", "order_id IS NOT NULL").await, 0);
+    }
+    provider.decline.store(false, Ordering::SeqCst);
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(placed["order"]["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(placed["order"]["items"][0]["options_text"], "Size: S");
+    assert_eq!(placed["order"]["items"][1]["options_text"], "");
+    assert_eq!(count(&shop, "payments", left).await, 1);
+
+    // A product archived between preflight and the cart lock is refused under the lock.
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let ports = interfering(
+        &shop,
+        InterferingOrders { lookups: Default::default(), at: 1, interfere: Interference::Archive, looked_up: None },
+    );
+    let calls = provider.calls.lock().unwrap().len();
+    let err = ecom_checkout::complete(
+        &shop.kernel_db,
+        &ports,
+        &TenantContext::new(shop.store_id, "test"),
+        Uuid::parse_str(&cart_id).unwrap(),
+        Some(&token),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "checkout_incomplete");
+    assert_eq!(provider.calls.lock().unwrap().len(), calls);
+    assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_complete_ignores_an_archive_during_payment() {
+    use std::sync::atomic::Ordering;
+    let (shop, provider) = fake_shop("overlaparchive@example.com", "Overlap Archive").await;
+    let variant = live_variant(&shop, "Overlap Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    provider.blocked.store(true, Ordering::SeqCst);
+    let first = spawn_complete(&shop, &cart_id, &token);
+    eventually(&shop, "payments", "status = 'processing'", 1).await;
+    update_payments(
+        &shop,
+        "UPDATE products SET status = 'archived' WHERE store_id = $1::uuid",
+        "UPDATE products SET status = 'archived' WHERE store_id = ?",
+    )
+    .await;
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(cart["requirements"][0]["code"], "not_orderable");
+    let second = spawn_complete(&shop, &cart_id, &token);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    provider.blocked.store(false, Ordering::SeqCst);
+    let (status, placed) = first.await.unwrap();
+    assert_eq!(status, 200, "{placed}");
+    let (status, joined) = second.await.unwrap();
+    assert_eq!(status, 200, "{joined}");
+    assert_eq!(joined["order"]["id"], placed["order"]["id"]);
+
+    // A paid draft resumes to placement even though its product is archived.
+    update_payments(&shop, "UPDATE orders SET status = 'draft', completed_at = NULL WHERE store_id = $1::uuid", "UPDATE orders SET status = 'draft', completed_at = NULL WHERE store_id = ?").await;
+    update_payments(&shop, "UPDATE carts SET completed_at = NULL WHERE store_id = $1::uuid", "UPDATE carts SET completed_at = NULL WHERE store_id = ?").await;
+    let (status, resumed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{resumed}");
+    assert_eq!(resumed["order"]["id"], placed["order"]["id"]);
+    assert_eq!(resumed["order"]["status"], "placed");
+}
+
+#[tokio::test]
+async fn unpaid_fresh_draft_does_not_charge_an_archived_product() {
+    let (shop, provider) = fake_shop("leftover@example.com", "Leftover").await;
+    let variant = live_variant(&shop, "Leftover Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let cart = Uuid::parse_str(&cart_id).unwrap();
+    let mut tx = begin(&shop).await;
+    ecom_orders::create_from_cart(&mut tx, cart).await.unwrap();
+    tx.commit().await.unwrap();
+    let claimed = update_payments(
+        &shop,
+        "UPDATE carts SET completing_at = now() WHERE store_id = $1::uuid",
+        "UPDATE carts SET completing_at = datetime('now') WHERE store_id = ?",
+    )
+    .await;
+    assert_eq!(claimed, 1);
+    assert_eq!(count(&shop, "payments", "order_id IS NOT NULL AND status = 'checkout'").await, 1);
+
+    // Archived between preflight and the cart lock.
+    let ports = interfering(
+        &shop,
+        InterferingOrders { lookups: Default::default(), at: 1, interfere: Interference::Archive, looked_up: None },
+    );
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let err = ecom_checkout::complete(&shop.kernel_db, &ports, &ctx, cart, Some(&token), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "checkout_incomplete");
+
+    update_payments(
+        &shop,
+        "UPDATE products SET status = 'archived' WHERE store_id = $1::uuid",
+        "UPDATE products SET status = 'archived' WHERE store_id = ?",
+    )
+    .await;
+    let (status, refused) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "checkout_incomplete");
+    assert_eq!(refused["error"]["details"]["requirements"][0]["code"], "not_orderable");
+    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(count(&shop, "payments", "status = 'checkout'").await, 1);
 }

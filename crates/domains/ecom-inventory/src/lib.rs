@@ -256,22 +256,35 @@ async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockC
     Ok(out)
 }
 
-/// Replace a cart's holds with `items`.
-async fn reserve(tx: &mut Tx, owner: Uuid, items: &[StockLine]) -> Result<(), WorkflowError> {
+/// Replace a cart's holds with `items`. When `lenient`, a short level holds only what is free.
+async fn reserve(
+    tx: &mut Tx,
+    owner: Uuid,
+    items: &[StockLine],
+    lenient: bool,
+) -> Result<(), WorkflowError> {
     let location = ensure_default_location(tx).await?;
     let held = cart_levels(tx, owner).await?;
-    lock_levels(tx, location, items, &held).await?;
+    lock_levels(tx, location, items, &held, lenient).await?;
     release_cart(tx, owner, &held).await?;
     for item in items {
-        let level = lock_level(tx, item.variant_id, location).await?;
+        let level = match lock_level(tx, item.variant_id, location).await {
+            Err(err) if lenient && err.code == "insufficient_stock" => continue,
+            level => level?,
+        };
         let line_id = line_for(tx, owner, item.variant_id).await?;
         let held = held_qty(tx, owner, level.id).await?;
         let free = level.count_on_hand - level.allocated_count - level.reserved_count + held;
-        if free < item.quantity {
-            return Err(WorkflowError::new("insufficient_stock", "not enough stock"));
+        let quantity = match free < item.quantity {
+            false => item.quantity,
+            true if lenient => free.max(0),
+            true => return Err(WorkflowError::new("insufficient_stock", "not enough stock")),
+        };
+        if quantity == 0 {
+            continue;
         }
-        let delta = item.quantity - held;
-        upsert_hold(tx, owner, level.id, line_id, item.quantity).await?;
+        let delta = quantity - held;
+        upsert_hold(tx, owner, level.id, line_id, quantity).await?;
         bump_reserved(tx, level.id, delta).await?;
     }
     Ok(())
@@ -284,6 +297,7 @@ async fn lock_levels(
     location: Uuid,
     items: &[StockLine],
     held: &[(Uuid, Uuid)],
+    lenient: bool,
 ) -> Result<(), WorkflowError> {
     let mut order: Vec<(Uuid, Option<Uuid>)> = Vec::new();
     for item in items {
@@ -301,9 +315,10 @@ async fn lock_levels(
     for (variant, level) in order {
         match level {
             Some(level) => lock_level_id(tx, level).await?,
-            None => {
-                lock_level(tx, variant, location).await?;
-            }
+            None => match lock_level(tx, variant, location).await {
+                Err(err) if lenient && err.code == "insufficient_stock" => {}
+                level => drop(level?),
+            },
         }
     }
     Ok(())
@@ -364,7 +379,7 @@ async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<()
         Some(cart_id) => cart_levels(tx, cart_id).await?,
         None => Vec::new(),
     };
-    lock_levels(tx, location, items, &cart_held).await?;
+    lock_levels(tx, location, items, &cart_held, false).await?;
     for item in items {
         let level = lock_level(tx, item.variant_id, location).await?;
         // First slice has no movement ledger, so the order hold records quantity already allocated.
@@ -1028,7 +1043,16 @@ impl InventoryPort for Inventory {
         owner: Uuid,
         items: &[StockLine],
     ) -> Result<(), WorkflowError> {
-        reserve(tx, owner, items).await
+        reserve(tx, owner, items, false).await
+    }
+
+    async fn reserve_available(
+        &self,
+        tx: &mut Tx,
+        owner: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        reserve(tx, owner, items, true).await
     }
 
     async fn release(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
