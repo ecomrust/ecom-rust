@@ -327,9 +327,11 @@ pub async fn dashboard_context(
 )]
 pub async fn login(
     State(state): State<AppState>,
+    Extension(limit): Extension<crate::middleware::EmailLimit>,
     body: JsonBody<LoginRequest>,
 ) -> Result<Response, ApiError> {
     let Json(body) = body.map_err(|_| ApiError::validation())?;
+    limit.charge(&body.email)?;
     let result = ecom_identity::login(&state.db, &state.keys, &body.email, &body.password)
         .await
         .map_err(ApiError::from_identity)?;

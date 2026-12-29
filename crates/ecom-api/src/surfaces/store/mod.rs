@@ -652,12 +652,18 @@ pub async fn auth_login(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (auth, _, _) = cart_context(&req)?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let limit = req
+        .extensions()
+        .get::<crate::middleware::EmailLimit>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
         .await
         .map_err(|_| ApiError::validation())?;
     let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
     let email = body["email"].as_str().ok_or_else(ApiError::validation)?;
     let password = body["password"].as_str().ok_or_else(ApiError::validation)?;
+    limit.charge(email)?;
     let login = ecom_identity::customer_login(&state.db, &state.keys, store_id, email, password)
         .await
         .map_err(|err| {

@@ -31,6 +31,7 @@ pub struct RequestAuth {
     pub cart_token: Option<String>,
     #[allow(dead_code)]
     pub api_key_id: Option<Uuid>,
+    pub server_side_key: bool,
     pub permissions: PermissionSet,
 }
 
@@ -79,7 +80,7 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     let mut auth = authenticate(&state, &spec, req.headers()).await?;
     resolve_tenant(&state, &spec, req.headers(), &mut auth).await?;
     plugin_snapshot(&mut req);
-    let (req, ticket) = match rate_limit(&state, &spec, &auth, req).await? {
+    let (req, ticket) = match rate_limit(&state, &spec, &auth, req)? {
         Ok(allowed) => allowed,
         Err(refused) => return Ok(refused),
     };
@@ -218,6 +219,7 @@ async fn authenticate(
             customer_id: None,
             cart_token: None,
             api_key_id: None,
+            server_side_key: false,
             permissions: PermissionSet::new(),
         });
     }
@@ -249,11 +251,11 @@ async fn authenticate_store(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let kind_ok = key_is_publishable(&tx, api_key_id).await?;
+    let key = key_is_publishable(&tx, api_key_id).await?;
     tx.rollback().await.map_err(|_| ApiError::internal())?;
-    if !kind_ok {
+    let Some(server_side_key) = key else {
         return Err(ApiError::invalid_api_key());
-    }
+    };
     let mut customer_id = None;
     if let Some(token) = bearer(headers).filter(|token| !token.starts_with("pk_")) {
         let claims = state
@@ -271,6 +273,7 @@ async fn authenticate_store(
         customer_id,
         cart_token: crate::idempotency::cart_token(headers),
         api_key_id: Some(api_key_id),
+        server_side_key,
         permissions: PermissionSet::new(),
     })
 }
@@ -294,6 +297,7 @@ async fn authenticate_admin(
         customer_id: None,
         cart_token: None,
         api_key_id: None,
+        server_side_key: false,
         permissions: PermissionSet::new(),
     })
 }
@@ -327,6 +331,7 @@ async fn authenticate_admin_secret(state: &AppState, token: &str) -> Result<Requ
         customer_id: None,
         cart_token: None,
         api_key_id: Some(api_key_id),
+        server_side_key: false,
         permissions: PermissionSet::new(),
     })
 }
@@ -604,15 +609,57 @@ pub fn limit_webhook(state: &AppState, store_id: Uuid, endpoint_id: Uuid) -> Res
     }
 }
 
+/// The per-email limit of a login or reset request. Handlers charge it with the email they parsed,
+/// and the pipeline refunds it with the address charge when the response succeeds.
+#[derive(Clone)]
+pub struct EmailLimit {
+    limiter: std::sync::Arc<RateLimiter>,
+    store: Option<Uuid>,
+    class: RouteClass,
+    charged: std::sync::Arc<std::sync::Mutex<Option<(Decision, Vec<Charge>)>>>,
+}
+
+impl EmailLimit {
+    pub fn charge(&self, email: &str) -> Result<(), ApiError> {
+        let bucket = Bucket {
+            store: self.store,
+            class: self.class,
+            client: Client::digest(&email.trim().to_ascii_lowercase()),
+        };
+        let (decision, charges) = self.limiter.check(&[bucket], Instant::now());
+        let allowed = decision.allowed;
+        *self.charged.lock().unwrap_or_else(|e| e.into_inner()) = Some((decision, charges));
+        if allowed {
+            Ok(())
+        } else {
+            Err(ApiError::rate_limit_exceeded())
+        }
+    }
+}
+
 struct Ticket {
     class: RouteClass,
     charges: Vec<Charge>,
     decision: Decision,
+    email: Option<EmailLimit>,
 }
 
 impl Ticket {
-    fn settle(self, limiter: &RateLimiter, mut response: Response) -> Response {
+    fn settle(mut self, limiter: &RateLimiter, mut response: Response) -> Response {
         let mut decision = self.decision;
+        if let Some(email) = self.email
+            && let Some((charged, charges)) =
+                email.charged.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            if !charged.allowed {
+                limit_headers(&charged, response.headers_mut());
+                return response;
+            }
+            if charged.remaining < decision.remaining {
+                decision = charged;
+            }
+            self.charges.extend(charges);
+        }
         if self.class.refunds_success() && response.status().is_success() {
             limiter.refund(&self.charges);
             decision.remaining += 1;
@@ -703,14 +750,17 @@ fn client_address(req: &Request, proxies: &[TrustedProxy]) -> IpAddr {
     let trusted = |ip: IpAddr| proxies.iter().any(|proxy| proxy.contains(ip));
     let mut client = info.0.ip();
     if trusted(client) {
-        let hops: Vec<&str> = req
+        let hops: Vec<&[u8]> = req
             .headers()
             .get_all("x-forwarded-for")
             .iter()
-            .flat_map(|value| value.to_str().unwrap_or("").split(','))
+            .flat_map(|value| value.as_bytes().split(|b| *b == b','))
             .collect();
         for hop in hops.into_iter().rev() {
-            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+            let Some(ip) = std::str::from_utf8(hop)
+                .ok()
+                .and_then(|hop| hop.trim().parse::<IpAddr>().ok())
+            else {
                 break;
             };
             client = ip;
@@ -723,29 +773,11 @@ fn client_address(req: &Request, proxies: &[TrustedProxy]) -> IpAddr {
 }
 
 /// The shopper address a server-side Store key forwards.
-async fn buyer_address(
-    state: &AppState,
-    spec: &RouteSpec,
-    auth: &RequestAuth,
-    headers: &HeaderMap,
-) -> Result<Option<(Uuid, IpAddr)>, ApiError> {
-    if spec.surface != Surface::Store || !headers.contains_key("x-ecom-buyer-ip") {
-        return Ok(None);
-    }
-    let (Some(store_id), Some(key_id)) = (auth.store_id, auth.api_key_id) else {
+fn buyer_address(auth: &RequestAuth, headers: &HeaderMap) -> Result<Option<(Uuid, IpAddr)>, ApiError> {
+    let Some(key_id) = auth.api_key_id.filter(|_| auth.server_side_key) else {
         return Ok(None);
     };
-    let ctx = TenantContext::new(store_id, format!("api_key:{key_id}"));
-    let tx = state
-        .db
-        .begin_read(&ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    let server_side = ecom_identity::api_keys::is_server_side(&tx, key_id)
-        .await
-        .map_err(ApiError::from_identity)?;
-    tx.rollback().await.map_err(|_| ApiError::internal())?;
-    if !server_side {
+    if !headers.contains_key("x-ecom-buyer-ip") {
         return Ok(None);
     }
     let mut values = headers.get_all("x-ecom-buyer-ip").iter();
@@ -764,13 +796,13 @@ async fn buyer_address(
     Ok(Some((key_id, grouped(ip))))
 }
 
-async fn rate_limit(
+fn rate_limit(
     state: &AppState,
     spec: &RouteSpec,
     auth: &RequestAuth,
     mut req: Request,
 ) -> Result<Result<(Request, Option<Ticket>), Response>, ApiError> {
-    let buyer = buyer_address(state, spec, auth, req.headers()).await?;
+    let buyer = buyer_address(auth, req.headers())?;
     let Some(class) = RouteClass::of(spec) else {
         return Ok(Ok((req, None)));
     };
@@ -779,29 +811,25 @@ async fn rate_limit(
         class,
         client,
     };
-    let mut buckets = match buyer {
+    let buckets = match buyer {
         Some((key_id, ip)) => vec![bucket(Client::Address(ip)), bucket(Client::Key(key_id))],
         None => vec![bucket(Client::Address(client_address(
             &req,
             &state.settings.trusted_proxies,
         )))],
     };
-    if matches!(class, RouteClass::Login | RouteClass::ResetRequest) {
-        let (parts, body) = req.into_parts();
-        let bytes = axum::body::to_bytes(body, spec.body_limit)
-            .await
-            .map_err(|_| ApiError::request_too_large())?;
-        // A JSON value keeps the last repeated key, as the store login handler reads it.
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(email) = value["email"].as_str()
-        {
-            buckets.push(bucket(Client::digest(&email.trim().to_ascii_lowercase())));
-        }
-        req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    }
     let (decision, charges) = state.limiter.check(&buckets, Instant::now());
     if !decision.allowed {
         return Ok(Err(refusal(&decision)));
+    }
+    let email = matches!(class, RouteClass::Login | RouteClass::ResetRequest).then(|| EmailLimit {
+        limiter: state.limiter.clone(),
+        store: auth.store_id,
+        class,
+        charged: Default::default(),
+    });
+    if let Some(email) = &email {
+        req.extensions_mut().insert(email.clone());
     }
     Ok(Ok((
         req,
@@ -809,6 +837,7 @@ async fn rate_limit(
             class,
             charges,
             decision,
+            email,
         }),
     )))
 }
@@ -1199,13 +1228,14 @@ fn store_header(headers: &HeaderMap) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
-async fn key_is_publishable(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bool, ApiError> {
+/// `Some(server_side)` for an active publishable key.
+async fn key_is_publishable(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<Option<bool>, ApiError> {
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
-            "SELECT kind, status FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
+            "SELECT kind, status, server_side FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
         }
         ecom_db::Dialect::Sqlite => {
-            "SELECT kind, status FROM api_keys WHERE store_id = ? AND id = ?"
+            "SELECT kind, status, server_side FROM api_keys WHERE store_id = ? AND id = ?"
         }
     };
     let row = tx
@@ -1221,13 +1251,17 @@ async fn key_is_publishable(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bo
         .await
         .map_err(|_| ApiError::internal())?;
     let Some(row) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let kind: String = row.try_get("", "kind").map_err(|_| ApiError::internal())?;
     let status: String = row
         .try_get("", "status")
         .map_err(|_| ApiError::internal())?;
-    Ok(kind == "publishable" && status == "active")
+    if kind == "publishable" && status == "active" {
+        Ok(Some(flag(&row, "server_side")?))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn key_is_secret(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bool, ApiError> {
@@ -1453,6 +1487,13 @@ mod tests {
         assert_eq!(address("10.0.0.1", chain, &["10.0.0.0/8"]), ip("198.51.100.7"));
         assert_eq!(address("10.0.0.1", "junk", &["10.0.0.1"]), ip("10.0.0.1"));
         assert_eq!(address("fd00::1", "198.51.100.7", &["fd00::/8"]), ip("198.51.100.7"));
+        let mut req = Request::new(axum::body::Body::empty());
+        let socket = std::net::SocketAddr::new(ip("10.0.0.1"), 1);
+        req.extensions_mut().insert(axum::extract::ConnectInfo(socket));
+        let raw = axum::http::HeaderValue::from_bytes(b"\xff, 198.51.100.7").unwrap();
+        req.headers_mut().insert("x-forwarded-for", raw);
+        let proxies = ["10.0.0.1".parse().unwrap()];
+        assert_eq!(client_address(&req, &proxies), ip("198.51.100.7"));
         assert!("10.0.0.0/33".parse::<TrustedProxy>().is_err());
         assert!("proxy".parse::<TrustedProxy>().is_err());
     }

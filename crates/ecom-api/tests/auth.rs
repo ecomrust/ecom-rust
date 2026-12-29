@@ -262,8 +262,8 @@ async fn login_rate_limit_returns_429() {
         assert_eq!(ok.headers()["ratelimit-remaining"], "5");
     }
     for _ in 0..5 {
-        let bad = login_from(app, [192, 0, 2, 1], "staff@example.com", None).await;
-        assert_eq!(bad.status(), 422);
+        let bad = login_from(app, [192, 0, 2, 1], "staff@example.com", Some("wrong-password")).await;
+        assert_eq!(bad.status(), 401);
     }
     let limited = login_from(app, [192, 0, 2, 1], "other@example.com", None).await;
     assert_eq!(limited.status(), 429);
@@ -274,6 +274,7 @@ async fn login_rate_limit_returns_429() {
 
     let same_email = login_from(app, [192, 0, 2, 2], " Staff@Example.com ", Some("correct-horse")).await;
     assert_eq!(same_email.status(), 429);
+    assert!(same_email.headers().contains_key("retry-after"));
 }
 
 async fn publishable(fixture: &Fixture, server_side: bool) -> String {
@@ -312,10 +313,10 @@ async fn store_post(app: &axum::Router, path: &str, ip: [u8; 4], headers: &[(&st
 async fn repeated_email_key_keeps_the_account_limit() {
     let fixture = seeded().await;
     let key = publishable(&fixture, false).await;
-    let body = r#"{"email":"decoy@example.com","email":"victim@example.com"}"#;
+    let body = r#"{"email":"decoy@example.com","email":"victim@example.com","password":"wrong-password"}"#;
     for n in 0..5 {
         let (status, out) = store_post(&fixture.app, "/auth/login", [192, 0, 2, n], &[("x-ecom-api-key", &key)], body).await;
-        assert_eq!(status, 422, "{out}");
+        assert_eq!(status, 401, "{out}");
     }
     let (status, out) = store_post(&fixture.app, "/auth/login", [192, 0, 2, 9], &[("x-ecom-api-key", &key)], body).await;
     assert_eq!(status, 429, "{out}");
@@ -372,4 +373,37 @@ async fn webhook_limit_is_per_endpoint() {
     }
     assert_eq!(refused.expect("endpoint limit").status(), 429);
     assert!(ecom_api::limit_webhook(&state, fixture.store_id, Uuid::now_v7()).is_ok());
+}
+
+#[tokio::test]
+async fn every_admin_login_body_form_charges_the_email() {
+    let fixture = seeded().await;
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let forms = [
+        r#"["EMAIL","wrong-password"]"#.to_string(),
+        r#"{"email":"EMAIL","password":"wrong-password","extra":1e400}"#.to_string(),
+        r#"{"email":"EMAIL","password":"wrong-password","extra":"\ud800"}"#.to_string(),
+        format!(r#"{{"email":"EMAIL","password":"wrong-password","extra":{nested}}}"#),
+    ];
+    for (i, form) in forms.iter().enumerate() {
+        let email = format!("victim{i}@example.com");
+        let body = form.replace("EMAIL", &email);
+        let send = async |n: u8| {
+            let mut request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/auth/login")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.clone()))
+                .unwrap();
+            let ip = [198, 51, i as u8, n];
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((ip, 4000))));
+            fixture.app.clone().oneshot(request).await.unwrap().status().as_u16()
+        };
+        for n in 0..5 {
+            assert_eq!(send(n).await, 401, "form {i}");
+        }
+        assert_eq!(send(9).await, 429, "form {i}");
+    }
 }
