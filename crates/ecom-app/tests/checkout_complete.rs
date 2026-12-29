@@ -2184,4 +2184,100 @@ async fn unknown_outcome_shows_on_the_cart_read() {
     assert_eq!(payment["outcome_unknown"], true);
     assert!(payment.get("provider_data").is_none() && payment.get("metadata").is_none());
     assert!(cart["order_id"].is_null());
+
+    let (_, listed) = as_admin(&shop, "GET", "/orders", None).await;
+    let draft = &listed["data"][0];
+    assert_eq!(draft["status"], "draft", "{listed}");
+    assert_eq!(draft["payment_status"], "processing");
+    let id = draft["id"].as_str().unwrap();
+    let (status, detail) = as_admin(&shop, "GET", &format!("/orders/{id}"), None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["payment_status"], "processing");
+    let (status, payments) = as_admin(&shop, "GET", &format!("/orders/{id}/payments"), None).await;
+    assert_eq!(status, 200, "{payments}");
+    assert_eq!(payments["data"][0]["status"], "processing");
+    assert_eq!(payments["data"][0]["outcome_unknown"], true);
+    assert_eq!(payments["data"][0]["payment_method"]["name"], "Pay later");
+    assert_eq!(as_store(&shop, "GET", &format!("/orders/{id}"), &token, None).await.0, 404);
+}
+
+#[tokio::test]
+async fn orders_show_lines_totals_and_payments() {
+    let (shop, _) = fake_shop("orders@example.com", "Orders Shop").await;
+    let variant = live_variant(&shop, "Order Tote", 5).await;
+    let (_, products) = as_admin(&shop, "GET", "/products", None).await;
+    let product = products["data"][0]["id"].as_str().expect("product").to_string();
+    let (_, size) = as_admin(&shop, "POST", "/option_types", Some(serde_json::json!({"label": "Size", "values": ["M"]}))).await;
+    let (status, out) = as_admin(
+        &shop,
+        "PATCH",
+        &format!("/products/{product}/variants/{variant}"),
+        Some(serde_json::json!({"options": [{"option_type_id": size["id"], "option_value_id": size["values"][0]["id"]}]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+
+    let (cart_id, token) = fill_cart(&shop, variant, 2).await;
+    pay(&shop, &cart_id, &token, false).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = &placed["order"];
+    let id = order["id"].as_str().unwrap().to_string();
+    assert_eq!(order["items"][0]["options_text"], "Size: M");
+    assert_eq!(order["items"][0]["amount"], "36.00");
+    assert_eq!(order["item_total"], "36.00");
+    assert_eq!(order["delivery_total"], "0.00");
+    assert_eq!(order["discount_total"], "0.00");
+    assert_eq!(order["additional_tax_total"], "0.00");
+    assert!(order["completed_at"].is_string() && order["created_at"].is_string());
+    assert!(order["canceled_at"].is_null());
+    assert_eq!(order["payments"].as_array().unwrap().len(), 1, "{order}");
+    let path = format!("/orders/{id}");
+    assert_eq!(&as_store(&shop, "GET", &path, &token, None).await.1, order);
+
+    // A draft with no payment in flight stays hidden.
+    let (other_id, other_token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &other_id, &other_token, false).await;
+    let mut tx = begin(&shop).await;
+    let hidden = ecom_orders::create_from_cart(&mut tx, Uuid::parse_str(&other_id).unwrap()).await.unwrap().order_id;
+    tx.commit().await.unwrap();
+    assert_eq!(as_admin(&shop, "GET", &format!("/orders/{hidden}"), None).await.0, 404);
+    assert_eq!(as_admin(&shop, "GET", &format!("/orders/{hidden}/payments"), None).await.0, 404);
+    assert_eq!(as_store(&shop, "GET", &format!("/orders/{hidden}"), &other_token, None).await.0, 404);
+
+    let (_, listed) = as_admin(&shop, "GET", "/orders", None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1, "{listed}");
+    let row = &listed["data"][0];
+    assert_eq!(row["fulfillment_status"], "unfulfilled");
+    assert_eq!(row["item_total"], "36.00");
+    assert_eq!(row["completed_at"], order["completed_at"]);
+    let (_, detail) = as_admin(&shop, "GET", &path, None).await;
+    assert_eq!(detail["items"], order["items"]);
+    assert!(detail.get("payments").is_none());
+    let (_, payments) = as_admin(&shop, "GET", &format!("{path}/payments"), None).await;
+    assert_eq!(payments["data"], order["payments"]);
+    assert_eq!(payments["data"][0]["status"], "pending");
+
+    let (status, out) = as_admin(&shop, "DELETE", &format!("/products/{product}"), None).await;
+    assert!(status < 300, "{out}");
+    assert_eq!(&as_store(&shop, "GET", &path, &token, None).await.1, order);
+    let (status, canceled) = as_store(&shop, "POST", &format!("{path}/cancel"), &token, None).await;
+    assert_eq!(status, 200, "{canceled}");
+    assert_eq!(canceled["items"], order["items"]);
+    assert!(canceled["canceled_at"].is_string());
+    assert_eq!(canceled["payments"][0]["status"], "void");
+    assert_eq!(canceled["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(allocated_count(&shop, variant).await, 0);
+
+    update_payments(
+        &shop,
+        r#"UPDATE roles SET is_owner = FALSE, permissions = '["read_orders"]'::jsonb WHERE store_id = $1::uuid"#,
+        r#"UPDATE roles SET is_owner = 0, permissions = '["read_orders"]' WHERE store_id = ?"#,
+    )
+    .await;
+    let (status, detail) = as_admin(&shop, "GET", &path, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(detail.get("payments").is_none());
+    assert_eq!(as_admin(&shop, "GET", &format!("{path}/payments"), None).await.0, 403);
 }

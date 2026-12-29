@@ -4,6 +4,7 @@ mod catalog;
 pub use catalog::*;
 
 use crate::error::ApiError;
+use crate::purchase::{self, order_json};
 use crate::state::AppState;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -38,20 +39,6 @@ fn admin_tenant(req: &axum::extract::Request) -> Result<ecom_kernel::TenantConte
     Ok(ecom_kernel::TenantContext::new(store_id, actor))
 }
 
-fn order_json(order: &ecom_orders::OrderBody) -> serde_json::Value {
-    serde_json::json!({
-        "id": order.id,
-        "number": order.number,
-        "status": order.status,
-        "payment_status": order.payment_status,
-        "cart_id": order.cart_id,
-        "email": order.email,
-        "currency": order.currency,
-        "total": order.total,
-        "total_quantity": order.total_quantity,
-    })
-}
-
 #[utoipa::path(get, path = "/api/v1/admin/orders", responses((status = 200, description = "Admin orders")), tag = "admin")]
 pub async fn orders_index(
     State(state): State<AppState>,
@@ -59,7 +46,7 @@ pub async fn orders_index(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
     let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
-    let orders = ecom_orders::list_orders(&tx)
+    let orders = ecom_orders::admin_list_orders(&tx, &state.kernel.ports)
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
@@ -76,11 +63,11 @@ pub async fn orders_show(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
     let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
-    let order = ecom_orders::load_order(&tx, id)
+    let order = ecom_orders::admin_order(&tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(order_json(&order)))
+    // Payments stay on their own route behind read_payments.
+    purchase::order_detail(tx, &order, false).await.map(Json)
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/orders/{id}/cancel", responses((status = 200, description = "Order canceled")), tag = "admin")]
@@ -100,6 +87,24 @@ pub async fn orders_cancel(
     let order = ecom_orders::cancel_order(&mut tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
+    // Payments stay on their own route behind read_payments.
+    purchase::order_detail(tx, &order, false).await.map(Json)
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/orders/{id}/payments", responses((status = 200, description = "Order payments")), tag = "admin")]
+pub async fn orders_payments(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = admin_tenant(&req)?;
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    ecom_orders::admin_order(&tx, &state.kernel.ports, id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let payments = ecom_payments::reads::for_order(&tx, id)
+        .await
+        .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(order_json(&order)))
+    Ok(Json(purchase::list(payments.iter().map(purchase::payment_json).collect())))
 }

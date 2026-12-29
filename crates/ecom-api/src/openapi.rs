@@ -72,6 +72,7 @@ struct StoreApiDoc;
         crate::surfaces::admin::media_show,
         crate::surfaces::admin::orders_index,
         crate::surfaces::admin::orders_show,
+        crate::surfaces::admin::orders_payments,
         crate::surfaces::admin::orders_cancel
     )
 )]

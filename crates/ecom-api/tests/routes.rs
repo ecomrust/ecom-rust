@@ -107,3 +107,19 @@ fn session_routes_declare_their_access() {
     assert!(!LIB[..LIB.find("Surface::Admin").unwrap()].contains("Access::Authenticated"));
     assert!(route(LIB, "\"/store\"").contains("Access::Storefront"));
 }
+
+#[test]
+fn purchase_detail_routes_declare_their_access() {
+    let split = LIB.find("Surface::Admin").unwrap();
+    let route = |src: &'static str, registration: &str| {
+        registration_chunk(&src[src.find(registration).expect(registration)..])
+    };
+    let store = &LIB[..split];
+    assert!(route(store, "\"/delivery_methods\"").contains("Access::Storefront"));
+    assert!(route(store, "\"/carts/{id}/payment_methods\"").contains("Access::Purchase"));
+    for method in [".patch(", ".delete("] {
+        let registration = format!("{method}\n            \"/carts/{{id}}/items/{{item_id}}\"");
+        assert!(route(store, &registration).contains("Access::Purchase"), "{method}");
+    }
+    assert!(route(&LIB[split..], "\"/orders/{id}/payments\"").contains("\"read_payments\""));
+}

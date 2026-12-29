@@ -797,6 +797,38 @@ impl PaymentPort for Payments {
         }])
     }
 
+    async fn processing_owners(
+        &self,
+        tx: &Tx,
+    ) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+        reads::processing_owners(tx).await
+    }
+
+    async fn void_pending(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
+        let sql = match tx.dialect() {
+            Dialect::Postgres => {
+                "UPDATE payments SET status = 'void', previous_status = status, updated_at = now() \
+                 WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'pending'"
+            }
+            Dialect::Sqlite => {
+                "UPDATE payments SET status = 'void', previous_status = status, updated_at = datetime('now') \
+                 WHERE store_id = ? AND order_id = ? AND status = 'pending'"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), owner),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
         sync_owner(tx, owner).await
     }

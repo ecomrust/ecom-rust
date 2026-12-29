@@ -238,6 +238,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("read_orders")),
             surfaces::admin::orders_show,
         )
+        .get(
+            "/orders/{id}/payments",
+            Access::Permission(PermissionKey::from_static("read_payments")),
+            surfaces::admin::orders_payments,
+        )
         .post(
             "/orders/{id}/cancel",
             Access::Permission(PermissionKey::from_static("write_orders")),

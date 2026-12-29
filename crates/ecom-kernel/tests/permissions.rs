@@ -19,6 +19,9 @@ fn admin_role_includes_foundation_keys() {
             .unwrap_or_else(|_| panic!("admin missing {key}"));
     }
     admin
+        .require(&PermissionKey::from_static("read_payments"))
+        .expect("admin reads payments");
+    admin
         .require(&PermissionKey::from_static("read_settings"))
         .expect("write implies read");
 }

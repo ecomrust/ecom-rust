@@ -139,6 +139,19 @@ pub mod dto {
     }
 
     #[derive(Clone, Debug)]
+    pub struct LineBody {
+        pub id: Uuid,
+        pub variant_id: Uuid,
+        pub product_id: Uuid,
+        pub quantity: i32,
+        pub price: String,
+        pub amount: String,
+        pub name: String,
+        pub sku: Option<String>,
+        pub options_text: String,
+    }
+
+    #[derive(Clone, Debug)]
     pub struct Requirement {
         pub code: String,
     }
@@ -369,6 +382,10 @@ pub trait PaymentPort: Send + Sync {
         purchase: &PurchaseView,
     ) -> Result<Vec<MethodOffer>, WorkflowError>;
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError>;
+    /// Every order holding a processing payment.
+    async fn processing_owners(&self, tx: &Tx) -> Result<HashSet<Uuid>, WorkflowError>;
+    /// Void the owner's pending payments.
+    async fn void_pending(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
     /// Bring the order's checkout payment in line with the order total and require full coverage.
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
 }
@@ -711,6 +728,12 @@ impl PaymentPort for Unimplemented {
         _tx: &Tx,
         _owner: Uuid,
     ) -> Result<Vec<Requirement>, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+    async fn processing_owners(&self, _tx: &Tx) -> Result<HashSet<Uuid>, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+    async fn void_pending(&self, _tx: &mut Tx, _owner: Uuid) -> Result<(), WorkflowError> {
         Err(missing("PaymentPort"))
     }
     async fn sync_owner(&self, _tx: &mut Tx, _owner: Uuid) -> Result<(), WorkflowError> {

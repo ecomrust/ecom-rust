@@ -725,33 +725,6 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
     })
 }
 
-fn order_json(order: &ecom_checkout::CompletedOrder) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "order",
-        "order": {
-            "id": order.order_id,
-            "number": order.number,
-            "status": order.status,
-            "total": order.total,
-            "currency": order.currency,
-        }
-    })
-}
-
-fn placed_json(order: &ecom_orders::OrderBody) -> serde_json::Value {
-    serde_json::json!({
-        "id": order.id,
-        "number": order.number,
-        "status": order.status,
-        "payment_status": order.payment_status,
-        "cart_id": order.cart_id,
-        "email": order.email,
-        "currency": order.currency,
-        "total": order.total,
-        "total_quantity": order.total_quantity,
-    })
-}
-
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/payments", responses((status = 201, description = "Checkout payment created")), tag = "store")]
 pub async fn cart_payment(
     State(state): State<crate::state::AppState>,
@@ -852,7 +825,12 @@ pub async fn cart_complete(
             return Err(err);
         }
     };
-    Ok(Json(order_json(&order)))
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let order = ecom_orders::load_order(&tx, order.order_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let order = purchase::order_detail(tx, &order, true).await?;
+    Ok(Json(serde_json::json!({ "kind": "order", "order": order })))
 }
 
 #[utoipa::path(get, path = "/api/v1/store/orders/{id}", responses((status = 200, description = "Store order")), tag = "store")]
@@ -872,8 +850,7 @@ pub async fn order_show(
     let order = ecom_orders::load_order(&tx, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(placed_json(&order)))
+    purchase::order_detail(tx, &order, true).await.map(Json)
 }
 
 #[utoipa::path(post, path = "/api/v1/store/orders/{id}/cancel", responses((status = 200, description = "Order canceled")), tag = "store")]
@@ -896,6 +873,5 @@ pub async fn order_cancel(
     let order = ecom_orders::cancel_order(&mut tx, &state.kernel.ports, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(placed_json(&order)))
+    purchase::order_detail(tx, &order, true).await.map(Json)
 }

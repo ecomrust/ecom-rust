@@ -73,6 +73,19 @@ pub async fn for_cart(tx: &Tx, cart_id: Uuid) -> Result<Vec<PaymentBody>, Workfl
     .await
 }
 
+/// Every payment of an order, including one voided by its cancellation.
+pub async fn for_order(tx: &Tx, order_id: Uuid) -> Result<Vec<PaymentBody>, WorkflowError> {
+    payments(tx, order_id, "p.order_id = $2").await
+}
+
+pub(crate) async fn processing_owners(tx: &Tx) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+    let sql = "SELECT order_id FROM payments WHERE store_id = $1 AND status = 'processing' AND order_id IS NOT NULL";
+    let rows = tx.conn().query_all_raw(statement(tx, sql, None)).await.map_err(db_err)?;
+    rows.iter()
+        .map(|row| parse_uuid(tx.dialect(), row, "order_id").map_err(parse_err))
+        .collect()
+}
+
 async fn payments(tx: &Tx, owner: Uuid, filter: &str) -> Result<Vec<PaymentBody>, WorkflowError> {
     let dialect = tx.dialect();
     let sql = format!(

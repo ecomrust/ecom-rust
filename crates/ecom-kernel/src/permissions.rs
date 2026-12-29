@@ -95,6 +95,7 @@ pub const FOUNDATION_ADMIN_KEYS: &[&str] = &[
     "write_media",
     "read_orders",
     "write_orders",
+    "read_payments",
 ];
 
 pub fn admin_role_permissions() -> PermissionSet {

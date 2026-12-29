@@ -62,18 +62,7 @@ pub struct RequirementView {
     pub step: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct LineBody {
-    pub id: Uuid,
-    pub variant_id: Uuid,
-    pub quantity: i32,
-    pub price: String,
-    pub name: String,
-    pub product_id: Uuid,
-    pub sku: Option<String>,
-    pub options_text: String,
-    pub amount: String,
-}
+pub use ecom_kernel::ports::dto::LineBody;
 
 #[derive(Clone, Debug, Default)]
 pub struct UpdateCart {

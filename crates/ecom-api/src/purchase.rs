@@ -89,3 +89,46 @@ pub async fn cart_response(
         "payments": payments.iter().map(payment_json).collect::<Vec<_>>(),
     })))
 }
+
+pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
+    json!({
+        "id": order.id,
+        "number": order.number,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "fulfillment_status": "unfulfilled",
+        "cart_id": order.cart_id,
+        "email": order.email,
+        "currency": order.currency,
+        "item_total": order.item_total,
+        "delivery_total": order.delivery_total,
+        "discount_total": order.discount_total,
+        "additional_tax_total": order.additional_tax_total,
+        "total": order.total,
+        "total_quantity": order.total_quantity,
+        "completed_at": order.completed_at,
+        "canceled_at": order.canceled_at,
+        "created_at": order.created_at,
+    })
+}
+
+/// Order detail with its lines. Payments are inlined only where `with_payments` allows it.
+pub async fn order_detail(
+    tx: Tx,
+    order: &ecom_orders::OrderBody,
+    with_payments: bool,
+) -> Result<Value, ApiError> {
+    let lines = ecom_orders::order_lines(&tx, order.id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let mut body = order_json(order);
+    body["items"] = lines.iter().map(line_json).collect();
+    if with_payments {
+        let payments = ecom_payments::reads::for_order(&tx, order.id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        body["payments"] = payments.iter().map(payment_json).collect();
+    }
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(body)
+}

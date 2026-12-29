@@ -32,7 +32,16 @@ pub struct OrderBody {
     pub currency: String,
     pub total: String,
     pub total_quantity: i32,
+    pub item_total: String,
+    pub delivery_total: String,
+    pub discount_total: String,
+    pub additional_tax_total: String,
+    pub completed_at: Option<String>,
+    pub canceled_at: Option<String>,
+    pub created_at: String,
 }
+
+pub use ecom_kernel::ports::dto::LineBody;
 
 fn db_err(err: sea_orm::DbErr) -> WorkflowError {
     WorkflowError::new("internal_error", err.to_string())
@@ -233,12 +242,12 @@ pub async fn create_from_cart(tx: &mut Tx, cart_id: Uuid) -> Result<PlacedOrders
         Dialect::Postgres => {
             "UPDATE payments SET cart_id = NULL, order_id = $1::uuid, updated_at = now(), \
              status = CASE WHEN status = 'failed' THEN 'checkout' ELSE status END \
-             WHERE store_id = $2::uuid AND cart_id = $3::uuid"
+             WHERE store_id = $2::uuid AND cart_id = $3::uuid AND status <> 'void'"
         }
         Dialect::Sqlite => {
             "UPDATE payments SET cart_id = NULL, order_id = ?, updated_at = datetime('now'), \
              status = CASE WHEN status = 'failed' THEN 'checkout' ELSE status END \
-             WHERE store_id = ? AND cart_id = ?"
+             WHERE store_id = ? AND cart_id = ? AND status <> 'void'"
         }
     };
     tx.conn()
@@ -303,11 +312,11 @@ async fn copy_lines(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), Wo
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key \
-             FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid"
+             FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid ORDER BY id"
         }
         Dialect::Sqlite => {
             "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key \
-             FROM line_items WHERE store_id = ? AND cart_id = ?"
+             FROM line_items WHERE store_id = ? AND cart_id = ? ORDER BY id"
         }
     };
     let rows = tx
@@ -438,78 +447,129 @@ pub async fn status_of(tx: &Tx, order_id: Uuid) -> Result<String, WorkflowError>
     row.try_get("", "status").map_err(db_err)
 }
 
-pub async fn load_order(tx: &Tx, order_id: Uuid) -> Result<OrderBody, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, number, status, payment_status, cart_id, email, currency, total, total_quantity \
-             FROM orders WHERE store_id = $1::uuid AND id = $2::uuid AND status <> 'draft'"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, number, status, payment_status, cart_id, email, currency, total, total_quantity \
-             FROM orders WHERE store_id = ? AND id = ? AND status <> 'draft'"
-        }
+/// Read orders; `only` narrows to one id and `drafts` lets draft rows through.
+async fn read_orders(tx: &Tx, only: Option<Uuid>, drafts: bool) -> Result<Vec<OrderBody>, WorkflowError> {
+    let dialect = tx.dialect();
+    let stamp = |col: &str| format!("{} AS {col}", ecom_db::dialect::rfc3339_expr(dialect, col));
+    let filter = match (only.is_some(), drafts) {
+        (true, false) => " AND id = $2 AND status <> 'draft'",
+        (true, true) => " AND id = $2",
+        (false, false) => " AND status <> 'draft'",
+        (false, true) => "",
     };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), order_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("not_found", "order was not found"))?;
-    Ok(OrderBody {
-        id: parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?,
-        number: row.try_get("", "number").map_err(db_err)?,
-        status: row.try_get("", "status").map_err(db_err)?,
-        payment_status: row.try_get("", "payment_status").map_err(db_err)?,
-        cart_id: opt_uuid(tx.dialect(), &row, "cart_id").map_err(parse_err)?,
-        email: row.try_get::<Option<String>>("", "email").ok().flatten(),
-        currency: row.try_get("", "currency").map_err(db_err)?,
-        total: money_text(tx.dialect(), &row, "total")?,
-        total_quantity: row.try_get("", "total_quantity").map_err(db_err)?,
-    })
+    let sql = format!(
+        "SELECT id, number, status, payment_status, cart_id, email, currency, total, total_quantity, \
+         item_total, delivery_total, discount_total, additional_tax_total, {}, {}, {} \
+         FROM orders WHERE store_id = $1{filter} ORDER BY created_at DESC, id DESC",
+        stamp("completed_at"),
+        stamp("canceled_at"),
+        stamp("created_at"),
+    );
+    let ids: Vec<Uuid> = std::iter::once(tx.store_id()).chain(only).collect();
+    let rows = tx.conn().query_all_raw(ids_statement(dialect, &sql, &ids)).await.map_err(db_err)?;
+    rows.iter()
+        .map(|row| {
+            let text = |col: &str| row.try_get::<String>("", col).map_err(db_err);
+            let opt = |col: &str| row.try_get::<Option<String>>("", col).map_err(db_err);
+            Ok(OrderBody {
+                id: parse_uuid(dialect, row, "id").map_err(parse_err)?,
+                number: text("number")?,
+                status: text("status")?,
+                payment_status: text("payment_status")?,
+                cart_id: opt_uuid(dialect, row, "cart_id").map_err(parse_err)?,
+                email: opt("email")?,
+                currency: text("currency")?,
+                total: money_text(dialect, row, "total")?,
+                total_quantity: row.try_get("", "total_quantity").map_err(db_err)?,
+                item_total: money_text(dialect, row, "item_total")?,
+                delivery_total: money_text(dialect, row, "delivery_total")?,
+                discount_total: money_text(dialect, row, "discount_total")?,
+                additional_tax_total: money_text(dialect, row, "additional_tax_total")?,
+                completed_at: opt("completed_at")?,
+                canceled_at: opt("canceled_at")?,
+                created_at: text("created_at")?,
+            })
+        })
+        .collect()
 }
 
-pub async fn list_orders(tx: &Tx) -> Result<Vec<OrderBody>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, number, status, payment_status, cart_id, email, currency, total, total_quantity \
-             FROM orders WHERE store_id = $1::uuid AND status <> 'draft' ORDER BY created_at DESC"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, number, status, payment_status, cart_id, email, currency, total, total_quantity \
-             FROM orders WHERE store_id = ? AND status <> 'draft' ORDER BY created_at DESC"
-        }
+fn ids_statement(dialect: Dialect, sql: &str, ids: &[Uuid]) -> Statement {
+    let text = match dialect {
+        Dialect::Postgres => sql.replace("$1", "$1::uuid").replace("$2", "$2::uuid"),
+        Dialect::Sqlite => sql.replace('$', "?"),
     };
+    let values: Vec<sea_orm::Value> = ids.iter().map(|id| uuid_val(dialect, *id)).collect();
+    Statement::from_sql_and_values(backend(dialect), text, values)
+}
+
+fn missing() -> WorkflowError {
+    WorkflowError::new("not_found", "order was not found")
+}
+
+pub async fn load_order(tx: &Tx, order_id: Uuid) -> Result<OrderBody, WorkflowError> {
+    read_orders(tx, Some(order_id), false).await?.pop().ok_or_else(missing)
+}
+
+/// Staff also see drafts while their payment is processing.
+async fn admin_orders(tx: &Tx, ports: &Ports, only: Option<Uuid>) -> Result<Vec<OrderBody>, WorkflowError> {
+    let orders = read_orders(tx, only, true).await?;
+    if !orders.iter().any(|order| order.status == "draft") {
+        return Ok(orders);
+    }
+    let processing = ports.payment.processing_owners(tx).await?;
+    Ok(orders
+        .into_iter()
+        .filter(|order| order.status != "draft" || processing.contains(&order.id))
+        .map(|mut order| {
+            if order.status == "draft" {
+                order.payment_status = "processing".into();
+            }
+            order
+        })
+        .collect())
+}
+
+pub async fn admin_order(tx: &Tx, ports: &Ports, order_id: Uuid) -> Result<OrderBody, WorkflowError> {
+    admin_orders(tx, ports, Some(order_id)).await?.pop().ok_or_else(missing)
+}
+
+pub async fn admin_list_orders(tx: &Tx, ports: &Ports) -> Result<Vec<OrderBody>, WorkflowError> {
+    admin_orders(tx, ports, None).await
+}
+
+/// The order's own line snapshots, so later catalog edits and deletes leave them intact.
+pub async fn order_lines(tx: &Tx, order_id: Uuid) -> Result<Vec<LineBody>, WorkflowError> {
+    let dialect = tx.dialect();
+    let sql = "SELECT id, variant_id, product_id, quantity, price, name, sku, options_text FROM line_items \
+               WHERE store_id = $1 AND order_id = $2 ORDER BY id";
     let rows = tx
         .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [uuid_val(tx.dialect(), tx.store_id())],
-        ))
+        .query_all_raw(ids_statement(dialect, sql, &[tx.store_id(), order_id]))
         .await
         .map_err(db_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(OrderBody {
-            id: parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?,
-            number: row.try_get("", "number").map_err(db_err)?,
-            status: row.try_get("", "status").map_err(db_err)?,
-            payment_status: row.try_get("", "payment_status").map_err(db_err)?,
-            cart_id: opt_uuid(tx.dialect(), &row, "cart_id").map_err(parse_err)?,
-            email: row.try_get::<Option<String>>("", "email").ok().flatten(),
-            currency: row.try_get("", "currency").map_err(db_err)?,
-            total: money_text(tx.dialect(), &row, "total")?,
-            total_quantity: row.try_get("", "total_quantity").map_err(db_err)?,
-        });
-    }
-    Ok(out)
+    rows.iter()
+        .map(|row| {
+            let id = |col: &str| parse_uuid(dialect, row, col).map_err(parse_err);
+            let opt = |col: &str| -> Result<Option<String>, WorkflowError> {
+                let value = row.try_get::<Option<String>>("", col).map_err(db_err)?;
+                Ok(value.filter(|value| !value.is_empty()))
+            };
+            let quantity: i32 = row.try_get("", "quantity").map_err(db_err)?;
+            let price = money_text(dialect, row, "price")?;
+            let unit = Decimal::from_str(&price).unwrap_or(Decimal::ZERO);
+            Ok(LineBody {
+                id: id("id")?,
+                variant_id: id("variant_id")?,
+                product_id: id("product_id")?,
+                quantity,
+                amount: trim_amount(&(unit * Decimal::from(quantity)).to_string()),
+                price,
+                name: row.try_get("", "name").map_err(db_err)?,
+                sku: opt("sku")?,
+                options_text: opt("options_text")?.unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 pub async fn authorize_shopper(
@@ -568,6 +628,8 @@ pub async fn cancel_order(
     if status != "placed" {
         return Err(WorkflowError::new("not_cancellable", "order cannot be canceled"));
     }
+    // Checkout edits lock payments before stock levels, so cancel takes them in that order too.
+    ports.payment.void_pending(tx, order_id).await?;
     ports.inventory.release(tx, order_id).await?;
     let sql = match tx.dialect() {
         Dialect::Postgres => {
