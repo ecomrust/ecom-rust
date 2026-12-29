@@ -241,7 +241,7 @@ fn currency(field: &'static str, raw: &str) -> Result<CurrencyCode> {
 }
 
 fn money(field: &'static str, raw: &str, code: CurrencyCode) -> Result<Money> {
-    Money::parse(raw.trim(), code)
+    crate::parse_money(raw, code)
         .ok()
         .filter(|m| !m.amount.is_sign_negative() || m.amount.is_zero())
         .ok_or_else(|| WorkflowError::invalid(field, "amount is invalid"))
@@ -462,7 +462,7 @@ fn time(field: &'static str, raw: &str) -> Result<String> {
         .map_err(|_| WorkflowError::invalid(field, "must be an RFC 3339 timestamp"))?
         .with_timezone(&Utc);
     let out = stamp(at);
-    if out.len() != 24 {
+    if out.len() != 24 || chrono::Datelike::year(&at) < 1 {
         return Err(WorkflowError::invalid(field, "is out of range"));
     }
     Ok(out)
@@ -756,14 +756,23 @@ async fn write_rules(tx: &Tx, promotion: Uuid, rules: &[Rule]) -> Result<()> {
             args![rule.id, promotion, rule.kind, &rule.config],
         )
         .await?;
-        for product in &rule.product_ids {
-            exec(
-                tx,
-                "INSERT INTO promotion_rule_products (id, store_id, promotion_rule_id, product_id, created_at, updated_at) \
-                 VALUES ($2, $1, $3, $4, now(), now())",
-                args![Uuid::now_v7(), rule.id, *product],
-            )
-            .await?;
+        for chunk in rule.product_ids.chunks(300) {
+            let mut q = Query::new(
+                "INSERT INTO promotion_rule_products (id, store_id, promotion_rule_id, product_id, created_at, updated_at) VALUES ",
+            );
+            let r = q.bind(rule.id);
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|product| {
+                    format!(
+                        "({}, $1, {r}, {}, now(), now())",
+                        q.bind(Uuid::now_v7()),
+                        q.bind(*product)
+                    )
+                })
+                .collect();
+            q.sql.push_str(&values.join(", "));
+            exec(tx, &q.sql, q.args).await?;
         }
     }
     Ok(())

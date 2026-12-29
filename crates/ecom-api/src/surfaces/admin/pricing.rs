@@ -51,7 +51,7 @@ pub async fn prices_index(State(state): State<AppState>, req: Request) -> Reply 
     let paging = paging(&params)?;
     let variant = params.id("filter[variant_id][eq]")?;
     let tx = read(&state, req).await?;
-    let page = ecom_pricing::list_prices(&tx, variant, paging)
+    let page = ecom_pricing::list_prices(&tx, &state.kernel.ports, variant, paging)
         .await
         .map_err(fail)?;
     commit(tx).await?;

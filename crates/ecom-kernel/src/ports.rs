@@ -523,6 +523,7 @@ pub trait PricingPort: Send + Sync {
         Err(missing("PricingPort"))
     }
     /// Evaluate the purchase's promotions and record which apply. The caller has locked the purchase.
+    /// Takes shared locks on the candidate promotions in ascending id order.
     async fn promotions(
         &self,
         tx: &mut Tx,
@@ -532,6 +533,8 @@ pub trait PricingPort: Send + Sync {
         Err(missing("PricingPort"))
     }
     /// Attach the promotion behind `code`. Applying an attached code again changes nothing.
+    /// Takes the same shared locks as `promotions`, which may follow in the same transaction.
+    /// Apply at most one code per transaction.
     async fn apply_code(
         &self,
         tx: &mut Tx,
@@ -550,7 +553,9 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, owner, code);
         Err(missing("PricingPort"))
     }
-    /// Copy the cart's attached promotions onto the order.
+    /// Copy the cart's attached promotions onto the order and reserve a redemption for each
+    /// applied one, refusing an exhausted usage limit. Run it before payment, in a transaction
+    /// that has not called `promotions`, `apply_code`, or `remove_code`.
     async fn copy_purchase(
         &self,
         tx: &mut Tx,
@@ -560,7 +565,8 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, from, to);
         Err(missing("PricingPort"))
     }
-    /// Redeem `promotions` for `order` once, refusing an exhausted usage limit.
+    /// Mark the order's redemptions of `promotions` consumed and drop its other reservations.
+    /// A promotion without a reservation is checked against its usage limit first.
     async fn consume(
         &self,
         tx: &mut Tx,
@@ -570,7 +576,7 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, order, promotions);
         Err(missing("PricingPort"))
     }
-    /// Drop the owner's attached promotions and redemptions.
+    /// Drop the owner's attached promotions and free its redemptions, reserved ones included.
     async fn release_purchase(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<(), WorkflowError> {
         let _ = (tx, owner);
         Err(missing("PricingPort"))

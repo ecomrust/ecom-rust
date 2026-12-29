@@ -11,8 +11,8 @@ use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use crate::promotions::{
-    Action, ActionSpec, Calc, Promotion, Rule, RuleSpec, Targets, load_children, lock,
-    normalize_code, select,
+    Action, ActionSpec, Calc, Promotion, Rule, RuleSpec, Targets, load_children, normalize_code,
+    select,
 };
 use crate::sql::{Result, all, amount, args, begin_write, count, exec, get, id, one};
 
@@ -229,6 +229,56 @@ async fn exhausted(tx: &Tx, p: &Promotion, purchase: PurchaseRef) -> Result<bool
     Ok(usage_elsewhere(tx, p.id, order).await? >= i64::from(limit))
 }
 
+/// Lock promotions in ascending id order, the one order every promotion write follows.
+/// Returns the usage limit of each promotion that still exists.
+async fn lock_all(tx: &Tx, ids: &[Uuid], exclusive: bool) -> Result<HashMap<Uuid, Option<i32>>> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mode = match (tx.dialect(), exclusive) {
+        (ecom_db::Dialect::Sqlite, _) => "",
+        (_, true) => " FOR UPDATE",
+        (_, false) => " FOR SHARE",
+    };
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let mut q =
+            crate::sql::Query::new("SELECT id, usage_limit FROM promotions WHERE store_id = $1");
+        let list = q.ids(chunk);
+        q.sql
+            .push_str(&format!(" AND id IN ({list}) ORDER BY id{mode}"));
+        for row in all(tx, &q.sql, q.args).await? {
+            out.insert(id(&row, "id")?, get(&row, "usage_limit")?);
+        }
+    }
+    Ok(out)
+}
+
+/// Share-lock every promotion an evaluation of `purchase` could touch, plus `extra`.
+/// Code changes take the same set, so evaluating after them in one transaction keeps the order.
+async fn share_candidates(
+    tx: &Tx,
+    purchase: PurchaseRef,
+    extra: Option<Uuid>,
+) -> Result<HashMap<Uuid, Option<i32>>> {
+    let (col, owner_id) = owner(purchase);
+    let rows = all(
+        tx,
+        &format!(
+            "SELECT id FROM promotions WHERE store_id = $1 AND (kind = 'automatic' OR id IN \
+             (SELECT promotion_id FROM purchase_promotions WHERE store_id = $1 AND {col} = $2))"
+        ),
+        args![owner_id],
+    )
+    .await?;
+    let mut ids = rows
+        .iter()
+        .map(|r| id(r, "id"))
+        .collect::<Result<Vec<_>>>()?;
+    ids.extend(extra);
+    lock_all(tx, &ids, false).await
+}
+
 pub async fn promotions(
     tx: &mut Tx,
     purchase: &PromotionPurchase,
@@ -236,6 +286,7 @@ pub async fn promotions(
     begin_write(tx).await?;
     let currency = CurrencyCode::parse(&purchase.currency).map_err(money_err)?;
     let (col, owner_id) = owner(purchase.owner);
+    let locked = share_candidates(tx, purchase.owner, None).await?;
     let codes = attached(tx, purchase.owner).await?;
     let mut candidates = select(
         tx,
@@ -248,7 +299,10 @@ pub async fn promotions(
     .await?;
     let mut live = Vec::new();
     for p in candidates.drain(..) {
-        if p.state == "active" && !exhausted(tx, &p, purchase.owner).await? {
+        if locked.contains_key(&p.id)
+            && p.state == "active"
+            && !exhausted(tx, &p, purchase.owner).await?
+        {
             live.push(p);
         }
     }
@@ -361,16 +415,8 @@ pub async fn promotions(
     touched.sort();
     touched.dedup();
     for promotion in touched {
-        // Promotions lock before their attachments, as a delete does.
-        match lock(tx, promotion).await {
-            Ok(_) => {}
-            Err(e) if e.code == "not_found" => {
-                return Err(WorkflowError::new(
-                    "concurrent_update",
-                    "a promotion was deleted",
-                ));
-            }
-            Err(e) => return Err(e),
+        if !locked.contains_key(&promotion) {
+            continue;
         }
         let on = applied.contains(&promotion);
         match codes.get(&promotion) {
@@ -400,9 +446,12 @@ pub async fn apply_code(tx: &mut Tx, purchase: PurchaseRef, code: &str) -> Resul
     .await?
     .ok_or_else(missing)?;
     let promotion = id(&row, "id")?;
-    lock(tx, promotion)
-        .await
-        .map_err(|e| if e.code == "not_found" { missing() } else { e })?;
+    if !share_candidates(tx, purchase, Some(promotion))
+        .await?
+        .contains_key(&promotion)
+    {
+        return Err(missing());
+    }
     let mut found = select(tx, "id = $2 AND code = $3", args![promotion, code.clone()]).await?;
     load_children(tx, &mut found).await?;
     let p = found.pop().ok_or_else(missing)?;
@@ -429,13 +478,63 @@ pub async fn apply_code(tx: &mut Tx, purchase: PurchaseRef, code: &str) -> Resul
 }
 
 pub async fn remove_code(tx: &mut Tx, purchase: PurchaseRef, code: &str) -> Result<()> {
+    let code = normalize_code(code);
+    if code.is_empty() || code.contains('\0') {
+        return Ok(());
+    }
+    begin_write(tx).await?;
+    share_candidates(tx, purchase, None).await?;
     let (col, owner) = owner(purchase);
     exec(
         tx,
         &format!(
             "DELETE FROM purchase_promotions WHERE store_id = $1 AND {col} = $2 AND code = $3"
         ),
-        args![owner, normalize_code(code)],
+        args![owner, code],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Record a redemption for `order` once. The caller holds the promotion's exclusive lock.
+async fn redeem(
+    tx: &Tx,
+    promotion: Uuid,
+    order: Uuid,
+    limit: Option<i32>,
+    status: &str,
+) -> Result<()> {
+    let existing = one(
+        tx,
+        "SELECT status FROM promotion_redemptions WHERE store_id = $1 AND promotion_id = $2 AND order_id = $3",
+        args![promotion, order],
+    )
+    .await?;
+    if let Some(row) = existing {
+        if status == "consumed" && get::<String>(&row, "status")? != "consumed" {
+            exec(
+                tx,
+                "UPDATE promotion_redemptions SET status = 'consumed', updated_at = now() \
+                 WHERE store_id = $1 AND promotion_id = $2 AND order_id = $3",
+                args![promotion, order],
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    if let Some(limit) = limit
+        && usage_elsewhere(tx, promotion, Some(order)).await? >= i64::from(limit)
+    {
+        return Err(WorkflowError::new(
+            "promotion_limit_reached",
+            "promotion usage limit is reached",
+        ));
+    }
+    exec(
+        tx,
+        "INSERT INTO promotion_redemptions (id, store_id, promotion_id, order_id, status, created_at, updated_at) \
+         VALUES ($2, $1, $3, $4, $5, now(), now())",
+        args![Uuid::now_v7(), promotion, order, status],
     )
     .await?;
     Ok(())
@@ -452,63 +551,68 @@ pub async fn copy_purchase(tx: &mut Tx, from: PurchaseRef, to: PurchaseRef) -> R
         args![source],
     )
     .await?;
-    for row in rows {
-        let promotion = id(&row, "promotion_id")?;
-        match lock(tx, promotion).await {
-            Ok(_) => {}
-            Err(e) if e.code == "not_found" => continue,
-            Err(e) => return Err(e),
+    let ids = rows
+        .iter()
+        .map(|r| id(r, "promotion_id"))
+        .collect::<Result<Vec<_>>>()?;
+    let order = match to {
+        PurchaseRef::Order(order) => Some(order),
+        PurchaseRef::Cart(_) => None,
+    };
+    let locked = lock_all(tx, &ids, order.is_some()).await?;
+    for (row, promotion) in rows.iter().zip(ids) {
+        let Some(&limit) = locked.get(&promotion) else {
+            continue;
+        };
+        let status: String = get(row, "status")?;
+        if let Some(order) = order
+            && status == "applied"
+        {
+            redeem(tx, promotion, order, limit, "reserved").await?;
         }
-        let status: String = get(&row, "status")?;
-        attach(tx, to, promotion, get(&row, "code")?, &status).await?;
+        attach(tx, to, promotion, get(row, "code")?, &status).await?;
     }
     Ok(())
 }
 
+async fn redeemed(tx: &Tx, order: Uuid) -> Result<Vec<Uuid>> {
+    all(
+        tx,
+        "SELECT promotion_id FROM promotion_redemptions WHERE store_id = $1 AND order_id = $2",
+        args![order],
+    )
+    .await?
+    .iter()
+    .map(|r| id(r, "promotion_id"))
+    .collect()
+}
+
 pub async fn consume(tx: &mut Tx, order: Uuid, promotions: &[Uuid]) -> Result<()> {
     begin_write(tx).await?;
-    let mut ids = promotions.to_vec();
+    let used: HashSet<Uuid> = promotions.iter().copied().collect();
+    let mut ids: Vec<Uuid> = used
+        .iter()
+        .copied()
+        .chain(redeemed(tx, order).await?)
+        .collect();
     ids.sort();
     ids.dedup();
+    let locked = lock_all(tx, &ids, true).await?;
     for promotion in ids {
-        let limit = lock(tx, promotion).await.map_err(|e| {
-            if e.code == "not_found" {
+        if used.contains(&promotion) {
+            let limit = *locked.get(&promotion).ok_or_else(|| {
                 WorkflowError::new("coupon_code_unavailable", "promotion no longer exists")
-            } else {
-                e
-            }
-        })?;
-        let existing = one(
-            tx,
-            "SELECT id FROM promotion_redemptions WHERE store_id = $1 AND promotion_id = $2 AND order_id = $3",
-            args![promotion, order],
-        )
-        .await?;
-        if existing.is_some() {
+            })?;
+            redeem(tx, promotion, order, limit, "consumed").await?;
+        } else {
             exec(
                 tx,
-                "UPDATE promotion_redemptions SET status = 'consumed', updated_at = now() \
-                 WHERE store_id = $1 AND promotion_id = $2 AND order_id = $3 AND status <> 'consumed'",
+                "DELETE FROM promotion_redemptions WHERE store_id = $1 AND promotion_id = $2 \
+                 AND order_id = $3 AND status = 'reserved'",
                 args![promotion, order],
             )
             .await?;
-            continue;
         }
-        if let Some(limit) = limit
-            && usage_elsewhere(tx, promotion, Some(order)).await? >= i64::from(limit)
-        {
-            return Err(WorkflowError::new(
-                "promotion_limit_reached",
-                "promotion usage limit is reached",
-            ));
-        }
-        exec(
-            tx,
-            "INSERT INTO promotion_redemptions (id, store_id, promotion_id, order_id, status, created_at, updated_at) \
-             VALUES ($2, $1, $3, $4, 'consumed', now(), now())",
-            args![Uuid::now_v7(), promotion, order],
-        )
-        .await?;
     }
     Ok(())
 }
@@ -516,6 +620,11 @@ pub async fn consume(tx: &mut Tx, order: Uuid, promotions: &[Uuid]) -> Result<()
 pub async fn release_purchase(tx: &mut Tx, purchase: PurchaseRef) -> Result<()> {
     begin_write(tx).await?;
     let (col, owner) = owner(purchase);
+    let mut ids: Vec<Uuid> = attached(tx, purchase).await?.into_keys().collect();
+    if let PurchaseRef::Order(order) = purchase {
+        ids.extend(redeemed(tx, order).await?);
+    }
+    lock_all(tx, &ids, true).await?;
     exec(
         tx,
         &format!("DELETE FROM purchase_promotions WHERE store_id = $1 AND {col} = $2"),

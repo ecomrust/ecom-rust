@@ -35,8 +35,17 @@ pub struct MoneyInput {
     pub currency: Option<String>,
 }
 
+/// A money amount at the currency's decimals, ignoring redundant trailing zeros.
+fn parse_money(
+    raw: &str,
+    currency: CurrencyCode,
+) -> std::result::Result<Money, ecom_types::MoneyError> {
+    let amount = ecom_types::parse_canonical_amount(raw.trim())?.normalize();
+    Money::parse(&amount.to_string(), currency)
+}
+
 fn parse_amount(raw: &str, currency: CurrencyCode) -> Result<Money> {
-    let money = Money::parse(raw.trim(), currency)
+    let money = parse_money(raw, currency)
         .map_err(|e| WorkflowError::new("invalid_price", e.to_string()))?;
     if money.amount.is_sign_negative() && !money.amount.is_zero() {
         return Err(WorkflowError::new(
@@ -107,21 +116,62 @@ fn read_price(tx: &Tx, row: &QueryResult) -> Result<Price> {
     })
 }
 
-/// Live base prices, optionally of one variant.
-pub async fn list_prices(tx: &Tx, variant: Option<Uuid>, paging: Paging) -> Result<Page<Price>> {
-    let mut q = Query::new(format!(
-        "SELECT {} FROM prices WHERE store_id = $1 AND price_list_id IS NULL AND deleted_at IS NULL",
-        price_columns(tx)
-    ));
-    if let Some(variant) = variant {
-        let n = q.bind(variant);
-        q.sql.push_str(&format!(" AND variant_id = {n}"));
+/// Live base prices of live variants, optionally of one variant.
+pub async fn list_prices(
+    tx: &Tx,
+    ports: &Ports,
+    variant: Option<Uuid>,
+    paging: Paging,
+) -> Result<Page<Price>> {
+    let limit = paging.limit as usize;
+    let mut cursor = paging.cursor;
+    let mut data = Vec::new();
+    // Prices of variants deleted before deletion cleared them are skipped here.
+    loop {
+        let mut q = Query::new(format!(
+            "SELECT {} FROM prices WHERE store_id = $1 AND price_list_id IS NULL AND deleted_at IS NULL",
+            price_columns(tx)
+        ));
+        if let Some(variant) = variant {
+            let n = q.bind(variant);
+            q.sql.push_str(&format!(" AND variant_id = {n}"));
+        }
+        let batch = sql::page(
+            tx,
+            q,
+            Paging {
+                cursor,
+                limit: paging.limit,
+            },
+            |row| {
+                let price = read_price(tx, row)?;
+                Ok((price.id, price))
+            },
+        )
+        .await?;
+        let ids: Vec<Uuid> = batch.data.iter().map(|p| p.variant_id).collect();
+        let live = ports.catalog_domain.variants(tx, &ids).await?;
+        data.extend(
+            batch
+                .data
+                .into_iter()
+                .filter(|p| live.contains_key(&p.variant_id)),
+        );
+        if data.len() > limit {
+            data.truncate(limit);
+            let next_cursor = data.last().map(|p| p.id);
+            return Ok(Page { data, next_cursor });
+        }
+        match batch.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => {
+                return Ok(Page {
+                    data,
+                    next_cursor: None,
+                });
+            }
+        }
     }
-    sql::page(tx, q, paging, |row| {
-        let price = read_price(tx, row)?;
-        Ok((price.id, price))
-    })
-    .await
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -131,22 +181,34 @@ pub struct PriceRow {
     pub compare_at_amount: Option<MoneyInput>,
 }
 
-async fn upsert_price(
-    tx: &Tx,
-    variant: Uuid,
-    price: Money,
-    compare_at: Option<Money>,
-) -> Result<()> {
-    let compare_at = compare_at.filter(|c| c.amount != price.amount);
-    exec(
-        tx,
-        "INSERT INTO prices (id, store_id, variant_id, currency, amount, compare_at_amount, min_quantity, created_at, updated_at) \
-         VALUES ($2, $1, $3, $4, $5, $6, 1, now(), now()) \
-         ON CONFLICT (store_id, variant_id, currency) WHERE price_list_id IS NULL AND deleted_at IS NULL \
-         DO UPDATE SET amount = excluded.amount, compare_at_amount = excluded.compare_at_amount, updated_at = excluded.updated_at",
-        args![Uuid::now_v7(), variant, price.currency.as_str(), price, compare_at],
-    )
-    .await?;
+const UPSERT_PRICE: &str = "ON CONFLICT (store_id, variant_id, currency) WHERE price_list_id IS NULL AND deleted_at IS NULL \
+     DO UPDATE SET amount = excluded.amount, updated_at = excluded.updated_at";
+
+async fn upsert_prices(tx: &Tx, rows: &[(Uuid, Money, Option<Money>)]) -> Result<()> {
+    for chunk in rows.chunks(200) {
+        let mut q = Query::new(
+            "INSERT INTO prices (id, store_id, variant_id, currency, amount, compare_at_amount, min_quantity, created_at, updated_at) VALUES ",
+        );
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|&(variant, price, compare_at)| {
+                let compare_at = compare_at.filter(|c| c.amount != price.amount);
+                format!(
+                    "({}, $1, {}, {}, {}, {}, 1, now(), now())",
+                    q.bind(Uuid::now_v7()),
+                    q.bind(variant),
+                    q.bind(price.currency.as_str()),
+                    q.bind(price),
+                    q.bind(compare_at),
+                )
+            })
+            .collect();
+        q.sql.push_str(&values.join(", "));
+        q.sql.push_str(&format!(
+            " {UPSERT_PRICE}, compare_at_amount = excluded.compare_at_amount"
+        ));
+        exec(tx, &q.sql, q.args).await?;
+    }
     Ok(())
 }
 
@@ -186,9 +248,7 @@ pub async fn bulk_upsert(tx: &mut Tx, ports: &Ports, rows: &[PriceRow]) -> Resul
     if ids.iter().any(|variant| !known.contains_key(variant)) {
         return Err(WorkflowError::invalid("variant_id", "is not a variant"));
     }
-    for (variant, price, compare_at) in parsed {
-        upsert_price(tx, variant, price, compare_at).await?;
-    }
+    upsert_prices(tx, &parsed).await?;
     Ok(rows.len())
 }
 
@@ -237,39 +297,42 @@ impl PricingPort for Pricing {
         variant: Uuid,
         prices: &[BasePrice],
     ) -> Result<()> {
+        if prices.is_empty() {
+            exec(
+                tx,
+                "UPDATE prices SET deleted_at = now(), updated_at = now() \
+                 WHERE store_id = $1 AND variant_id = $2 AND price_list_id IS NULL AND deleted_at IS NULL",
+                args![variant],
+            )
+            .await?;
+            return Ok(());
+        }
         let store = store_currency(tx).await?;
         let mut parsed = Vec::with_capacity(prices.len());
         for price in prices {
             check_currency(Some(&price.currency), store)?;
             parsed.push(parse_amount(&price.amount, store)?);
         }
-        let keep = if parsed.is_empty() {
-            ""
-        } else {
-            store.as_str()
-        };
         exec(
             tx,
             "UPDATE prices SET deleted_at = now(), updated_at = now() \
              WHERE store_id = $1 AND variant_id = $2 AND currency <> $3 \
              AND price_list_id IS NULL AND deleted_at IS NULL",
-            args![variant, keep],
+            args![variant, store.as_str()],
         )
         .await?;
         for price in parsed {
-            // The product editor sends only the amount, so an existing compare-at stays.
-            let compare_at = match one(
+            // The product editor sends only the amount, so the stored compare-at stays.
+            exec(
                 tx,
-                "SELECT compare_at_amount FROM prices WHERE store_id = $1 AND variant_id = $2 \
-                 AND currency = $3 AND price_list_id IS NULL AND deleted_at IS NULL",
-                args![variant, store.as_str()],
+                &format!(
+                    "INSERT INTO prices (id, store_id, variant_id, currency, amount, min_quantity, created_at, updated_at) \
+                     VALUES ($2, $1, $3, $4, $5, 1, now(), now()) \
+                     {UPSERT_PRICE}, compare_at_amount = NULLIF(prices.compare_at_amount, excluded.amount)"
+                ),
+                args![Uuid::now_v7(), variant, store.as_str(), price],
             )
-            .await?
-            {
-                Some(row) => sql::money(tx, &row, "compare_at_amount", store)?,
-                None => None,
-            };
-            upsert_price(tx, variant, price, compare_at).await?;
+            .await?;
         }
         Ok(())
     }

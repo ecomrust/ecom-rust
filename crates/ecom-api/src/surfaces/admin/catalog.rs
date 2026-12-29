@@ -379,7 +379,7 @@ pub async fn variants_destroy(
 ) -> Result<StatusCode, ApiError> {
     let ctx = tenant(&req)?;
     let mut tx = begin(&state, &ctx).await?;
-    destroy_variant(&mut tx, id, vid).await.map_err(ApiError::from_workflow)?;
+    destroy_variant(&mut tx, &state.kernel.ports, id, vid).await.map_err(ApiError::from_workflow)?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -433,7 +433,7 @@ pub async fn products_destroy(
 ) -> Result<StatusCode, ApiError> {
     let ctx = tenant(&req)?;
     let mut tx = begin(&state, &ctx).await?;
-    destroy_product(&mut tx, id).await.map_err(ApiError::from_workflow)?;
+    destroy_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

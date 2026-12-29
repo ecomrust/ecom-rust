@@ -468,3 +468,34 @@ async fn concurrent_promotion_writes() {
     statuses.sort();
     assert_eq!(statuses, [204, 404]);
 }
+
+#[tokio::test]
+async fn deleting_a_variant_removes_its_price() {
+    let shop = shop().await;
+    let product = shop.product("Tee").await;
+    let variants = format!("/products/{}/variants", id(&product));
+    let extra = shop
+        .ok(
+            "POST",
+            &variants,
+            json!({"sku": "EXTRA", "price": {"amount": "4"}}),
+        )
+        .await;
+    assert_eq!(rows(&shop.get("/prices").await).len(), 2);
+    shop.ok("DELETE", &format!("{variants}/{}", id(&extra)), Value::Null)
+        .await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let tx = shop.state.db.begin_read(&ctx).await.unwrap();
+    let v: Uuid = id(&extra).parse().unwrap();
+    let left = shop
+        .state
+        .kernel
+        .ports
+        .pricing
+        .base_prices(&tx, &[v])
+        .await
+        .unwrap();
+    assert!(left[&v].is_empty());
+    tx.commit().await.unwrap();
+    assert_eq!(rows(&shop.get("/prices").await).len(), 1);
+}
