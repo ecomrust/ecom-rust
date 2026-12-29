@@ -300,7 +300,7 @@ async fn active_plugins(db: &TestDb) -> Vec<String> {
         Dialect::Sqlite => DatabaseBackend::Sqlite,
     };
     let sql = "SELECT i.key FROM plugin_installations i JOIN plugin_versions v ON v.plugin_id = i.id \
-               WHERE i.status = 'installed' AND v.status = 'active'";
+               WHERE i.status = 'installed' AND v.status = 'active' ORDER BY i.key";
     db.db()
         .conn()
         .query_all_raw(Statement::from_string(backend, sql))
@@ -319,7 +319,7 @@ async fn a_fresh_server_sets_up_and_survives_restart() {
 
     let server = work.start();
     let first_token = server.setup_token();
-    assert_eq!(active_plugins(&db).await, ["ecom.payments"]);
+    assert_eq!(active_plugins(&db).await, ["ecom.payments", "ecom.tax"]);
 
     let (rotated, _) = work.ok(&["setup", "token"]);
     let token = setup_token(&rotated);
@@ -399,7 +399,7 @@ async fn a_fresh_server_sets_up_and_survives_restart() {
     assert_eq!(output.matches("Setup URL:").count(), 1, "{output}");
 
     let server = work.start();
-    assert_eq!(active_plugins(&db).await, ["ecom.payments"]);
+    assert_eq!(active_plugins(&db).await, ["ecom.payments", "ecom.tax"]);
     assert_eq!(
         work.call("GET", "/api/v1/admin/me", &account, None).status,
         200

@@ -223,6 +223,27 @@ pub mod dto {
         pub storage_key: String,
     }
 
+    /// Where a tax quote is delivered.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct TaxDestination {
+        pub country_code: String,
+        pub state_code: Option<String>,
+        pub city: String,
+        pub postal_code: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TaxRateInfo {
+        pub id: Uuid,
+        pub name: String,
+        /// Decimal fraction, such as `0.0825`.
+        pub rate: String,
+        pub tax_category_id: Option<Uuid>,
+        pub included_in_price: bool,
+        pub country_code: String,
+        pub state_code: Option<String>,
+    }
+
     #[derive(Clone, Debug)]
     pub struct ProviderRef {
         pub plugin_id: String,
@@ -354,6 +375,15 @@ pub trait PricingPort: Send + Sync {
         variant: Uuid,
         prices: &[BasePrice],
     ) -> Result<(), WorkflowError>;
+    async fn tax_rates_for(
+        &self,
+        tenant: &TenantContext,
+        dest: &TaxDestination,
+        categories: &[Uuid],
+    ) -> Result<Vec<TaxRateInfo>, WorkflowError> {
+        let _ = (tenant, dest, categories);
+        Err(missing("PricingPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -474,6 +504,17 @@ pub trait ProviderBindingPort: Send + Sync {
         provider: &ProviderRef,
         config: &str,
     ) -> Result<String, WorkflowError>;
+    /// The decrypted secret `key` stored for one binding of `provider`.
+    async fn binding_secret(
+        &self,
+        tenant: &TenantContext,
+        provider: &ProviderRef,
+        owner: Option<&str>,
+        key: &str,
+    ) -> Result<Option<String>, WorkflowError> {
+        let _ = (tenant, provider, owner, key);
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]

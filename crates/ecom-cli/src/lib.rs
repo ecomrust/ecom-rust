@@ -70,7 +70,7 @@ enum Kind {
 enum PluginCommand {
     /// Install a plugin package
     Install {
-        /// bundled:ecom.tax, bundled:ecom.payments, or a package directory
+        #[arg(help = ecom_app::plugin_sources_help())]
         source: String,
     },
 }

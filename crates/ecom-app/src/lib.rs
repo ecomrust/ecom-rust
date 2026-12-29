@@ -42,11 +42,7 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         std::sync::Arc::new(host.plugins()),
     );
     let _ = kernel.plugins.snapshot();
-    let bundled = matches!(
-        source.trim(),
-        "ecom.tax" | "bundled:ecom.tax" | "ecom.payments" | "bundled:ecom.payments"
-    );
-    if bundled {
+    if ecom_plugin_host::bundled_source(source).is_some() {
         host.install(source).await?;
         return Ok(());
     }
@@ -60,6 +56,15 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Help text naming every bundled plugin source.
+pub fn plugin_sources_help() -> String {
+    let sources: Vec<String> = ecom_plugin_host::BUNDLED_PLUGINS
+        .iter()
+        .map(|plugin| format!("bundled:{}", plugin.id))
+        .collect();
+    format!("{}, or a package directory", sources.join(", "))
+}
+
 pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
     let pool = prepare_data_plane(&config).await?;
@@ -69,7 +74,8 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(pool) = pool {
         let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
-        host.ensure_bundled("ecom.payments").await?;
+        host.configure(config::host_config(&config)?);
+        host.ensure_default_bundled().await?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
         let plugins = std::sync::Arc::new(host.plugins());

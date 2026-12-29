@@ -1,18 +1,26 @@
+mod convert;
 mod error;
+mod imports;
 mod lifecycle;
 mod manifest;
+mod outbound;
 mod package;
 mod runtime;
 
 use ecom_db::Pool;
-use ecom_kernel::{PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
+use ecom_kernel::{
+    CoreServices, PluginHost, PluginInvokeError, PluginSnapshot, Plugins, ProviderCall,
+    ProviderInfo, TenantContext,
+};
 use std::sync::Arc;
 
 pub use error::HostError;
 pub use manifest::{HOST_API_VERSION, host_api_matches, parse_manifest};
+pub use outbound::{HostConfig, SmtpRelay, override_target};
 pub use package::{
-    BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_TAX_MANIFEST, BUNDLED_TAX_WASM,
-    Package, bundled_package, digest_hex, read_package_dir, resolve_source,
+    BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
+    BUNDLED_TAX_WASM, BundledPlugin, Package, bundled_package, bundled_source, digest_hex,
+    read_package_dir, resolve_source,
 };
 pub use runtime::Runtime;
 
@@ -29,16 +37,17 @@ impl Host {
         })
     }
 
+    pub fn configure(&self, config: HostConfig) {
+        self.inner.runtime.services.set_config(config);
+    }
+
     pub fn plugins(&self) -> Plugins {
         Plugins::new(Arc::new(self.clone()))
     }
 
     pub async fn install(&self, source: &str) -> Result<(), HostError> {
         let source = source.trim();
-        if !matches!(
-            source,
-            "ecom.tax" | "bundled:ecom.tax" | "ecom.payments" | "bundled:ecom.payments"
-        ) {
+        if bundled_source(source).is_none() {
             return Err(HostError::new(
                 "untrusted_publisher",
                 "unsigned plugin packages load only in development with plugins.allow_unsigned",
@@ -54,6 +63,16 @@ impl Host {
 
     pub async fn reload_installed(&self) -> Result<(), HostError> {
         self.inner.reload_installed().await
+    }
+
+    /// Installs every bundled plugin whose manifest enables it by default.
+    pub async fn ensure_default_bundled(&self) -> Result<(), HostError> {
+        for plugin in BUNDLED_PLUGINS {
+            if parse_manifest(plugin.manifest)?.default_enabled == Some(true) {
+                self.ensure_bundled(plugin.id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Installs a bundled plugin unless an installation of it is already active.
@@ -98,6 +117,64 @@ impl PluginHost for Host {
         self.inner.snapshot()
     }
 
+    async fn invoke_provider(
+        &self,
+        tenant: &TenantContext,
+        call: ProviderCall,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        let unavailable = |message: String| PluginInvokeError {
+            code: "plugin_unavailable",
+            message,
+        };
+        let contract = runtime::contract_name(&call.contract)
+            .ok_or_else(|| unavailable(format!("unknown provider contract {}", call.contract)))?;
+        let mut found = self.inner.provider(contract, &call.provider);
+        if found.is_none() {
+            self.inner
+                .reload_installed()
+                .await
+                .map_err(|err| unavailable(err.message))?;
+            found = self.inner.provider(contract, &call.provider);
+        }
+        let (plugin, key) = found.ok_or_else(|| unavailable("provider is unavailable".into()))?;
+        let pre = plugin
+            .instance
+            .ok_or_else(|| unavailable("provider is unavailable".into()))?;
+        self.inner
+            .runtime
+            .invoke(&pre, plugin.manifest, contract, &key, tenant, call)
+            .await
+            .map_err(|err| PluginInvokeError {
+                code: err.code,
+                message: err.message,
+            })
+    }
+
+    async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
+        let contract = runtime::contract_name(contract)?;
+        let mut found = self.inner.provider(contract, provider);
+        if found.is_none() {
+            self.inner.reload_installed().await.ok()?;
+            found = self.inner.provider(contract, provider);
+        }
+        let (plugin, key) = found?;
+        let declared = plugin.manifest.providers.iter().find(|offered| {
+            offered.key == key && runtime::contract_name(&offered.contract) == Some(contract)
+        })?;
+        Some(ProviderInfo {
+            plugin_id: plugin.manifest.id.clone(),
+            key,
+            label: declared.label.clone(),
+            features: declared.features.clone(),
+            storefront_adapter: declared.storefront_adapter.clone(),
+            secrets: declared.secrets.clone(),
+        })
+    }
+
+    fn attach_core_services(&self, services: Arc<dyn CoreServices>) {
+        self.inner.runtime.services.set_core(services);
+    }
+
     async fn invoke_payment_provider(
         &self,
         provider: &str,
@@ -112,39 +189,38 @@ impl PluginHost for Host {
         let store_id = parsed
             .get("store_id")
             .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse().ok())
             .ok_or(PluginInvokeError {
                 code: "tenant_required",
                 message: "payment invoke requires a tenant store id".into(),
             })?;
-        if self.inner.payment_component(provider).is_none() {
-            self.inner
-                .reload_installed()
-                .await
-                .map_err(|err| PluginInvokeError {
-                    code: "plugin_unavailable",
-                    message: err.message,
-                })?;
-        }
-        let pre = self
-            .inner
-            .payment_component(provider)
-            .ok_or(PluginInvokeError {
-                code: "plugin_unavailable",
-                message: "payment provider is unavailable".into(),
-            })?;
-        self.inner
-            .runtime
-            .invoke_payment(&pre, store_id, provider, operation, &parsed)
-            .await
-            .map_err(|err| PluginInvokeError {
-                code: if err.code == "tenant_required" {
-                    "tenant_required"
-                } else {
-                    "plugin_unavailable"
-                },
+        let tenant = TenantContext::new(store_id, "payment");
+        let result = match runtime::legacy_payment_call(provider, operation, &parsed) {
+            Ok(call) => self.invoke_provider(&tenant, call).await,
+            Err(err) => Err(PluginInvokeError {
+                code: err.code,
                 message: err.message,
-            })
+            }),
+        };
+        match result {
+            Ok(serde_json::Value::Bool(available)) => {
+                Ok(serde_json::json!({ "available": available }).to_string())
+            }
+            Ok(body) => Ok(body.to_string()),
+            Err(err) if err.code == "ambiguous" && matches!(operation, "authorize" | "charge") => {
+                Ok(serde_json::json!({
+                    "outcome": "unknown",
+                    "reference": null,
+                    "test": true,
+                    "provider_data": "{}",
+                })
+                .to_string())
+            }
+            Err(err) => Err(PluginInvokeError {
+                code: "plugin_unavailable",
+                message: err.message,
+            }),
+        }
     }
 }
 
@@ -159,7 +235,7 @@ mod tests {
         provider_data: serde_json::Value,
     ) -> serde_json::Value {
         let input = serde_json::json!({
-            "store_id": "store_1",
+            "store_id": "00000000-0000-7000-8000-000000000001",
             "payment_id": payment_id,
             "amount": "10.00",
             "currency": "USD",
@@ -209,5 +285,33 @@ mod tests {
         let replaced = charge(&host, "pay_4", none).await;
         assert_eq!(replaced["reference"], "fixture-charge-pay_4");
         assert_eq!(compiles(), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_bare_provider_keys_resolve_to_nothing() {
+        let pool = ecom_db::connect("sqlite::memory:").await.expect("pool");
+        let host = Host::new(pool).expect("host");
+        let mut package = bundled_package("ecom.tax").expect("bundled tax");
+        host.inner
+            .cache_package(&package, None)
+            .await
+            .expect("cache");
+        let info = host
+            .provider_info("tax", "internal")
+            .await
+            .expect("tax info");
+        assert_eq!(info.plugin_id, "ecom.tax");
+
+        let pre = host
+            .inner
+            .provider("tax", "internal")
+            .and_then(|(plugin, _)| plugin.instance);
+        package.manifest.id = "ecom.other".into();
+        host.inner
+            .cache_package(&package, pre)
+            .await
+            .expect("cache");
+        assert!(host.inner.provider("tax", "internal").is_none());
+        assert!(host.inner.provider("tax", "ecom.other:internal").is_some());
     }
 }

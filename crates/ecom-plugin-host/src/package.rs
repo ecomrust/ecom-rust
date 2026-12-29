@@ -22,27 +22,47 @@ pub struct Package {
     pub bundled: bool,
 }
 
+/// One plugin compiled into this binary.
+pub struct BundledPlugin {
+    pub id: &'static str,
+    pub manifest: &'static str,
+    pub component: &'static [u8],
+}
+
+pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
+    BundledPlugin {
+        id: "ecom.tax",
+        manifest: BUNDLED_TAX_MANIFEST,
+        component: BUNDLED_TAX_WASM,
+    },
+    BundledPlugin {
+        id: "ecom.payments",
+        manifest: BUNDLED_PAYMENTS_MANIFEST,
+        component: BUNDLED_PAYMENTS_WASM,
+    },
+];
+
+/// The bundled plugin an install source names, with or without the `bundled:` prefix.
+pub fn bundled_source(source: &str) -> Option<&'static BundledPlugin> {
+    let source = source.trim();
+    let id = source.strip_prefix("bundled:").unwrap_or(source);
+    BUNDLED_PLUGINS.iter().find(|plugin| plugin.id == id)
+}
+
 pub fn bundled_package(id: &str) -> Result<Package, HostError> {
-    match id {
-        "ecom.tax" => package_from_parts(
-            BUNDLED_TAX_MANIFEST,
-            BUNDLED_TAX_WASM.to_vec(),
-            "bundled",
-            "bundled:ecom.tax".into(),
-            true,
-        ),
-        "ecom.payments" => package_from_parts(
-            BUNDLED_PAYMENTS_MANIFEST,
-            BUNDLED_PAYMENTS_WASM.to_vec(),
-            "bundled",
-            "bundled:ecom.payments".into(),
-            true,
-        ),
-        _ => Err(HostError::new(
-            "invalid_package",
-            format!("unknown bundled package {id}"),
-        )),
-    }
+    let plugin = BUNDLED_PLUGINS
+        .iter()
+        .find(|plugin| plugin.id == id)
+        .ok_or_else(|| {
+            HostError::new("invalid_package", format!("unknown bundled package {id}"))
+        })?;
+    package_from_parts(
+        plugin.manifest,
+        plugin.component.to_vec(),
+        "bundled",
+        format!("bundled:{id}"),
+        true,
+    )
 }
 
 pub fn read_package_dir(dir: &Path) -> Result<Package, HostError> {
@@ -98,11 +118,8 @@ pub fn digest_hex(bytes: &[u8]) -> String {
 
 pub fn resolve_source(source: &str) -> Result<Package, HostError> {
     let source = source.trim();
-    if source == "ecom.tax" || source == "bundled:ecom.tax" {
-        return bundled_package("ecom.tax");
-    }
-    if source == "ecom.payments" || source == "bundled:ecom.payments" {
-        return bundled_package("ecom.payments");
+    if let Some(plugin) = bundled_source(source) {
+        return bundled_package(plugin.id);
     }
     let path = PathBuf::from(source);
     if path.is_dir() {

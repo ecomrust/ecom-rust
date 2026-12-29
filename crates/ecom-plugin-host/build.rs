@@ -6,52 +6,52 @@ use std::process::Command;
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo = manifest_dir.join("../..");
-    build_guest(&repo, "ecom.tax", "ecom_tax.wasm", None);
-    build_guest(
-        &repo,
-        "ecom.payments",
-        "ecom_payments.wasm",
-        Some("--cfg ecom_plugin_payment"),
+    build_guest(&repo, "ecom.tax", "ecom_tax.wasm");
+    build_guest(&repo, "ecom.payments", "ecom_payments.wasm");
+    let fixtures = manifest_dir.join("tests/fixtures");
+    build_fixture_guest(
+        &fixtures.join("payment-charge"),
+        "ecom_fixture_payment.wasm",
+        &["--cfg", "ecom_plugin_payment"],
     );
-    build_fixture_guest(&manifest_dir.join("tests/fixtures/payment-charge"));
+    build_fixture_guest(&fixtures.join("email-send"), "ecom_fixture_email.wasm", &[]);
+    build_fixture_guest(
+        &fixtures.join("delivery-rate"),
+        "ecom_fixture_delivery.wasm",
+        &[],
+    );
 }
 
-fn build_fixture_guest(dir: &std::path::Path) {
-    println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
-    println!("cargo:rerun-if-changed={}", dir.join("Cargo.lock").display());
+fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &[&str]) {
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("Cargo.toml").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("Cargo.lock").display()
+    );
     println!("cargo:rerun-if-changed={}", dir.join("src").display());
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut command = Command::new(cargo);
-    command.args([
-        "build",
-        "--manifest-path",
-        dir.join("Cargo.toml").to_str().unwrap(),
-        "--target",
-        "wasm32-wasip2",
-    ]);
-    command.env_remove("RUSTFLAGS");
-    command.env(
-        "CARGO_ENCODED_RUSTFLAGS",
-        "--cfg\u{1f}ecom_plugin_payment",
-    );
+    let repo = dir.join("../../../../..");
+    let mut command = guest_build(&repo, dir, rustflags);
     let status = command
         .status()
-        .unwrap_or_else(|_| panic!("build fixture payment guest"));
+        .unwrap_or_else(|_| panic!("build fixture guest"));
     if !status.success() {
-        panic!("fixture payment guest build failed");
+        panic!("fixture guest build failed");
     }
-    let built = dir.join("target/wasm32-wasip2/debug/ecom_fixture_payment.wasm");
+    let built = dir.join("target/wasm32-wasip2/release").join(wasm_name);
     if !built.is_file() {
         panic!("fixture guest did not emit wasm");
     }
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("payment-charge");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(dir.file_name().unwrap());
     fs::create_dir_all(&out).unwrap();
     fs::copy(&built, out.join("component.wasm")).expect("place fixture wasm at component.wasm");
     fs::copy(dir.join("plugin.toml"), out.join("plugin.toml")).expect("copy fixture plugin.toml");
 }
 
-fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str, rustflags: Option<&str>) {
+fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str) {
     let guest = repo.join("plugins").join(id);
     println!(
         "cargo:rerun-if-changed={}",
@@ -68,24 +68,15 @@ fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str, rustflags: Opt
     println!("cargo:rerun-if-changed={}", guest.join("src").display());
     println!(
         "cargo:rerun-if-changed={}",
+        repo.join("crates/ecom-plugin-sdk/Cargo.toml").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         repo.join("crates/ecom-plugin-sdk/src").display()
     );
     println!("cargo:rerun-if-changed={}", repo.join("wit/v1").display());
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut command = Command::new(cargo);
-    command.args([
-        "build",
-        "--manifest-path",
-        guest.join("Cargo.toml").to_str().unwrap(),
-        "--target",
-        "wasm32-wasip2",
-    ]);
-    command.env_remove("RUSTFLAGS");
-    command.env_remove("CARGO_ENCODED_RUSTFLAGS");
-    if let Some(flags) = rustflags {
-        command.env("CARGO_ENCODED_RUSTFLAGS", flags.replace(' ', "\u{1f}"));
-    }
+    let mut command = guest_build(repo, &guest, &[]);
     let status = command
         .status()
         .unwrap_or_else(|_| panic!("build bundled {id} guest"));
@@ -93,7 +84,7 @@ fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str, rustflags: Opt
         panic!("bundled {id} guest build failed");
     }
 
-    let built = guest.join("target/wasm32-wasip2/debug").join(wasm_name);
+    let built = guest.join("target/wasm32-wasip2/release").join(wasm_name);
     if !built.is_file() {
         panic!("guest did not emit {}", built.display());
     }
@@ -101,4 +92,39 @@ fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str, rustflags: Opt
     fs::create_dir_all(&out).unwrap();
     fs::copy(&built, out.join("component.wasm")).expect("place guest wasm at component.wasm");
     fs::copy(guest.join("plugin.toml"), out.join("plugin.toml")).expect("copy plugin.toml");
+}
+
+/// Builds a guest whose component bytes do not depend on the checkout or Cargo home paths.
+fn guest_build(repo: &std::path::Path, dir: &std::path::Path, extra: &[&str]) -> Command {
+    let repo = repo.canonicalize().expect("repository root");
+    let cargo_home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
+    let mut flags = vec!["-C".to_string(), "strip=symbols".to_string()];
+    if let Some(home) = cargo_home {
+        let home = home.canonicalize().unwrap_or(home);
+        flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
+    }
+    flags.push(format!("--remap-path-prefix={}=/ecom", repo.display()));
+    flags.extend(extra.iter().map(|flag| flag.to_string()));
+
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.args([
+        "build",
+        "--release",
+        "--locked",
+        "--manifest-path",
+        dir.join("Cargo.toml").to_str().unwrap(),
+        "--target",
+        "wasm32-wasip2",
+    ]);
+    for (name, _) in env::vars_os() {
+        if name.to_string_lossy().starts_with("CARGO_PROFILE_RELEASE_") {
+            command.env_remove(name);
+        }
+    }
+    command.env_remove("RUSTFLAGS");
+    command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
+    command
 }

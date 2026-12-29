@@ -11,3 +11,9 @@ path = "src/lib.rs"
 
 [dependencies]
 wit-bindgen = { workspace = true }
+
+# Each guest selects one world. Without a feature the SDK generates the tax world.
+[features]
+payment = []
+delivery-rate = []
+email-delivery = []
