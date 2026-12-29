@@ -57,12 +57,20 @@ impl Runtime {
         &self.engine
     }
 
-    pub fn compile(&self, wasm: &[u8]) -> Result<InstancePre<CallState>, HostError> {
-        let component = Component::from_binary(&self.engine, wasm)
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        self.linker
-            .instantiate_pre(&component)
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))
+    /// Compiles off the async workers, which would otherwise stall for the whole compile.
+    pub async fn compile(&self, wasm: &[u8]) -> Result<InstancePre<CallState>, HostError> {
+        let runtime = self.clone();
+        let wasm = wasm.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let component = Component::from_binary(&runtime.engine, &wasm)
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            runtime
+                .linker
+                .instantiate_pre(&component)
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))
+        })
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?
     }
 
     pub async fn self_test(&self, pre: &InstancePre<CallState>) -> Result<(), HostError> {

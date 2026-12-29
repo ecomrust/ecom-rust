@@ -126,20 +126,12 @@ impl PluginHost for Host {
                     message: err.message,
                 })?;
         }
-        let component = self
+        let pre = self
             .inner
             .payment_component(provider)
             .ok_or(PluginInvokeError {
                 code: "plugin_unavailable",
                 message: "payment provider is unavailable".into(),
-            })?;
-        let pre = self
-            .inner
-            .runtime
-            .compile(&component)
-            .map_err(|err| PluginInvokeError {
-                code: "plugin_unavailable",
-                message: err.message,
             })?;
         self.inner
             .runtime
