@@ -316,6 +316,14 @@ pub async fn is_eligible(tx: &Tx, purchase: &PromotionPurchase, promotion: Uuid)
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    // A free-shipping code waits for a delivery rate to be chosen.
+    let shipping_only = p
+        .actions
+        .iter()
+        .all(|a| matches!(a.spec, ActionSpec::FreeShipping));
+    if shipping_only && purchase.fulfillments.is_empty() {
+        return Ok(false);
+    }
     Ok(p.state == "active" && eligible(&p, currency, &lines)?.is_some())
 }
 
@@ -611,6 +619,13 @@ pub async fn copy_purchase(
         used.sort();
         used.dedup();
         for promotion in used {
+            let active = select(tx, "id = $2", args![promotion]).await?;
+            if active.first().is_none_or(|p| p.state != "active") {
+                return Err(WorkflowError::new(
+                    "coupon_code_unavailable",
+                    "promotion is no longer active",
+                ));
+            }
             let limit = *locked.get(&promotion).ok_or_else(|| {
                 WorkflowError::new("coupon_code_unavailable", "promotion no longer exists")
             })?;
