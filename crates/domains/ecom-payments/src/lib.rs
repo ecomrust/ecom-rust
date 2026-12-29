@@ -1,5 +1,6 @@
 //! Offline checkout payments. Claims persist before the WASM provider call.
 
+pub mod reads;
 mod sql;
 
 use std::str::FromStr;

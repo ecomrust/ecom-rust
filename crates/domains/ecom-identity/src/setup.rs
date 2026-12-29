@@ -352,12 +352,12 @@ async fn seed_checkout_defaults(tx: &ecom_kernel::Tx) -> Result<(), IdentityErro
     let payment_id = Uuid::now_v7();
     let payment = match tx.dialect() {
         Dialect::Postgres => {
-            "INSERT INTO payment_methods (id, store_id, name, provider, provider_config, active, storefront_visible, position, metadata, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'Offline', 'ecom.payments', '{}'::jsonb, TRUE, TRUE, 0, '{}'::jsonb, now(), now())"
+            "INSERT INTO payment_methods (id, store_id, name, description, provider, provider_config, active, storefront_visible, position, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'Pay later', 'You will not be charged now. The store records this order as awaiting payment.', 'ecom.payments', '{}'::jsonb, TRUE, TRUE, 0, '{}'::jsonb, now(), now())"
         }
         Dialect::Sqlite => {
-            "INSERT INTO payment_methods (id, store_id, name, provider, provider_config, active, storefront_visible, position, metadata, created_at, updated_at) \
-             VALUES (?, ?, 'Offline', 'ecom.payments', '{}', 1, 1, 0, '{}', datetime('now'), datetime('now'))"
+            "INSERT INTO payment_methods (id, store_id, name, description, provider, provider_config, active, storefront_visible, position, metadata, created_at, updated_at) \
+             VALUES (?, ?, 'Pay later', 'You will not be charged now. The store records this order as awaiting payment.', 'ecom.payments', '{}', 1, 1, 0, '{}', datetime('now'), datetime('now'))"
         }
     };
     tx.conn()

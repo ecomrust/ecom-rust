@@ -108,3 +108,9 @@ pub fn query(tx: &ecom_kernel::Tx, sql: &str, args: Vec<Arg>) -> sea_orm::Statem
         .collect();
     sea_orm::Statement::from_sql_and_values(backend(dialect), text, values)
 }
+
+pub fn flag(row: &sea_orm::QueryResult, col: &str) -> Result<bool, String> {
+    row.try_get::<bool>("", col)
+        .or_else(|_| row.try_get::<i32>("", col).map(|v| v != 0))
+        .map_err(|e| e.to_string())
+}

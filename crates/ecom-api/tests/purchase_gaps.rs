@@ -268,3 +268,127 @@ async fn line_edits_replay_and_refuse_completed_carts() {
         assert_eq!(out["error"]["code"], "cart_completed");
     }
 }
+
+#[tokio::test]
+async fn checkout_methods_are_listed_and_selectable() {
+    let shop = Shop::new().await;
+    let (status, methods) = shop.store("GET", "/delivery_methods", None, None).await;
+    assert_eq!(status, 200, "{methods}");
+    let method = &methods["data"][0];
+    assert_eq!(method["name"], "Standard");
+    assert_eq!(method["code"], "standard");
+    assert_eq!(method["fulfillment_type"], "shipping");
+    assert_eq!(method["is_default"], true);
+
+    let cart = shop.cart().await;
+    let (status, methods) = shop.on(&cart, "GET", "/payment_methods", None).await;
+    assert_eq!(status, 200, "{methods}");
+    let pay = &methods["data"][0];
+    assert_eq!(pay["name"], "Pay later");
+    assert_eq!(pay["description"], "You will not be charged now. The store records this order as awaiting payment.");
+    assert_eq!(pay["storefront_adapter"], "offline");
+    assert_eq!(pay["session_required"], false);
+    assert_eq!(pay["source_required"], false);
+    let other = shop.cart().await;
+    let (status, _) = shop.store("GET", &format!("/carts/{}/payment_methods", cart.id), Some(&other.token), None).await;
+    assert_eq!(status, 404);
+
+    let (status, out) = shop.on(&cart, "PATCH", "", Some(json!({"delivery_method_id": Uuid::now_v7()}))).await;
+    assert_eq!(status, 422, "{out}");
+    assert_eq!(out["error"]["code"], "delivery_method_required");
+    let (status, out) = shop.on(&cart, "PATCH", "", Some(json!({"delivery_method_id": method["id"]}))).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["delivery_method_id"], method["id"]);
+
+    shop.exec("UPDATE delivery_methods SET storefront_visible = FALSE WHERE store_id = ?1").await;
+    shop.exec("UPDATE payment_methods SET storefront_visible = FALSE WHERE store_id = ?1").await;
+    assert_eq!(shop.store("GET", "/delivery_methods", None, None).await.1["data"], json!([]));
+    assert_eq!(shop.on(&cart, "GET", "/payment_methods", None).await.1["data"], json!([]));
+}
+
+#[tokio::test]
+async fn cart_reads_carry_address_lines_and_payments() {
+    let shop = Shop::new().await;
+    let (product, variant) = shop.product("Shirt", 5).await;
+    let size = shop.admin("POST", "/option_types", json!({"label": "Size", "values": ["S"]})).await;
+    shop.admin(
+        "PATCH",
+        &format!("/products/{product}/variants/{variant}"),
+        json!({"sku": "SHIRT-S", "options": [{"option_type_id": size["id"], "option_value_id": size["values"][0]["id"]}]}),
+    )
+    .await;
+    let cart = shop.cart().await;
+    let (_, empty) = shop.on(&cart, "GET", "", None).await;
+    assert_eq!(empty["shipping_address"], Value::Null);
+    assert_eq!(empty["totals_stale"], false);
+    assert!(empty.get("completed_at").unwrap().is_null());
+    assert!(empty.get("order_id").unwrap().is_null());
+    assert_eq!(empty["payments"], json!([]));
+
+    let line = shop.add(&cart, &variant, 2).await;
+    let (_, plain) = shop.product("Plain", 5).await;
+    shop.add(&cart, &plain, 1).await;
+    let address = json!({"address1": "1 Main", "address2": "Apt 2", "city": "Austin", "state_code": "TX", "postal_code": "78701", "country_code": "US"});
+    for body in [json!({"city": "Austin", "country_code": "US"}), address] {
+        let (status, out) = shop.on(&cart, "PATCH", "", Some(json!({"email": "buyer@example.com", "shipping_address": body}))).await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["shipping_address"]["address2"], body["address2"]);
+        assert_eq!(out["shipping_address"]["state_code"], body["state_code"]);
+    }
+
+    let (status, incomplete) = shop.on(&cart, "POST", "/complete", Some(json!({}))).await;
+    assert_eq!(status, 422, "{incomplete}");
+    assert_eq!(incomplete["error"]["code"], "checkout_incomplete");
+    let codes: Vec<_> = incomplete["error"]["details"]["requirements"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, ["delivery_method_required", "payment_required"]);
+
+    for _ in 0..2 {
+        let (status, paid) = shop.on(&cart, "POST", "/payments", Some(json!({}))).await;
+        assert_eq!(status, 201, "{paid}");
+    }
+    let (_, read) = shop.on(&cart, "GET", "", None).await;
+    let item = read["items"].as_array().unwrap().iter().find(|i| i["id"] == line.as_str()).unwrap();
+    assert_eq!(item["product_id"], product.as_str());
+    assert_eq!(item["sku"], "SHIRT-S");
+    assert_eq!(item["options_text"], "Size: S");
+    assert_eq!(item["amount"], "20.00");
+    let payments = read["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 1, "{read}");
+    assert_eq!(payments[0]["status"], "checkout");
+    assert_eq!(payments[0]["outcome_unknown"], false);
+    assert_eq!(payments[0]["amount"], "30.00");
+    assert_eq!(payments[0]["currency"], "USD");
+    assert_eq!(payments[0]["payment_method"], json!({"id": payments[0]["payment_method_id"], "name": "Pay later"}));
+
+    shop.admin("POST", &format!("/products/{product}/archive"), json!({})).await;
+    let (_, read) = shop.on(&cart, "GET", "", None).await;
+    assert_eq!(read["requirements"][0], json!({"code": "not_orderable", "step": "cart"}));
+    shop.admin("POST", &format!("/products/{product}/activate"), json!({})).await;
+    shop.exec("UPDATE prices SET deleted_at = NOW WHERE store_id = ?1").await;
+    let (_, read) = shop.on(&cart, "GET", "", None).await;
+    assert_eq!(read["requirements"][0]["code"], "not_orderable");
+}
+
+#[tokio::test]
+async fn option_value_duplicates_are_judged_by_label() {
+    let shop = Shop::new().await;
+    let size = shop.admin("POST", "/option_types", json!({"label": "Size", "values": ["S", "M"]})).await;
+    let path = format!("/option_types/{}", size["id"].as_str().unwrap());
+    let (s, m) = (&size["values"][0]["id"], &size["values"][1]["id"]);
+    let bearer = format!("Bearer {}", shop.staff);
+    let store = shop.store_id.to_string();
+    let (status, out) = shop
+        .call(
+            "PATCH",
+            &format!("/admin{path}"),
+            &[("authorization", &bearer), ("x-ecom-store-id", &store)],
+            Some(json!({"option_values": [{"id": s, "label": "M"}, {"id": m, "label": "M"}]})),
+        )
+        .await;
+    assert_eq!(status, 422, "{out}");
+    let out = shop
+        .admin("PATCH", &path, json!({"option_values": [{"id": s, "label": "Small"}, {"label": "S"}]}))
+        .await;
+    assert_eq!(out["values"][0]["name"], "s");
+    assert_eq!(out["values"][1]["name"], "s-2");
+}

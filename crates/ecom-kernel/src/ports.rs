@@ -249,7 +249,10 @@ pub trait CatalogDomainPort: Send + Sync {
         tx: &Tx,
         ids: &[Uuid],
     ) -> Result<HashMap<Uuid, VariantInfo>, WorkflowError>;
+    /// Live variants of active products. Says nothing about stock.
     async fn purchasable(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError>;
+    /// The variant's options as `Type: Value` pairs.
+    async fn options_text(&self, tx: &Tx, variant: Uuid) -> Result<String, WorkflowError>;
     async fn visible_products(
         &self,
         tx: &Tx,
@@ -333,6 +336,7 @@ pub trait CartPort: Send + Sync {
     async fn requirements(
         &self,
         tx: &Tx,
+        ports: &Ports,
         purchase: &PurchaseView,
         completing: bool,
     ) -> Result<Vec<Requirement>, WorkflowError>;
@@ -540,6 +544,9 @@ impl CatalogDomainPort for Unimplemented {
     async fn purchasable(&self, _tx: &Tx, _ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
         Err(missing("CatalogDomainPort"))
     }
+    async fn options_text(&self, _tx: &Tx, _variant: Uuid) -> Result<String, WorkflowError> {
+        Err(missing("CatalogDomainPort"))
+    }
     async fn visible_products(
         &self,
         _tx: &Tx,
@@ -652,6 +659,7 @@ impl CartPort for Unimplemented {
     async fn requirements(
         &self,
         _tx: &Tx,
+        _ports: &Ports,
         _purchase: &PurchaseView,
         _completing: bool,
     ) -> Result<Vec<Requirement>, WorkflowError> {

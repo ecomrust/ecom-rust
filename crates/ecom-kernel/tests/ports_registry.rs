@@ -32,6 +32,13 @@ async fn kernel_holds_unimplemented_ports_and_marketplace_ports_stay_none() {
         .await
         .expect_err("inventory port starts unimplemented");
     assert_eq!(err.code, "port_unimplemented");
+    let err = kernel
+        .ports
+        .catalog_domain
+        .options_text(&tx, Uuid::now_v7())
+        .await
+        .expect_err("catalog port starts unimplemented");
+    assert_eq!(err.code, "port_unimplemented");
     tx.commit().await.expect("commit");
     let err = kernel
         .ports

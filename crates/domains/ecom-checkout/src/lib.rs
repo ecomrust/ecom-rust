@@ -4,11 +4,12 @@ mod purchase;
 mod sql;
 mod token;
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
+use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
 use ecom_kernel::ports::{CartPort, Ports};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
@@ -19,7 +20,7 @@ use uuid::Uuid;
 
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
-pub use purchase::{remove_item, update_item};
+pub use purchase::{DeliveryMethod, delivery_methods, remove_item, update_item};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
 pub fn name() -> &'static str {
@@ -49,6 +50,10 @@ pub struct CartBody {
     pub completed_steps: Vec<String>,
     pub requirements: Vec<RequirementView>,
     pub items: Vec<LineBody>,
+    pub shipping_address: Option<AddressInput>,
+    pub totals_stale: bool,
+    pub completed_at: Option<String>,
+    pub order_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +69,10 @@ pub struct LineBody {
     pub quantity: i32,
     pub price: String,
     pub name: String,
+    pub product_id: Uuid,
+    pub sku: Option<String>,
+    pub options_text: String,
+    pub amount: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,9 +87,11 @@ pub struct AddressInput {
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     pub address1: Option<String>,
+    pub address2: Option<String>,
     pub city: String,
     pub postal_code: Option<String>,
     pub country_code: String,
+    pub state_code: Option<String>,
 }
 
 #[derive(Clone)]
@@ -133,7 +144,7 @@ pub async fn create(
         ))
         .await
         .map_err(db_err)?;
-    let cart = load_body(tx, id, false).await?;
+    let cart = load_body(tx, None, id, false).await?;
     Ok(CreatedCart { id, token, cart })
 }
 
@@ -166,8 +177,7 @@ pub async fn get(
     cart_id: Uuid,
     completing: bool,
 ) -> Result<CartBody, WorkflowError> {
-    let _ = ports;
-    load_body(tx, cart_id, completing).await
+    load_body(tx, Some(ports), cart_id, completing).await
 }
 
 pub async fn add_item(
@@ -203,6 +213,7 @@ pub async fn add_item(
     if existing > 0 {
         set_line_qty(tx, cart_id, variant_id, wanted).await?;
     } else {
+        let options_text = ports.catalog_domain.options_text(tx, variant_id).await?;
         insert_line(
             tx,
             cart_id,
@@ -213,6 +224,7 @@ pub async fn add_item(
             &cart.currency,
             &name,
             variant.sku.as_deref(),
+            &options_text,
         )
         .await?;
     }
@@ -220,10 +232,53 @@ pub async fn add_item(
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
-    load_body(tx, cart_id, false).await
+    load_body(tx, Some(ports), cart_id, false).await
 }
 
-/// The live variant and its price in `currency`, when shoppers on `channel_id` may buy it.
+/// The live variants among `ids` that shoppers on `channel_id` may buy in `currency`, with prices.
+/// Reads only through the caller's transaction and takes no catalog locks.
+async fn orderable_variants(
+    tx: &Tx,
+    ports: &Ports,
+    channel_id: Uuid,
+    currency: &str,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, (VariantInfo, String)>, WorkflowError> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let live = ports.catalog_domain.purchasable(tx, ids).await?;
+    let live: Vec<Uuid> = live.into_iter().collect();
+    if live.is_empty() {
+        return Ok(out);
+    }
+    let variants = ports.catalog_domain.variants(tx, &live).await?;
+    let products: Vec<Uuid> = variants.values().map(|v| v.product_id).collect();
+    let published = ports
+        .publication
+        .published_ids(tx, channel_id, Publishable::Product, &products)
+        .await?;
+    let published: Vec<Uuid> = published.into_iter().collect();
+    let visible = ports
+        .catalog_domain
+        .visible_products(tx, channel_id, &published)
+        .await?;
+    let prices = ports.pricing.base_prices(tx, &live).await?;
+    for (id, variant) in variants {
+        if !visible.contains(&variant.product_id) {
+            continue;
+        }
+        let price = prices
+            .get(&id)
+            .and_then(|rows| rows.iter().find(|row| row.currency == currency));
+        if let Some(price) = price {
+            out.insert(id, (variant, price.amount.clone()));
+        }
+    }
+    Ok(out)
+}
+
 async fn orderable(
     tx: &Tx,
     ports: &Ports,
@@ -231,27 +286,10 @@ async fn orderable(
     currency: &str,
     variant_id: Uuid,
 ) -> Result<(VariantInfo, String), WorkflowError> {
-    let refused = || WorkflowError::new("not_orderable", "variant is not orderable");
-    let variant = ports
-        .catalog_domain
-        .variants(tx, &[variant_id])
+    orderable_variants(tx, ports, channel_id, currency, &[variant_id])
         .await?
         .remove(&variant_id)
-        .ok_or_else(refused)?;
-    let visible = ports
-        .catalog_domain
-        .visible_products(tx, channel_id, &[variant.product_id])
-        .await?;
-    if !visible.contains(&variant.product_id) {
-        return Err(refused());
-    }
-    let prices = ports.pricing.base_prices(tx, &[variant_id]).await?;
-    let price = prices
-        .get(&variant_id)
-        .and_then(|rows| rows.iter().find(|row| row.currency == currency))
-        .map(|row| row.amount.clone())
-        .ok_or_else(refused)?;
-    Ok((variant, price))
+        .ok_or_else(|| WorkflowError::new("not_orderable", "variant is not orderable"))
 }
 
 pub async fn update(
@@ -342,7 +380,7 @@ pub async fn update(
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
-    load_body(tx, cart_id, true).await
+    load_body(tx, Some(ports), cart_id, true).await
 }
 
 pub async fn associate(
@@ -393,7 +431,7 @@ pub async fn associate(
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
-    load_body(tx, cart_id, false).await
+    load_body(tx, Some(ports), cart_id, false).await
 }
 
 struct AccessRow {
@@ -787,18 +825,19 @@ async fn insert_line(
     currency: &str,
     name: &str,
     sku: Option<&str>,
+    options_text: &str,
 ) -> Result<(), WorkflowError> {
     let id = Uuid::now_v7();
     let amount = Decimal::from_str(price).unwrap_or(Decimal::ZERO);
     let match_key = Sha256::digest(b"{}").to_vec();
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, price_source, name, sku, match_key, metadata, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8::numeric, 'provider', $9, $10, $11, '{}'::jsonb, now(), now())"
+            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, price_source, name, sku, options_text, match_key, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8::numeric, 'provider', $9, $10, $11, $12, '{}'::jsonb, now(), now())"
         }
         Dialect::Sqlite => {
-            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, price_source, name, sku, match_key, metadata, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'provider', ?, ?, ?, '{}', datetime('now'), datetime('now'))"
+            "INSERT INTO line_items (id, store_id, cart_id, variant_id, product_id, quantity, currency, price, price_source, name, sku, options_text, match_key, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'provider', ?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
         }
     };
     tx.conn()
@@ -816,6 +855,7 @@ async fn insert_line(
                 money_bind(tx.dialect(), amount)?,
                 name.to_string().into(),
                 sku.unwrap_or("").to_string().into(),
+                Some(options_text.to_string()).filter(|t| !t.is_empty()).into(),
                 match_key.into(),
             ],
         ))
@@ -911,12 +951,12 @@ async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, Workflo
     let id = Uuid::now_v7();
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "INSERT INTO addresses (id, store_id, owner_type, first_name, last_name, address1, city, postal_code, country_code, metadata, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'none', $3, $4, $5, $6, $7, $8, '{}'::jsonb, now(), now())"
+            "INSERT INTO addresses (id, store_id, owner_type, first_name, last_name, address1, address2, city, postal_code, country_code, state_code, metadata, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'none', $3, $4, $5, $6, $7, $8, $9, $10, '{}'::jsonb, now(), now())"
         }
         Dialect::Sqlite => {
-            "INSERT INTO addresses (id, store_id, owner_type, first_name, last_name, address1, city, postal_code, country_code, metadata, created_at, updated_at) \
-             VALUES (?, ?, 'none', ?, ?, ?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
+            "INSERT INTO addresses (id, store_id, owner_type, first_name, last_name, address1, address2, city, postal_code, country_code, state_code, metadata, created_at, updated_at) \
+             VALUES (?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
         }
     };
     tx.conn()
@@ -929,9 +969,11 @@ async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, Workflo
                 input.first_name.clone().unwrap_or_default().into(),
                 input.last_name.clone().unwrap_or_default().into(),
                 input.address1.clone().unwrap_or_default().into(),
+                input.address2.clone().into(),
                 input.city.trim().to_string().into(),
                 input.postal_code.clone().unwrap_or_default().into(),
                 input.country_code.trim().to_ascii_uppercase().into(),
+                input.state_code.clone().into(),
             ],
         ))
         .await
@@ -942,10 +984,10 @@ async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, Workflo
 async fn require_delivery_method(tx: &Tx, method_id: Uuid) -> Result<(), WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id FROM delivery_methods WHERE store_id = $1::uuid AND id = $2::uuid AND active AND deleted_at IS NULL"
+            "SELECT id FROM delivery_methods WHERE store_id = $1::uuid AND id = $2::uuid AND active AND storefront_visible AND deleted_at IS NULL"
         }
         Dialect::Sqlite => {
-            "SELECT id FROM delivery_methods WHERE store_id = ? AND id = ? AND active = 1 AND deleted_at IS NULL"
+            "SELECT id FROM delivery_methods WHERE store_id = ? AND id = ? AND active = 1 AND storefront_visible = 1 AND deleted_at IS NULL"
         }
     };
     let row = tx
@@ -1001,105 +1043,145 @@ async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), W
     ports.inventory.reserve(tx, cart_id, &items).await
 }
 
-async fn load_body(tx: &Tx, cart_id: Uuid, completing: bool) -> Result<CartBody, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT email, currency, item_total, delivery_total, total, total_quantity, delivery_method_id, ship_address_id, customer_id \
-             FROM carts WHERE store_id = $1::uuid AND id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "SELECT email, currency, item_total, delivery_total, total, total_quantity, delivery_method_id, ship_address_id, customer_id \
-             FROM carts WHERE store_id = ? AND id = ?"
-        }
-    };
+/// `ports` is `None` only for a new cart or a caller that ignores requirements.
+async fn load_body(
+    tx: &Tx,
+    ports: Option<&Ports>,
+    cart_id: Uuid,
+    completing: bool,
+) -> Result<CartBody, WorkflowError> {
+    let dialect = tx.dialect();
+    let completed_at = ecom_db::dialect::rfc3339_expr(dialect, "c.completed_at");
+    let sql = format!(
+        "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.total, c.total_quantity, \
+         c.delivery_method_id, c.ship_address_id, c.customer_id, c.totals_stale, {completed_at} AS completed_at, \
+         (SELECT o.id FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id AND c.completed_at IS NOT NULL) AS order_id \
+         FROM carts c WHERE c.store_id = $1 AND c.id = $2"
+    );
     let row = tx
         .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), cart_id),
-            ],
-        ))
+        .query_one_raw(sql::query(tx, &sql, vec![cart_id.into()]))
         .await
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
     let items = load_lines(tx, cart_id).await?;
     let email: Option<String> = row.try_get("", "email").ok();
-    let ship_address_id = opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)?;
-    let delivery_method_id =
-        opt_uuid(tx.dialect(), &row, "delivery_method_id").map_err(parse_err)?;
-    let total = money_text(tx.dialect(), &row, "total")?;
-    let requirements = evaluate(
-        tx,
-        cart_id,
-        email.as_deref(),
-        ship_address_id,
-        delivery_method_id,
-        &items,
-        &total,
-        completing,
-    )
-    .await?;
+    let ship_address_id = opt_uuid(dialect, &row, "ship_address_id").map_err(parse_err)?;
+    let delivery_method_id = opt_uuid(dialect, &row, "delivery_method_id").map_err(parse_err)?;
+    let total = money_text(dialect, &row, "total")?;
+    let currency: String = row.try_get("", "currency").map_err(db_err)?;
+    let completed_at: Option<String> = row.try_get("", "completed_at").map_err(db_err)?;
+    let requirements = match ports {
+        Some(ports) => {
+            let channel_id = parse_uuid(dialect, &row, "channel_id").map_err(parse_err)?;
+            let catalog = completed_at
+                .is_none()
+                .then_some((ports, channel_id, currency.as_str()));
+            evaluate(
+                tx,
+                catalog,
+                cart_id,
+                email.as_deref(),
+                ship_address_id,
+                delivery_method_id,
+                &items,
+                &total,
+                completing,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
     let current_step = current_step(&requirements);
     let completed_steps = completed_steps(&current_step);
+    let shipping_address = match ship_address_id {
+        Some(id) => load_address(tx, id).await?,
+        None => None,
+    };
     Ok(CartBody {
         id: cart_id,
         email,
-        currency: row.try_get("", "currency").map_err(db_err)?,
-        item_total: money_text(tx.dialect(), &row, "item_total")?,
-        delivery_total: money_text(tx.dialect(), &row, "delivery_total")?,
+        currency,
+        item_total: money_text(dialect, &row, "item_total")?,
+        delivery_total: money_text(dialect, &row, "delivery_total")?,
         total,
         total_quantity: row.try_get("", "total_quantity").map_err(db_err)?,
         delivery_method_id,
         ship_address_id,
-        customer_id: opt_uuid(tx.dialect(), &row, "customer_id").map_err(parse_err)?,
+        customer_id: opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?,
         current_step,
         completed_steps,
         requirements,
         items,
+        shipping_address,
+        totals_stale: sql::flag(&row, "totals_stale").map_err(parse_err)?,
+        order_id: opt_uuid(dialect, &row, "order_id").map_err(parse_err)?,
+        completed_at,
     })
 }
 
-async fn load_lines(tx: &Tx, cart_id: Uuid) -> Result<Vec<LineBody>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, variant_id, quantity, price, name FROM line_items \
-             WHERE store_id = $1::uuid AND cart_id = $2::uuid ORDER BY id"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, variant_id, quantity, price, name FROM line_items \
-             WHERE store_id = ? AND cart_id = ? ORDER BY id"
-        }
-    };
-    let rows = tx
+async fn load_address(tx: &Tx, id: Uuid) -> Result<Option<AddressInput>, WorkflowError> {
+    let sql = "SELECT first_name, last_name, address1, address2, city, postal_code, country_code, state_code \
+               FROM addresses WHERE store_id = $1 AND id = $2";
+    let Some(row) = tx
         .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), cart_id),
-            ],
-        ))
+        .query_one_raw(sql::query(tx, sql, vec![id.into()]))
         .await
-        .map_err(db_err)?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(LineBody {
-            id: parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?,
-            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
-            quantity: row.try_get("", "quantity").map_err(db_err)?,
-            price: money_text(tx.dialect(), &row, "price")?,
-            name: row.try_get("", "name").map_err(db_err)?,
-        });
-    }
-    Ok(items)
+        .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    let text = |col| text(&row, col);
+    Ok(Some(AddressInput {
+        first_name: text("first_name")?,
+        last_name: text("last_name")?,
+        address1: text("address1")?,
+        address2: text("address2")?,
+        city: row.try_get("", "city").map_err(db_err)?,
+        postal_code: text("postal_code")?,
+        country_code: row.try_get("", "country_code").map_err(db_err)?,
+        state_code: text("state_code")?,
+    }))
 }
 
+/// An optional text column, with the empty string written for absence read back as `None`.
+fn text(row: &sea_orm::QueryResult, col: &str) -> Result<Option<String>, WorkflowError> {
+    let value: Option<String> = row.try_get("", col).map_err(db_err)?;
+    Ok(value.filter(|value| !value.is_empty()))
+}
+
+async fn load_lines(tx: &Tx, cart_id: Uuid) -> Result<Vec<LineBody>, WorkflowError> {
+    let sql = "SELECT id, variant_id, product_id, quantity, price, name, sku, options_text FROM line_items \
+               WHERE store_id = $1 AND cart_id = $2 ORDER BY id";
+    let rows = tx
+        .conn()
+        .query_all_raw(sql::query(tx, sql, vec![cart_id.into()]))
+        .await
+        .map_err(db_err)?;
+    rows.iter().map(|row| line_body(tx.dialect(), row)).collect()
+}
+
+fn line_body(dialect: Dialect, row: &sea_orm::QueryResult) -> Result<LineBody, WorkflowError> {
+    let quantity: i32 = row.try_get("", "quantity").map_err(db_err)?;
+    let price = money_text(dialect, row, "price")?;
+    let unit = Decimal::from_str(&price).unwrap_or(Decimal::ZERO);
+    Ok(LineBody {
+        id: parse_uuid(dialect, row, "id").map_err(parse_err)?,
+        variant_id: parse_uuid(dialect, row, "variant_id").map_err(parse_err)?,
+        product_id: parse_uuid(dialect, row, "product_id").map_err(parse_err)?,
+        quantity,
+        amount: trim_amount(&(unit * Decimal::from(quantity)).to_string()),
+        price,
+        name: row.try_get("", "name").map_err(db_err)?,
+        sku: text(row, "sku")?,
+        options_text: text(row, "options_text")?.unwrap_or_default(),
+    })
+}
+
+/// `catalog` is set for open carts, whose lines must still be orderable.
 async fn evaluate(
     tx: &Tx,
+    catalog: Option<(&Ports, Uuid, &str)>,
     cart_id: Uuid,
     email: Option<&str>,
     ship_address_id: Option<Uuid>,
@@ -1111,6 +1193,13 @@ async fn evaluate(
     let mut out = Vec::new();
     if items.is_empty() {
         out.push(req("cart", "line_items_required"));
+    }
+    if let Some((ports, channel_id, currency)) = catalog {
+        let ids: Vec<Uuid> = items.iter().map(|item| item.variant_id).collect();
+        let orderable = orderable_variants(tx, ports, channel_id, currency, &ids).await?;
+        if ids.iter().any(|id| !orderable.contains_key(id)) {
+            out.push(req("cart", "not_orderable"));
+        }
     }
     if email.is_none_or(|value| value.trim().is_empty()) {
         out.push(req("address", "email_required"));
@@ -1309,7 +1398,7 @@ fn trim_amount(raw: &str) -> String {
 #[async_trait::async_trait]
 impl CartPort for Checkout {
     async fn cart(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        let body = load_body(tx, id, false).await?;
+        let body = load_body(tx, None, id, false).await?;
         Ok(PurchaseView {
             id: body.id,
             currency: body.currency,
@@ -1331,10 +1420,11 @@ impl CartPort for Checkout {
     async fn requirements(
         &self,
         tx: &Tx,
+        ports: &Ports,
         purchase: &PurchaseView,
         completing: bool,
     ) -> Result<Vec<Requirement>, WorkflowError> {
-        let body = load_body(tx, purchase.id, completing).await?;
+        let body = load_body(tx, Some(ports), purchase.id, completing).await?;
         Ok(body
             .requirements
             .into_iter()
@@ -1394,7 +1484,7 @@ pub async fn complete(
             return Err(err);
         }
     }
-    let body = match load_body(&tx, cart_id, true).await {
+    let body = match load_body(&tx, Some(ports), cart_id, true).await {
         Ok(body) => body,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -1475,7 +1565,7 @@ pub async fn complete(
                 }
             }
             // Edits may have landed between preflight and this lock.
-            let locked = load_body(&tx, cart_id, true).await?;
+            let locked = load_body(&tx, Some(ports), cart_id, true).await?;
             if locked.total != body.total {
                 let _ = tx.rollback().await;
                 return Err(WorkflowError::new("cart_changed", "cart total changed"));

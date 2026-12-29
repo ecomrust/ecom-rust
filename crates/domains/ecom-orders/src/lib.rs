@@ -302,11 +302,11 @@ fn money_copy(
 async fn copy_lines(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, match_key \
+            "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key \
              FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid"
         }
         Dialect::Sqlite => {
-            "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, match_key \
+            "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key \
              FROM line_items WHERE store_id = ? AND cart_id = ?"
         }
     };
@@ -327,12 +327,12 @@ async fn copy_lines(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), Wo
         let source = parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?;
         let insert = match tx.dialect() {
             Dialect::Postgres => {
-                "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, variant_id, product_id, quantity, currency, price, name, sku, match_key, created_at, updated_at) \
-                 VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6::uuid, $7, $8, CAST($9 AS numeric), $10, $11, $12, now(), now())"
+                "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6::uuid, $7, $8, CAST($9 AS numeric), $10, $11, $12, $13, now(), now())"
             }
             Dialect::Sqlite => {
-                "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, variant_id, product_id, quantity, currency, price, name, sku, match_key, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
+                "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
             }
         };
         tx.conn()
@@ -351,6 +351,7 @@ async fn copy_lines(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), Wo
                     money_copy(tx.dialect(), &row, "price")?,
                     row.try_get::<String>("", "name").map_err(db_err)?.into(),
                     row.try_get::<Option<String>>("", "sku").ok().flatten().into(),
+                    row.try_get::<Option<String>>("", "options_text").map_err(db_err)?.into(),
                     bytes(&row, "match_key").map_err(parse_err)?.into(),
                 ],
             ))

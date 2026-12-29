@@ -3,6 +3,7 @@ mod files;
 mod idempotency;
 mod middleware;
 mod openapi;
+mod purchase;
 mod query;
 mod routing;
 mod state;
@@ -46,6 +47,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .post("/auth/register", Access::Storefront, surfaces::store::auth_register)
         .post("/auth/login", Access::Storefront, surfaces::store::auth_login)
+        .get(
+            "/delivery_methods",
+            Access::Storefront,
+            surfaces::store::delivery_methods_index,
+        )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
         .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)
@@ -68,6 +74,11 @@ pub fn build_router(state: AppState) -> Router {
             "/carts/{id}/associate",
             Access::Customer,
             surfaces::store::cart_associate,
+        )
+        .get(
+            "/carts/{id}/payment_methods",
+            Access::Purchase,
+            surfaces::store::cart_payment_methods,
         )
         .post(
             "/carts/{id}/payments",

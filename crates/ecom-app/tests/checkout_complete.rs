@@ -309,11 +309,17 @@ async fn fill_cart(shop: &Shop, variant: Uuid, quantity: i32) -> (String, String
 }
 
 async fn pay(shop: &Shop, cart_id: &str, token: &str, unknown: bool) {
-    let body = if unknown {
-        serde_json::json!({ "provider_data": { "outcome": "unknown" } })
-    } else {
-        serde_json::json!({})
-    };
+    if unknown {
+        let mut tx = begin(shop).await;
+        let cart = Uuid::parse_str(cart_id).unwrap();
+        let data = serde_json::json!({ "outcome": "unknown" });
+        ecom_payments::create_for_cart(&mut tx, &shop.ports, cart, None, Some(data))
+            .await
+            .expect("seed unknown outcome");
+        tx.commit().await.expect("commit");
+        return;
+    }
+    let body = serde_json::json!({});
     let (status, paid) = call(
         shop.app.clone(),
         "POST",
@@ -2108,4 +2114,74 @@ async fn preflight_tolerates_a_discarded_draft() {
     .await
     .expect("complete");
     assert_eq!(placed.status, "placed");
+}
+
+async fn cart_of(shop: &Shop, cart_id: &str, token: &str) -> serde_json::Value {
+    let (status, cart) = call(shop.app.clone(), "GET", &format!("/api/v1/store/carts/{cart_id}"), &guest(shop, token), None).await;
+    assert_eq!(status, 200, "{cart}");
+    cart
+}
+
+async fn as_admin(shop: &Shop, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    call(shop.app.clone(), method, &format!("/api/v1/admin{path}"), &admin(shop), body).await
+}
+
+async fn as_store(shop: &Shop, method: &str, path: &str, token: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    call(shop.app.clone(), method, &format!("/api/v1/store{path}"), &guest(shop, token), body).await
+}
+
+#[tokio::test]
+async fn cart_reads_report_completion_and_unknown_outcomes() {
+    let (shop, provider) = fake_shop("reads@example.com", "Reads Shop").await;
+    let variant = live_variant(&shop, "Reads Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let (status, paid) = as_store(
+        &shop,
+        "POST",
+        &format!("/carts/{cart_id}/payments"),
+        &token,
+        Some(serde_json::json!({ "provider_data": { "outcome": "unknown" } })),
+    )
+    .await;
+    assert_eq!(status, 201, "{paid}");
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(provider.calls.lock().unwrap()[0]["provider_data"], serde_json::json!({}));
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert!(cart["completed_at"].as_str().unwrap().ends_with('Z'), "{cart}");
+    assert_eq!(cart["order_id"], placed["order"]["id"]);
+    assert_eq!(cart["payments"][0]["status"], "pending");
+
+    let product = cart["items"][0]["product_id"].as_str().unwrap().to_string();
+    let other = live_variant(&shop, "Gone Tote", 5).await;
+    let (gone_id, gone_token) = fill_cart(&shop, other, 1).await;
+    pay(&shop, &gone_id, &gone_token, false).await;
+    let gone = cart_of(&shop, &gone_id, &gone_token).await["items"][0]["product_id"].as_str().unwrap().to_string();
+    for id in [&product, &gone] {
+        let (status, out) = as_admin(&shop, "DELETE", &format!("/products/{id}"), None).await;
+        assert!(status < 300, "{out}");
+    }
+    let (_, read) = as_store(&shop, "GET", &format!("/carts/{cart_id}"), &token, None).await;
+    assert_eq!(read, cart);
+    let (status, refused) = complete(&shop, &gone_id, &gone_token).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "checkout_incomplete");
+    assert_eq!(refused["error"]["details"]["requirements"][0]["code"], "not_orderable");
+    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_outcome_shows_on_the_cart_read() {
+    let shop = shop("unknownread@example.com", "Unknown Read").await;
+    let variant = live_variant(&shop, "Unknown Tote", 2).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, true).await;
+    let (status, out) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(out["error"]["code"], "provider_outcome_unknown", "{status} {out}");
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    let payment = &cart["payments"][0];
+    assert_eq!(payment["status"], "processing");
+    assert_eq!(payment["outcome_unknown"], true);
+    assert!(payment.get("provider_data").is_none() && payment.get("metadata").is_none());
+    assert!(cart["order_id"].is_null());
 }

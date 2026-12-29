@@ -144,6 +144,12 @@ impl ApiError {
                 "cart_already_assigned",
                 "Cart already belongs to another customer",
             ),
+            "delivery_method_required" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "delivery_method_required",
+                "Delivery method is unavailable",
+            )
+            .with_field("delivery_method_id", "is unavailable"),
             "checkout_incomplete" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "checkout_incomplete",
