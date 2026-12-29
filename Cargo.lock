@@ -1858,6 +1858,8 @@ name = "ecom-pricing"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
+ "ecom-catalog",
  "ecom-db",
  "ecom-kernel",
  "ecom-test-support",

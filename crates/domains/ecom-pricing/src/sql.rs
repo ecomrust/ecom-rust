@@ -10,6 +10,7 @@ use ecom_kernel::ports::dto::WorkflowError;
 use ecom_types::{CurrencyCode, Money};
 use rust_decimal::Decimal;
 use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement, Value};
+use serde_json::Value as Json;
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, WorkflowError>;
@@ -24,6 +25,9 @@ pub enum Arg {
     Text(Option<String>),
     Int(Option<i32>),
     Money(Option<Money>),
+    Json(String),
+    /// RFC 3339 UTC timestamp.
+    Time(Option<String>),
 }
 
 macro_rules! from_arg {
@@ -47,6 +51,7 @@ from_arg! {
     Option<i32> => v => Arg::Int(v),
     Money => v => Arg::Money(Some(v)),
     Option<Money> => v => Arg::Money(v),
+    &Json => v => Arg::Json(v.to_string()),
 }
 
 /// PostgreSQL-style SQL where `$1` is the store id and `$2..` are `args`.
@@ -68,6 +73,8 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Result<Statement> {
             (Dialect::Sqlite, _) => text.push_str(&format!("?{n}")),
             (Dialect::Postgres, Arg::Id(_)) => text.push_str(&format!("${n}::uuid")),
             (Dialect::Postgres, Arg::Money(_)) => text.push_str(&format!("CAST(${n} AS numeric)")),
+            (Dialect::Postgres, Arg::Json(_)) => text.push_str(&format!("${n}::jsonb")),
+            (Dialect::Postgres, Arg::Time(_)) => text.push_str(&format!("${n}::timestamptz")),
             (Dialect::Postgres, _) => text.push_str(&format!("${n}")),
         }
         text.push_str(&part[digits..]);
@@ -79,6 +86,11 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Result<Statement> {
             (Dialect::Sqlite, Arg::Id(id)) => Value::from(id.map(|id| id.as_bytes().to_vec())),
             (_, Arg::Text(v)) => v.into(),
             (_, Arg::Int(v)) => v.into(),
+            (_, Arg::Json(v)) => v.into(),
+            (Dialect::Postgres, Arg::Time(v)) => v.into(),
+            (Dialect::Sqlite, Arg::Time(v)) => v
+                .map(|v| v.trim_end_matches('Z').replacen('T', " ", 1))
+                .into(),
             (_, Arg::Money(money)) => {
                 let amount = money
                     .map(|m| bound_money_amount(m.amount, m.currency.as_str()))
@@ -141,6 +153,12 @@ pub fn get<T: sea_orm::TryGetable>(row: &QueryResult, col: &str) -> Result<T> {
     row.try_get("", col).map_err(db_err)
 }
 
+pub fn count(row: &QueryResult, col: &str) -> Result<i64> {
+    row.try_get::<i64>("", col)
+        .or_else(|_| row.try_get::<i32>("", col).map(i64::from))
+        .map_err(db_err)
+}
+
 pub fn money(
     tx: &Tx,
     row: &QueryResult,
@@ -158,6 +176,11 @@ pub fn money(
         .transpose()
 }
 
+/// Reads a JSON column selected as `col::text AS col`.
+pub fn json(row: &QueryResult, col: &str) -> Result<Json> {
+    serde_json::from_str(&get::<String>(row, col)?).map_err(db_err)
+}
+
 /// A money amount at its currency's number of decimals.
 pub fn amount(money: Money) -> String {
     let mut value = money.amount.normalize();
@@ -171,6 +194,25 @@ pub fn ts(tx: &Tx, column: &str) -> String {
     format!("{} AS {column}", rfc3339_expr(tx.dialect(), column))
 }
 
+/// A `LIKE` pattern matching `search` anywhere, escaped with `!`.
+pub fn contains(search: &str) -> Result<Option<String>> {
+    let search = search.trim();
+    if search.chars().count() > 256 || search.contains('\0') {
+        return Err(WorkflowError::invalid(
+            "search",
+            "is longer than 256 characters",
+        ));
+    }
+    if search.is_empty() {
+        return Ok(None);
+    }
+    let escaped = search
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    Ok(Some(format!("%{escaped}%")))
+}
+
 /// SQLite cannot upgrade a transaction that already read, so writers take the lock first.
 pub async fn begin_write(tx: &Tx) -> Result<()> {
     if tx.dialect() == Dialect::Sqlite {
@@ -182,6 +224,13 @@ pub async fn begin_write(tx: &Tx) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+pub fn for_update(tx: &Tx) -> &'static str {
+    match tx.dialect() {
+        Dialect::Postgres => " FOR UPDATE",
+        Dialect::Sqlite => "",
+    }
 }
 
 /// A statement under construction whose next placeholder is `$n`.

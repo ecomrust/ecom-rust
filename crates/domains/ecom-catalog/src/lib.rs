@@ -1955,4 +1955,23 @@ impl CatalogDomainPort for Catalog {
         }
         Ok(out)
     }
+
+    async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in ids.chunks(500) {
+            let (list, binds) = in_list(2, chunk);
+            let rows = all(
+                tx,
+                &format!(
+                    "SELECT id FROM products WHERE store_id = $1 AND id IN ({list}) AND deleted_at IS NULL"
+                ),
+                binds,
+            )
+            .await?;
+            for row in rows {
+                out.insert(uid(tx, &row, "id")?);
+            }
+        }
+        Ok(out)
+    }
 }

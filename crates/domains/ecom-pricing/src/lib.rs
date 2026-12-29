@@ -1,10 +1,15 @@
-//! Base prices in the store currency.
+//! Base prices in the store currency and promotions.
 
+mod discounts;
+mod promotions;
 mod sql;
 
 use std::collections::{HashMap, HashSet};
 
-use ecom_kernel::ports::dto::{BasePrice, PriceQuote, PriceRequest, WorkflowError};
+use ecom_kernel::ports::dto::{
+    BasePrice, PriceQuote, PriceRequest, PromotionDiscount, PromotionPurchase, PurchaseRef,
+    WorkflowError,
+};
 use ecom_kernel::ports::{Ports, PricingPort};
 use ecom_kernel::{TenantContext, Tx};
 use ecom_types::{CurrencyCode, Money};
@@ -12,6 +17,7 @@ use sea_orm::QueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
 
@@ -266,5 +272,33 @@ impl PricingPort for Pricing {
             upsert_price(tx, variant, price, compare_at).await?;
         }
         Ok(())
+    }
+
+    async fn promotions(
+        &self,
+        tx: &mut Tx,
+        purchase: &PromotionPurchase,
+    ) -> Result<Vec<PromotionDiscount>> {
+        discounts::promotions(tx, purchase).await
+    }
+
+    async fn apply_code(&self, tx: &mut Tx, owner: PurchaseRef, code: &str) -> Result<Uuid> {
+        discounts::apply_code(tx, owner, code).await
+    }
+
+    async fn remove_code(&self, tx: &mut Tx, owner: PurchaseRef, code: &str) -> Result<()> {
+        discounts::remove_code(tx, owner, code).await
+    }
+
+    async fn copy_purchase(&self, tx: &mut Tx, from: PurchaseRef, to: PurchaseRef) -> Result<()> {
+        discounts::copy_purchase(tx, from, to).await
+    }
+
+    async fn consume(&self, tx: &mut Tx, order: Uuid, promotions: &[Uuid]) -> Result<()> {
+        discounts::consume(tx, order, promotions).await
+    }
+
+    async fn release_purchase(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<()> {
+        discounts::release_purchase(tx, owner).await
     }
 }
