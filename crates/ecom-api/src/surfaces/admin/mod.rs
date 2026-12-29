@@ -1,7 +1,9 @@
 pub mod auth;
 mod catalog;
+mod settings;
 
 pub use catalog::*;
+pub use settings::*;
 
 use crate::error::ApiError;
 use crate::purchase::{self, order_json};
@@ -26,7 +28,7 @@ pub async fn admin_get() -> Json<AdminSkeleton> {
     Json(AdminSkeleton { ok: true })
 }
 
-fn admin_tenant(req: &axum::extract::Request) -> Result<ecom_kernel::TenantContext, ApiError> {
+pub(super) fn admin_tenant(req: &axum::extract::Request) -> Result<ecom_kernel::TenantContext, ApiError> {
     let auth = req
         .extensions()
         .get::<crate::middleware::RequestAuth>()

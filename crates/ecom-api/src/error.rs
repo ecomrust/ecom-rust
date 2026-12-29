@@ -193,6 +193,9 @@ impl ApiError {
             ),
             "payment_method_unavailable" | "nothing_owed" | "no_payment_found" => Self::validation(),
             "invalid_credentials" => Self::invalid_credentials(),
+            "stale_object" => {
+                Self::new(StatusCode::CONFLICT, "stale_object", "The record was changed")
+            }
             _ => Self::internal(),
         }
     }

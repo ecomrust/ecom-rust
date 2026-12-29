@@ -20,6 +20,12 @@ pub struct Config {
     pub plugins: PluginsConfig,
     #[serde(default)]
     pub portals: PortalsConfig,
+    #[serde(default)]
+    pub jobs: JobsConfig,
+    #[serde(default)]
+    pub mail: MailConfig,
+    #[serde(default)]
+    pub webhooks: WebhooksConfig,
 }
 
 impl fmt::Debug for Config {
@@ -32,6 +38,9 @@ impl fmt::Debug for Config {
             .field("secrets", &self.secrets)
             .field("plugins", &self.plugins)
             .field("portals", &self.portals)
+            .field("jobs", &self.jobs)
+            .field("mail", &self.mail)
+            .field("webhooks", &self.webhooks)
             .finish()
     }
 }
@@ -150,6 +159,23 @@ pub(crate) fn key_list<'de, D: Deserializer<'de>>(
 pub struct PluginsConfig {
     #[serde(default)]
     pub allow_unsigned: bool,
+    #[serde(default)]
+    pub dev_http_overrides: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MailConfig {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebhooksConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,6 +196,9 @@ impl Default for Config {
             secrets: SecretsConfig::default(),
             plugins: PluginsConfig::default(),
             portals: PortalsConfig::default(),
+            jobs: JobsConfig::default(),
+            mail: MailConfig::default(),
+            webhooks: WebhooksConfig::default(),
         }
     }
 }
@@ -181,6 +210,11 @@ pub fn load_config() -> Result<Config, figment::Error> {
             .merge(Env::prefixed("ECOM_").split("__")),
     )?;
     validate_mode(&config.mode)?;
+    if config.mode == "production" && config.plugins.dev_http_overrides {
+        return Err(figment::Error::from(
+            "invalid configuration at plugins.dev_http_overrides: refused in production",
+        ));
+    }
     Ok(config)
 }
 

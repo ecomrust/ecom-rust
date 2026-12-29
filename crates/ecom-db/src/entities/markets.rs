@@ -12,6 +12,7 @@ pub struct Model {
     pub default_locale: String,
     pub default_country_code: String,
     pub tax_inclusive: bool,
+    pub return_window_days: Option<i32>,
     pub is_default: bool,
     pub position: i32,
     pub created_at: String,

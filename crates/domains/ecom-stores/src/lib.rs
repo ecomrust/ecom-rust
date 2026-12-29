@@ -2,11 +2,12 @@ pub mod channels;
 mod ports;
 mod sql;
 
-pub use channels::{resolve_channel, ChannelError, ChannelRef};
+pub use channels::{ChannelError, ChannelRef, resolve_channel};
 pub use ports::Stores;
 
 use ecom_db::Dialect;
 use ecom_kernel::Tx;
+use ecom_kernel::ports::StorePort;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use uuid::Uuid;
 
@@ -39,7 +40,9 @@ pub struct CreatedStore {
 /// Create the tenant store, default channel, and default market in the caller transaction.
 pub async fn create_store(tx: &mut Tx, input: NewStore) -> Result<CreatedStore, StoreError> {
     if tx.store_id() != input.id {
-        return Err(StoreError("store id must match the tenant transaction".into()));
+        return Err(StoreError(
+            "store id must match the tenant transaction".into(),
+        ));
     }
     let name = input.name.trim();
     if name.is_empty() {
@@ -148,9 +151,12 @@ pub async fn create_store(tx: &mut Tx, input: NewStore) -> Result<CreatedStore, 
         }
     }
 
-    tx.emit("store.created", &format!("{{\"store_id\":\"{}\"}}", input.id))
-        .await
-        .map_err(|e| StoreError(e.to_string()))?;
+    tx.emit(
+        "store.created",
+        &format!("{{\"store_id\":\"{}\"}}", input.id),
+    )
+    .await
+    .map_err(|e| StoreError(e.to_string()))?;
 
     Ok(CreatedStore {
         store_id: input.id,
@@ -187,6 +193,7 @@ pub struct StoreContext {
     pub default_country: String,
     pub currencies: Vec<String>,
     pub locales: Vec<String>,
+    pub tax_inclusive: bool,
 }
 
 /// The store's identity and the currencies and locales its markets offer.
@@ -194,13 +201,13 @@ pub async fn store_context(tx: &Tx) -> Result<Option<StoreContext>, StoreError> 
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "SELECT s.name, s.content_locale, m.currency::text AS currency, m.default_locale, \
-             m.default_country_code FROM stores s JOIN markets m ON m.store_id = s.id \
+             m.default_country_code, m.tax_inclusive FROM stores s JOIN markets m ON m.store_id = s.id \
              WHERE s.id = $1::uuid AND s.deleted_at IS NULL AND m.deleted_at IS NULL \
              ORDER BY m.is_default DESC, m.position"
         }
         Dialect::Sqlite => {
             "SELECT s.name, s.content_locale, m.currency, m.default_locale, \
-             m.default_country_code FROM stores s JOIN markets m ON m.store_id = s.id \
+             m.default_country_code, m.tax_inclusive FROM stores s JOIN markets m ON m.store_id = s.id \
              WHERE s.id = ? AND s.deleted_at IS NULL AND m.deleted_at IS NULL \
              ORDER BY m.is_default DESC, m.position"
         }
@@ -227,6 +234,7 @@ pub async fn store_context(tx: &Tx) -> Result<Option<StoreContext>, StoreError> 
         currencies: Vec::new(),
         locales: vec![content_locale.clone()],
         content_locale,
+        tax_inclusive: market_flag(tx.dialect(), first, "tax_inclusive")?,
     };
     for row in &rows {
         let currency = text(row, "currency")?;
@@ -275,4 +283,348 @@ fn store_code(name: &str) -> String {
     } else {
         code.chars().take(63).collect()
     }
+}
+
+fn market_flag(
+    dialect: Dialect,
+    row: &sea_orm::QueryResult,
+    col: &str,
+) -> Result<bool, StoreError> {
+    match dialect {
+        Dialect::Postgres => row.try_get("", col).map_err(|e| StoreError(e.to_string())),
+        Dialect::Sqlite => {
+            let value: i64 = row
+                .try_get("", col)
+                .map_err(|e| StoreError(e.to_string()))?;
+            Ok(value != 0)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AdminStoreSettings {
+    pub name: String,
+    pub timezone: String,
+    pub storefront_url: Option<String>,
+    pub sender_email: Option<String>,
+    pub support_email: Option<String>,
+    pub send_customer_emails: bool,
+    pub reservation_hold_minutes: i32,
+    pub lock_version: i32,
+    pub tax_inclusive: bool,
+    pub return_window_days: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdminStorePatch {
+    pub name: Option<String>,
+    pub timezone: Option<String>,
+    pub storefront_url: Option<Option<String>>,
+    pub sender_email: Option<Option<String>>,
+    pub support_email: Option<Option<String>>,
+    pub send_customer_emails: Option<bool>,
+    pub reservation_hold_minutes: Option<i32>,
+    pub return_window_days: Option<Option<i32>>,
+    pub lock_version: i32,
+}
+
+fn workflow(
+    code: &'static str,
+    message: impl Into<String>,
+) -> ecom_kernel::ports::dto::WorkflowError {
+    ecom_kernel::ports::dto::WorkflowError::new(code, message)
+}
+
+fn settings_text(
+    dialect: Dialect,
+    row: &sea_orm::QueryResult,
+) -> Result<String, ecom_kernel::ports::dto::WorkflowError> {
+    match dialect {
+        Dialect::Postgres => row
+            .try_get::<String>("", "settings")
+            .or_else(|_| {
+                row.try_get::<serde_json::Value>("", "settings")
+                    .map(|v| v.to_string())
+            })
+            .map_err(|e| workflow("internal_error", e.to_string())),
+        Dialect::Sqlite => row
+            .try_get("", "settings")
+            .map_err(|e| workflow("internal_error", e.to_string())),
+    }
+}
+
+fn json_str(settings: &serde_json::Value, key: &str) -> Option<String> {
+    settings
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub async fn load_admin_store(
+    tx: &Tx,
+) -> Result<AdminStoreSettings, ecom_kernel::ports::dto::WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT s.name, s.settings::text AS settings, s.lock_version, m.tax_inclusive, m.return_window_days \
+             FROM stores s JOIN markets m ON m.store_id = s.id \
+             WHERE s.id = $1::uuid AND s.deleted_at IS NULL AND m.deleted_at IS NULL \
+             ORDER BY m.is_default DESC, m.position LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT s.name, s.settings, s.lock_version, m.tax_inclusive, m.return_window_days \
+             FROM stores s JOIN markets m ON m.store_id = s.id \
+             WHERE s.id = ? AND s.deleted_at IS NULL AND m.deleted_at IS NULL \
+             ORDER BY m.is_default DESC, m.position LIMIT 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            sql::backend(tx.dialect()),
+            sql,
+            [sql::uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(|e| workflow("internal_error", e.to_string()))?
+        .ok_or_else(|| workflow("not_found", "store was not found"))?;
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_text(tx.dialect(), &row)?).unwrap_or(serde_json::json!({}));
+    let tax_inclusive = match tx.dialect() {
+        Dialect::Postgres => row
+            .try_get("", "tax_inclusive")
+            .map_err(|e| workflow("internal_error", e.to_string()))?,
+        Dialect::Sqlite => {
+            let n: i64 = row
+                .try_get("", "tax_inclusive")
+                .map_err(|e| workflow("internal_error", e.to_string()))?;
+            n != 0
+        }
+    };
+    Ok(AdminStoreSettings {
+        name: row
+            .try_get("", "name")
+            .map_err(|e| workflow("internal_error", e.to_string()))?,
+        timezone: json_str(&settings, "timezone").unwrap_or_else(|| "UTC".into()),
+        storefront_url: json_str(&settings, "storefront_url"),
+        sender_email: json_str(&settings, "sender_email"),
+        support_email: json_str(&settings, "support_email"),
+        send_customer_emails: settings
+            .get("send_customer_emails")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        reservation_hold_minutes: settings
+            .get("reservation_hold_minutes")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10) as i32,
+        lock_version: row
+            .try_get("", "lock_version")
+            .map_err(|e| workflow("internal_error", e.to_string()))?,
+        tax_inclusive,
+        return_window_days: row.try_get("", "return_window_days").ok().flatten(),
+    })
+}
+
+pub async fn save_admin_store(
+    tx: &mut Tx,
+    patch: AdminStorePatch,
+) -> Result<AdminStoreSettings, ecom_kernel::ports::dto::WorkflowError> {
+    let current = load_admin_store(tx).await?;
+    if current.lock_version != patch.lock_version {
+        return Err(workflow("stale_object", "store was changed"));
+    }
+    let name = patch
+        .name
+        .as_deref()
+        .unwrap_or(&current.name)
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err(workflow("validation_error", "name is required"));
+    }
+    let hold = patch
+        .reservation_hold_minutes
+        .unwrap_or(current.reservation_hold_minutes);
+    if !(1..=1440).contains(&hold) {
+        return Err(workflow(
+            "validation_error",
+            "reservation_hold_minutes must be 1 to 1440",
+        ));
+    }
+    if let Some(Some(days)) = patch.return_window_days {
+        if days <= 0 {
+            return Err(workflow(
+                "validation_error",
+                "return_window_days must be greater than 0",
+            ));
+        }
+    }
+    let timezone = patch
+        .timezone
+        .clone()
+        .unwrap_or_else(|| current.timezone.clone());
+    if timezone.trim().is_empty() {
+        return Err(workflow("validation_error", "timezone is required"));
+    }
+    let mut settings = serde_json::json!({
+        "timezone": timezone,
+        "storefront_url": patch.storefront_url.clone().unwrap_or(current.storefront_url.clone()),
+        "sender_email": patch.sender_email.clone().unwrap_or(current.sender_email.clone()),
+        "support_email": patch.support_email.clone().unwrap_or(current.support_email.clone()),
+        "send_customer_emails": patch.send_customer_emails.unwrap_or(current.send_customer_emails),
+        "reservation_hold_minutes": hold,
+    });
+    // Keep unknown keys already stored on the row.
+    let existing_sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT settings::text AS settings FROM stores WHERE id = $1::uuid AND deleted_at IS NULL"
+        }
+        Dialect::Sqlite => "SELECT settings FROM stores WHERE id = ? AND deleted_at IS NULL",
+    };
+    if let Some(row) = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            sql::backend(tx.dialect()),
+            existing_sql,
+            [sql::uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(|e| workflow("internal_error", e.to_string()))?
+    {
+        if let Ok(raw) = settings_text(tx.dialect(), &row) {
+            if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&raw) {
+                if let serde_json::Value::Object(new_map) = settings {
+                    for (k, v) in new_map {
+                        map.insert(k, v);
+                    }
+                }
+                settings = serde_json::Value::Object(map);
+            }
+        }
+    }
+    let settings_text_value = settings.to_string();
+    let updated = match tx.dialect() {
+        Dialect::Postgres => tx
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "UPDATE stores SET name = $1, settings = $2::jsonb, lock_version = lock_version + 1, \
+                 updated_at = now() WHERE id = $3::uuid AND lock_version = $4 AND deleted_at IS NULL",
+                [
+                    name.into(),
+                    settings_text_value.into(),
+                    tx.store_id().to_string().into(),
+                    patch.lock_version.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| workflow("internal_error", e.to_string()))?,
+        Dialect::Sqlite => tx
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                "UPDATE stores SET name = ?, settings = ?, lock_version = lock_version + 1, \
+                 updated_at = datetime('now') WHERE id = ? AND lock_version = ? AND deleted_at IS NULL",
+                [
+                    name.into(),
+                    settings_text_value.into(),
+                    tx.store_id().as_bytes().to_vec().into(),
+                    patch.lock_version.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| workflow("internal_error", e.to_string()))?,
+    };
+    if updated.rows_affected() != 1 {
+        return Err(workflow("stale_object", "store was changed"));
+    }
+    if let Some(days) = patch.return_window_days {
+        patch_default_market_window(tx, days).await?;
+    }
+    load_admin_store(tx).await
+}
+
+async fn patch_default_market_window(
+    tx: &mut Tx,
+    days: Option<i32>,
+) -> Result<(), ecom_kernel::ports::dto::WorkflowError> {
+    match tx.dialect() {
+        Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE markets SET return_window_days = $1, updated_at = now() \
+                     WHERE store_id = $2::uuid AND is_default AND deleted_at IS NULL",
+                    [days.into(), tx.store_id().to_string().into()],
+                ))
+                .await
+                .map_err(|e| workflow("internal_error", e.to_string()))?;
+        }
+        Dialect::Sqlite => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "UPDATE markets SET return_window_days = ?, updated_at = datetime('now') \
+                     WHERE store_id = ? AND is_default = 1 AND deleted_at IS NULL",
+                    [days.into(), tx.store_id().as_bytes().to_vec().into()],
+                ))
+                .await
+                .map_err(|e| workflow("internal_error", e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn patch_market(
+    tx: &mut Tx,
+    id: Uuid,
+    tax_inclusive: Option<bool>,
+    return_window_days: Option<Option<i32>>,
+) -> Result<ecom_kernel::ports::dto::MarketInfo, ecom_kernel::ports::dto::WorkflowError> {
+    let current = ports::Stores.market(tx, id).await?;
+    if let Some(Some(days)) = return_window_days {
+        if days <= 0 {
+            return Err(workflow(
+                "validation_error",
+                "return_window_days must be greater than 0",
+            ));
+        }
+    }
+    let tax = tax_inclusive.unwrap_or(current.tax_inclusive);
+    let days = return_window_days.unwrap_or(current.return_window_days);
+    match tx.dialect() {
+        Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE markets SET tax_inclusive = $1, return_window_days = $2, updated_at = now() \
+                     WHERE store_id = $3::uuid AND id = $4::uuid AND deleted_at IS NULL",
+                    [
+                        tax.into(),
+                        days.into(),
+                        tx.store_id().to_string().into(),
+                        id.to_string().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| workflow("internal_error", e.to_string()))?;
+        }
+        Dialect::Sqlite => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "UPDATE markets SET tax_inclusive = ?, return_window_days = ?, updated_at = datetime('now') \
+                     WHERE store_id = ? AND id = ? AND deleted_at IS NULL",
+                    [
+                        (if tax { 1i64 } else { 0i64 }).into(),
+                        days.into(),
+                        tx.store_id().as_bytes().to_vec().into(),
+                        id.as_bytes().to_vec().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| workflow("internal_error", e.to_string()))?;
+        }
+    }
+    ports::Stores.market(tx, id).await
 }
