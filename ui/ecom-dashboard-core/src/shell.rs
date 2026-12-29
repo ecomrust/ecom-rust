@@ -9,7 +9,7 @@ use ecom_ui::{Button, ButtonVariant, ErrorState, Sidebar, SidebarItem, Skeleton}
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
-use leptos_router::components::Router;
+use leptos_router::components::{Router, Routes};
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::{
@@ -20,7 +20,15 @@ use crate::{
 const LAST_STORE: &str = "ecom.last_tenant.admin";
 
 pub(crate) fn shell(client: AdminClient, pages: HashMap<Route, PageFn>) -> impl IntoView {
-    view! { <Router>{root(client, Arc::new(pages))}</Router> }
+    // leptos_router only commits link clicks to the address bar once a <Routes> handles them.
+    view! {
+        <Router>
+            <Routes fallback=|| ()>
+                <leptos_router::components::Route path=leptos_router::path!("/*any") view=|| ()/>
+            </Routes>
+            {root(client, Arc::new(pages))}
+        </Router>
+    }
 }
 
 #[derive(Clone)]
