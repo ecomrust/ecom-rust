@@ -138,6 +138,17 @@ impl ApiError {
                 "not_cancellable",
                 "Order cannot be canceled",
             ),
+            "cart_completed" => Self::new(StatusCode::CONFLICT, "cart_completed", "Cart is completed"),
+            "completion_in_progress" => Self::new(
+                StatusCode::CONFLICT,
+                "completion_in_progress",
+                "Checkout is in progress",
+            ),
+            "cart_locked_by_payment" => Self::new(
+                StatusCode::CONFLICT,
+                "cart_locked_by_payment",
+                "Cart is locked by its payment",
+            ),
             "cart_changed" => Self::new(
                 StatusCode::CONFLICT,
                 "cart_changed",

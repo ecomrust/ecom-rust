@@ -696,6 +696,7 @@ pub async fn cart_payment(
         .map_err(ApiError::from_workflow)?;
     let payment = ecom_payments::create_for_cart(
         &mut tx,
+        &state.kernel.ports,
         cart_id,
         method_id,
         body.get("provider_data").cloned(),

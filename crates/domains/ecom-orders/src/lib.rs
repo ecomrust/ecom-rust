@@ -267,13 +267,16 @@ pub async fn create_from_cart(tx: &mut Tx, cart_id: Uuid) -> Result<PlacedOrders
         .await
         .map_err(db_err)?;
     copy_lines(tx, cart_id, order_id).await?;
+    // A new draft is a new attempt, so a previously declined payment is ready again.
     let move_pay = match tx.dialect() {
         Dialect::Postgres => {
-            "UPDATE payments SET cart_id = NULL, order_id = $1::uuid, updated_at = now() \
+            "UPDATE payments SET cart_id = NULL, order_id = $1::uuid, updated_at = now(), \
+             status = CASE WHEN status = 'failed' THEN 'checkout' ELSE status END \
              WHERE store_id = $2::uuid AND cart_id = $3::uuid"
         }
         Dialect::Sqlite => {
-            "UPDATE payments SET cart_id = NULL, order_id = ?, updated_at = datetime('now') \
+            "UPDATE payments SET cart_id = NULL, order_id = ?, updated_at = datetime('now'), \
+             status = CASE WHEN status = 'failed' THEN 'checkout' ELSE status END \
              WHERE store_id = ? AND cart_id = ?"
         }
     };

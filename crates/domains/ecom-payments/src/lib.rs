@@ -10,7 +10,7 @@ use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{
     MethodOffer, PaymentOutcome, PurchaseView, Requirement, WorkflowError,
 };
-use ecom_kernel::ports::PaymentPort;
+use ecom_kernel::ports::{PaymentPort, Ports};
 use ecom_kernel::{Db, Plugins, TenantContext, Tx};
 use rust_decimal::Decimal;
 use sea_orm::{ConnectionTrait, Statement};
@@ -110,17 +110,17 @@ fn provider_key(provider: &str) -> &str {
 /// Create a checkout payment on an open cart.
 pub async fn create_for_cart(
     tx: &mut Tx,
+    ports: &Ports,
     cart_id: Uuid,
     method_id: Option<Uuid>,
     provider_data: Option<serde_json::Value>,
 ) -> Result<StorePayment, WorkflowError> {
+    ports.cart.lock_for_edit(tx, cart_id).await?;
     let cart_sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT currency, total, completed_at FROM carts WHERE store_id = $1::uuid AND id = $2::uuid"
+            "SELECT currency, total FROM carts WHERE store_id = $1::uuid AND id = $2::uuid"
         }
-        Dialect::Sqlite => {
-            "SELECT currency, total, completed_at FROM carts WHERE store_id = ? AND id = ?"
-        }
+        Dialect::Sqlite => "SELECT currency, total FROM carts WHERE store_id = ? AND id = ?",
     };
     let cart = tx
         .conn()
@@ -135,14 +135,6 @@ pub async fn create_for_cart(
         .await
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
-    let completed = cart
-        .try_get::<Option<String>>("", "completed_at")
-        .ok()
-        .flatten()
-        .is_some();
-    if completed {
-        return Err(WorkflowError::new("cart_completed", "cart is completed"));
-    }
     let currency: String = cart.try_get("", "currency").map_err(db_err)?;
     let total = money_text(tx.dialect(), &cart, "total")?;
     let amount = Decimal::from_str(&total).unwrap_or(Decimal::ZERO);
@@ -330,11 +322,11 @@ async fn invalidate_checkout(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowE
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE payments SET status = 'void', updated_at = now() \
-             WHERE store_id = $1::uuid AND cart_id = $2::uuid AND status = 'checkout'"
+             WHERE store_id = $1::uuid AND cart_id = $2::uuid AND status IN ('checkout', 'failed')"
         }
         Dialect::Sqlite => {
             "UPDATE payments SET status = 'void', updated_at = datetime('now') \
-             WHERE store_id = ? AND cart_id = ? AND status = 'checkout'"
+             WHERE store_id = ? AND cart_id = ? AND status IN ('checkout', 'failed')"
         }
     };
     tx.conn()
