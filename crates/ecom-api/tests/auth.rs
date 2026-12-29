@@ -234,3 +234,44 @@ async fn seed_limited_staff(fixture: &Fixture) {
     }
     tx.commit().await.expect("commit role");
 }
+
+async fn login_from(app: &axum::Router, ip: [u8; 4], email: &str, password: Option<&str>) -> axum::response::Response {
+    let mut body = serde_json::json!({ "email": email });
+    if let Some(password) = password {
+        body["password"] = password.into();
+    }
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/admin/auth/login")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((ip, 4000))));
+    app.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn login_rate_limit_returns_429() {
+    let fixture = seeded().await;
+    let app = &fixture.app;
+    for _ in 0..6 {
+        let ok = login_from(app, [192, 0, 2, 1], "staff@example.com", Some("correct-horse")).await;
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.headers()["ratelimit-remaining"], "5");
+    }
+    for _ in 0..5 {
+        let bad = login_from(app, [192, 0, 2, 1], "staff@example.com", None).await;
+        assert_eq!(bad.status(), 422);
+    }
+    let limited = login_from(app, [192, 0, 2, 1], "other@example.com", None).await;
+    assert_eq!(limited.status(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+    let bytes = limited.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["error"]["code"], "rate_limit_exceeded");
+
+    let same_email = login_from(app, [192, 0, 2, 2], " Staff@Example.com ", Some("correct-horse")).await;
+    assert_eq!(same_email.status(), 429);
+}

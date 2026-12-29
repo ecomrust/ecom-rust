@@ -16,6 +16,8 @@ pub mod dto {
     pub struct WorkflowError {
         pub code: &'static str,
         pub message: String,
+        /// The request field a validation failure names.
+        pub field: Option<&'static str>,
     }
 
     impl WorkflowError {
@@ -23,6 +25,7 @@ pub mod dto {
             Self {
                 code: "port_unimplemented",
                 message: format!("{port} is not implemented"),
+                field: None,
             }
         }
 
@@ -30,6 +33,15 @@ pub mod dto {
             Self {
                 code,
                 message: message.into(),
+                field: None,
+            }
+        }
+
+        pub fn invalid(field: &'static str, message: impl Into<String>) -> Self {
+            Self {
+                code: "validation_error",
+                message: message.into(),
+                field: Some(field),
             }
         }
     }

@@ -601,3 +601,17 @@ async fn openapi_lists_catalog_paths() {
     let paths = store["paths"].as_object().expect("store paths");
     assert!(paths.contains_key("/api/v1/store/products/{id_or_slug}"));
 }
+
+#[test]
+fn validation_error_includes_fields() {
+    use ecom_api::ApiError;
+    use ecom_kernel::ports::dto::WorkflowError;
+    let err = ApiError::from_workflow(WorkflowError::invalid("name", "is required"));
+    assert_eq!(err.status.as_u16(), 422);
+    assert_eq!(err.code, "validation_error");
+    assert_eq!(err.fields["name"], ["is required"]);
+    let unknown = ApiError::from_workflow(WorkflowError::new("no_such_code", "secret"));
+    assert_eq!(unknown.status.as_u16(), 500);
+    assert_eq!(unknown.code, "internal_error");
+    assert!(unknown.fields.is_empty());
+}

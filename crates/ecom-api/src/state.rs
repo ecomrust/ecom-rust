@@ -9,6 +9,7 @@ pub struct AppState {
     pub keys: AuthKeys,
     pub kernel: Kernel,
     pub settings: Arc<ServerSettings>,
+    pub(crate) limiter: Arc<crate::middleware::RateLimiter>,
 }
 
 #[derive(Clone)]
@@ -49,6 +50,7 @@ impl AppState {
             keys,
             kernel,
             settings,
+            limiter: Arc::default(),
         }
     }
 
