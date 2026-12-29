@@ -14,16 +14,77 @@ pub enum Route {
     Options,
     Orders,
     Order,
+    Inventory,
+    Transfers,
+    Transfer,
+    Customers,
+    Customer,
+    GiftCards,
+    StoreCredits,
+    Promotions,
+    Promotion,
+    Settings,
+    StoreSettings,
+    PaymentMethods,
+    Taxes,
+    Delivery,
+    DeliveryMethod,
+    StockLocations,
+    Webhooks,
+    Webhook,
+    Imports,
 }
 
+/// The pages listed on the settings index.
+const SETTINGS_PAGES: [Route; 7] = [
+    Route::StoreSettings,
+    Route::PaymentMethods,
+    Route::Taxes,
+    Route::Delivery,
+    Route::StockLocations,
+    Route::Webhooks,
+    Route::Imports,
+];
+
 impl Route {
+    /// The key reported when access is denied. Use [`Route::allowed`] to decide access,
+    /// since some routes accept any of several keys.
     pub fn permission(self) -> Option<&'static str> {
+        self.keys().first().copied()
+    }
+
+    pub fn allowed(self, permissions: &Permissions) -> bool {
+        let keys = self.keys();
+        keys.is_empty() || keys.iter().any(|key| permissions.can(key))
+    }
+
+    fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Setup | Self::Login | Self::StorePicker => None,
-            Self::Products | Self::Product | Self::Options => Some("read_products"),
-            Self::NewProduct => Some("write_products"),
-            Self::Categories => Some("read_categories"),
-            Self::Orders | Self::Order => Some("read_orders"),
+            Self::Setup | Self::Login | Self::StorePicker => &[],
+            Self::Products | Self::Product | Self::Options => &["read_products"],
+            Self::NewProduct => &["write_products"],
+            Self::Categories => &["read_categories"],
+            Self::Orders | Self::Order => &["read_orders"],
+            Self::Inventory | Self::Transfers | Self::Transfer | Self::StockLocations => {
+                &["read_stock"]
+            }
+            Self::Customers | Self::Customer => &["read_customers"],
+            Self::GiftCards => &["read_gift_cards"],
+            Self::StoreCredits => &["read_store_credits"],
+            Self::Promotions | Self::Promotion => &["read_promotions"],
+            Self::Settings => &[
+                "read_settings",
+                "read_delivery_methods",
+                "read_stock",
+                "read_webhooks",
+                "write_products",
+                "write_customers",
+            ],
+            Self::StoreSettings | Self::PaymentMethods | Self::Taxes => &["read_settings"],
+            Self::Delivery => &["read_settings", "read_delivery_methods"],
+            Self::DeliveryMethod => &["read_delivery_methods"],
+            Self::Webhooks | Self::Webhook => &["read_webhooks"],
+            Self::Imports => &["write_products", "write_customers"],
         }
     }
 
@@ -72,6 +133,25 @@ pub fn match_path(path: &str) -> Matched {
         ["products", id] => (Route::Product, Some(*id)),
         ["orders"] => (Route::Orders, None),
         ["orders", id] => (Route::Order, Some(*id)),
+        ["inventory"] => (Route::Inventory, None),
+        ["transfers"] => (Route::Transfers, None),
+        ["transfers", id] => (Route::Transfer, Some(*id)),
+        ["customers"] => (Route::Customers, None),
+        ["customers", id] => (Route::Customer, Some(*id)),
+        ["loyalty", "gift-cards"] => (Route::GiftCards, None),
+        ["loyalty", "store-credits"] => (Route::StoreCredits, None),
+        ["promotions"] => (Route::Promotions, None),
+        ["promotions", id] => (Route::Promotion, Some(*id)),
+        ["settings"] => (Route::Settings, None),
+        ["settings", "store"] => (Route::StoreSettings, None),
+        ["settings", "payments"] => (Route::PaymentMethods, None),
+        ["settings", "taxes"] => (Route::Taxes, None),
+        ["settings", "delivery"] => (Route::Delivery, None),
+        ["settings", "delivery", "methods", id] => (Route::DeliveryMethod, Some(*id)),
+        ["settings", "stock-locations"] => (Route::StockLocations, None),
+        ["settings", "webhooks"] => (Route::Webhooks, None),
+        ["settings", "webhooks", id] => (Route::Webhook, Some(*id)),
+        ["settings", "imports"] => (Route::Imports, None),
         _ => return Matched::NotFound,
     };
     Matched::Page {
@@ -212,32 +292,77 @@ pub struct NavEntry {
     pub children: Vec<NavEntry>,
 }
 
+/// Every sidebar entry these permissions open.
 pub fn navigation(permissions: &Permissions) -> Vec<NavEntry> {
-    let entry = |key, path, permission| {
-        permissions.can(permission).then(|| NavEntry {
+    registered_navigation(permissions, |_| true)
+}
+
+/// The sidebar entries that are permitted and have a registered page.
+pub(crate) fn registered_navigation(
+    permissions: &Permissions,
+    registered: impl Fn(Route) -> bool,
+) -> Vec<NavEntry> {
+    let visible = |route: Route| registered(route) && route.allowed(permissions);
+    let entry = |key, path, route| {
+        visible(route).then(|| NavEntry {
             key,
             path,
             children: Vec::new(),
         })
     };
-    let children: Vec<_> = [
-        entry("categories", "products/categories", "read_categories"),
-        entry("options", "products/options", "read_products"),
+    let group =
+        |key, parent: Option<NavEntry>, children: &[(&'static str, &'static str, Route)]| {
+            let children: Vec<_> = children
+                .iter()
+                .filter_map(|&(key, path, route)| entry(key, path, route))
+                .collect();
+            parent
+                .or_else(|| {
+                    children.first().map(|child| NavEntry {
+                        key,
+                        path: child.path,
+                        children: Vec::new(),
+                    })
+                })
+                .map(|parent| NavEntry { children, ..parent })
+        };
+    let settings = SETTINGS_PAGES
+        .into_iter()
+        .any(visible)
+        .then(|| entry("settings", "settings", Route::Settings))
+        .flatten();
+    [
+        group(
+            "products",
+            entry("products", "products", Route::Products),
+            &[
+                ("categories", "products/categories", Route::Categories),
+                ("options", "products/options", Route::Options),
+            ],
+        ),
+        entry("orders", "orders", Route::Orders),
+        group(
+            "inventory",
+            entry("inventory", "inventory", Route::Inventory),
+            &[("transfers", "transfers", Route::Transfers)],
+        ),
+        entry("customers", "customers", Route::Customers),
+        group(
+            "loyalty",
+            None,
+            &[
+                ("gift_cards", "loyalty/gift-cards", Route::GiftCards),
+                (
+                    "store_credits",
+                    "loyalty/store-credits",
+                    Route::StoreCredits,
+                ),
+            ],
+        ),
+        entry("promotions", "promotions", Route::Promotions),
+        settings,
     ]
     .into_iter()
     .flatten()
-    .collect();
-    let products = entry("products", "products", "read_products")
-        .or_else(|| {
-            children.first().map(|child| NavEntry {
-                key: "products",
-                path: child.path,
-                children: Vec::new(),
-            })
-        })
-        .map(|parent| NavEntry { children, ..parent });
-    [products, entry("orders", "orders", "read_orders")]
-        .into_iter()
-        .flatten()
-        .collect()
+    .collect()
 }

@@ -318,11 +318,7 @@ fn nav_follows_permission_keys() {
     let perms = |keys: &[&str]| Permissions::new(keys.iter().map(|key| key.to_string()));
     assert!(navigation(&perms(&[])).is_empty());
 
-    let all = navigation(&perms(&[
-        "write_products",
-        "read_categories",
-        "read_orders",
-    ]));
+    let all = navigation(&perms(&["read_products", "read_categories", "read_orders"]));
     assert_eq!(
         all.iter().map(|e| e.key).collect::<Vec<_>>(),
         ["products", "orders"]
@@ -356,7 +352,7 @@ fn routes_match_the_shell() {
         route("/admin/s1/orders/o1"),
         Some((Route::Order, Some("o1".into())))
     );
-    assert_eq!(match_path("/admin/s1/settings"), Matched::NotFound);
+    assert_eq!(match_path("/admin/s1/settings/unknown"), Matched::NotFound);
     for key in [
         "nav.products",
         "nav.categories",
@@ -374,6 +370,152 @@ fn routes_match_the_shell() {
         shell::preferred_store(&[store("a"), store("b")], Some("c".into())),
         None
     );
+}
+
+fn perms(keys: &[&str]) -> Permissions {
+    Permissions::new(keys.iter().map(|key| key.to_string()))
+}
+
+#[test]
+fn commerce_routes_match() {
+    use Route::*;
+    let cases = [
+        ("inventory", Inventory, None, "read_stock"),
+        ("transfers", Transfers, None, "read_stock"),
+        ("transfers/t1", Transfer, Some("t1"), "read_stock"),
+        ("customers", Customers, None, "read_customers"),
+        ("customers/c1", Customer, Some("c1"), "read_customers"),
+        ("loyalty/gift-cards", GiftCards, None, "read_gift_cards"),
+        (
+            "loyalty/store-credits",
+            StoreCredits,
+            None,
+            "read_store_credits",
+        ),
+        ("promotions", Promotions, None, "read_promotions"),
+        ("promotions/p1", Promotion, Some("p1"), "read_promotions"),
+        ("settings", Settings, None, "read_settings"),
+        ("settings/store", StoreSettings, None, "read_settings"),
+        ("settings/payments", PaymentMethods, None, "read_settings"),
+        ("settings/taxes", Taxes, None, "read_settings"),
+        ("settings/delivery", Delivery, None, "read_settings"),
+        (
+            "settings/delivery/methods/m1",
+            DeliveryMethod,
+            Some("m1"),
+            "read_delivery_methods",
+        ),
+        (
+            "settings/stock-locations",
+            StockLocations,
+            None,
+            "read_stock",
+        ),
+        ("settings/webhooks", Webhooks, None, "read_webhooks"),
+        ("settings/webhooks/w1", Webhook, Some("w1"), "read_webhooks"),
+        ("settings/imports", Imports, None, "write_products"),
+    ];
+    for (path, route, id, key) in cases {
+        assert_eq!(
+            match_path(&store_href("s1", path)),
+            Matched::Page {
+                route,
+                store: Some("s1".into()),
+                id: id.map(Into::into),
+            },
+            "{path}"
+        );
+        assert_eq!(route.permission(), Some(key), "{path}");
+        assert!(route.allowed(&perms(&[key])), "{path}");
+        assert!(!route.allowed(&perms(&["read_orders"])), "{path}");
+    }
+    assert!(Delivery.allowed(&perms(&["read_delivery_methods"])));
+    assert!(!DeliveryMethod.allowed(&perms(&["read_settings"])));
+    assert!(Imports.allowed(&perms(&["write_customers"])));
+    assert!(!Imports.allowed(&perms(&["read_products", "read_customers"])));
+    assert!(Settings.allowed(&perms(&["read_webhooks"])));
+    assert_eq!(match_path("/admin/s1/loyalty"), Matched::NotFound);
+}
+
+#[test]
+fn commerce_nav_order() {
+    let all = perms(&[
+        "write_products",
+        "read_categories",
+        "read_orders",
+        "read_stock",
+        "read_customers",
+        "read_gift_cards",
+        "read_store_credits",
+        "read_promotions",
+        "read_settings",
+    ]);
+    let nav = navigation(&all);
+    let keys = |entries: &[NavEntry]| entries.iter().map(|e| e.key).collect::<Vec<_>>();
+    assert_eq!(
+        keys(&nav),
+        [
+            "products",
+            "orders",
+            "inventory",
+            "customers",
+            "loyalty",
+            "promotions",
+            "settings"
+        ]
+    );
+    assert_eq!(keys(&nav[2].children), ["transfers"]);
+    assert_eq!(nav[4].path, "loyalty/gift-cards");
+    assert_eq!(keys(&nav[4].children), ["gift_cards", "store_credits"]);
+    assert!(nav[6].children.is_empty());
+    for entry in nav
+        .iter()
+        .flat_map(|e| std::iter::once(e).chain(&e.children))
+    {
+        let label = format!("nav.{}", entry.key);
+        assert_ne!(text(&label), label);
+        assert!(matches!(
+            match_path(&store_href("s1", entry.path)),
+            Matched::Page { .. }
+        ));
+    }
+
+    assert_eq!(keys(&navigation(&perms(&["read_orders"]))), ["orders"]);
+    let credit = navigation(&perms(&["read_store_credits"]));
+    assert_eq!(keys(&credit), ["loyalty"]);
+    assert_eq!(credit[0].path, "loyalty/store-credits");
+    assert_eq!(keys(&navigation(&perms(&["read_webhooks"]))), ["settings"]);
+}
+
+#[test]
+fn nav_hides_unregistered_pages() {
+    let all = perms(&[
+        "write_products",
+        "read_orders",
+        "read_stock",
+        "read_gift_cards",
+        "read_store_credits",
+        "read_settings",
+    ]);
+    let built = [
+        Route::Products,
+        Route::Options,
+        Route::Orders,
+        Route::Transfers,
+        Route::StoreCredits,
+        Route::Settings,
+        Route::Webhooks,
+    ];
+    let nav = registered_navigation(&all, |route| built.contains(&route));
+    let paths: Vec<_> = nav.iter().map(|e| e.path).collect();
+    assert_eq!(
+        paths,
+        ["products", "orders", "transfers", "loyalty/store-credits"]
+    );
+    let nav = registered_navigation(&all, |route| {
+        built.contains(&route) || route == Route::Taxes
+    });
+    assert_eq!(nav.last().unwrap().path, "settings");
 }
 
 #[test]

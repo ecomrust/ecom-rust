@@ -13,5 +13,13 @@
   "nav.products": "Products",
   "nav.categories": "Categories",
   "nav.options": "Options",
-  "nav.orders": "Orders"
+  "nav.orders": "Orders",
+  "nav.inventory": "Inventory",
+  "nav.transfers": "Transfers",
+  "nav.customers": "Customers",
+  "nav.loyalty": "Loyalty",
+  "nav.gift_cards": "Gift cards",
+  "nav.store_credits": "Store credit",
+  "nav.promotions": "Promotions",
+  "nav.settings": "Settings"
 }
