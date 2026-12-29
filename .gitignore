@@ -6,6 +6,7 @@ target/
 
 # Local runtime data and developer databases
 .ecom/
+var/files/
 *.sqlite
 *.sqlite3
 *.db
