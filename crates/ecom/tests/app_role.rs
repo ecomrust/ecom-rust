@@ -30,6 +30,21 @@ fn spawn_server(url: &str, port: u16, dir: &std::path::Path) -> std::process::Ch
         .expect("spawn ecom server")
 }
 
+fn migrate(db: &TestDb, dir: &std::path::Path) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ecom"))
+        .arg("migrate")
+        .current_dir(dir)
+        .env("ECOM_MODE", "development")
+        .env("ECOM_DATABASE__MIGRATION_URL", db.owner_url())
+        .output()
+        .expect("run ecom migrate");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn work_dir() -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -85,6 +100,7 @@ async fn server_starts_as_ecom_app() {
     let db = TestDb::new().await;
     let port = free_port();
     let dir = work_dir();
+    migrate(&db, &dir);
     let mut child = spawn_server(db.app_url(), port, &dir);
     let ok = health_ok(port);
     let _ = child.kill();
@@ -99,6 +115,9 @@ async fn server_refuses_owner_superuser_or_bypassrls() {
         return;
     }
     let db = TestDb::new().await;
+    let dir = work_dir();
+    migrate(&db, &dir);
+    let _ = std::fs::remove_dir_all(dir);
     for url in [
         db.owner_url().to_string(),
         db.superuser_url(),

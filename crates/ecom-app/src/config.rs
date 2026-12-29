@@ -199,10 +199,14 @@ pub struct PluginsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobsConfig {
-    #[serde(default)]
+    #[serde(default = "default_jobs_enabled")]
     pub enabled: bool,
     #[serde(default = "default_outbox_retention_days")]
     pub outbox_retention_days: u32,
+}
+
+fn default_jobs_enabled() -> bool {
+    true
 }
 
 fn default_outbox_retention_days() -> u32 {
@@ -212,7 +216,7 @@ fn default_outbox_retention_days() -> u32 {
 impl Default for JobsConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_jobs_enabled(),
             outbox_retention_days: default_outbox_retention_days(),
         }
     }

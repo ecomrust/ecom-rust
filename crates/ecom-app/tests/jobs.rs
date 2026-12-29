@@ -41,14 +41,15 @@ async fn enabled_jobs_relay_outbox_rows() {
         Arc::new(Plugins::new(Arc::new(EmptyPluginHost))),
     );
 
-    let off = Config::default().jobs;
+    let on = Config::default().jobs;
+    assert!(on.enabled);
+    let off = JobsConfig {
+        enabled: false,
+        ..on.clone()
+    };
     assert!(start_jobs(&off, &kernel).await.unwrap().is_none());
     assert_eq!(status(&db, &ctx).await, "pending");
 
-    let on = JobsConfig {
-        enabled: true,
-        ..off
-    };
     let workers = start_jobs(&on, &kernel).await.unwrap();
     assert!(workers.is_some());
     for _ in 0..100 {
