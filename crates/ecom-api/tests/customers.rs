@@ -483,3 +483,101 @@ async fn other_customer_order_is_404() {
     assert_eq!((c.orders_count, c.total_spent.as_str(), c.currency.as_str()), (2, "36", "JPY"));
     assert!(c.last_order_completed_at.is_some());
 }
+
+#[tokio::test]
+async fn admin_customer_crud() {
+    let shop = Shop::in_country("JP").await;
+    let bearer = format!("Bearer {}", shop.staff);
+    let store = shop.store_id.to_string();
+    let keyed = [("authorization", bearer.as_str()), ("x-ecom-store-id", store.as_str()), ("idempotency-key", "c-1")];
+    let input = json!({"email": " Grace@Example.com ", "first_name": "Grace", "last_name": "Hopper", "phone": "123"});
+    let first = shop.raw("POST", "/admin/customers", &keyed, input.clone()).await;
+    assert_eq!(first.0, 201, "{}", first.1);
+    assert_eq!(shop.raw("POST", "/admin/customers", &keyed, input.clone()).await, first);
+    let c = first.1;
+    assert_eq!((&c["email"], &c["full_name"]), (&json!("grace@example.com"), &json!("Grace Hopper")));
+    assert_eq!((&c["orders_count"], &c["total_spent"], &c["currency"]), (&json!(0), &json!("0"), &json!("JPY")));
+    assert!(c["created_at"].is_string());
+    let (status, out) = shop.staff("POST", "/customers", input).await;
+    assert_eq!(status, 422, "{out}");
+    assert!(out["error"]["fields"]["email"].is_array());
+
+    let ada = shop.register("ada@example.com").await;
+    let page = shop.admin("GET", "/customers?limit=1", Value::Null).await;
+    assert_eq!(page["data"][0]["id"], ada["customer_id"]);
+    let next = page["meta"]["next_cursor"].as_str().unwrap();
+    let page = shop.admin("GET", &format!("/customers?limit=1&cursor={next}"), Value::Null).await;
+    assert_eq!(page["data"][0]["id"], c["id"]);
+    let found = shop.admin("GET", "/customers?filter[search][contains]=grace%20hop", Value::Null).await;
+    assert_eq!(found["data"].as_array().unwrap().len(), 1);
+
+    let path = format!("/customers/{}", c["id"].as_str().unwrap());
+    assert_eq!(shop.admin("GET", &path, Value::Null).await["id"], c["id"]);
+    let updated = shop.admin("PATCH", &path, json!({"phone": null, "first_name": "G"})).await;
+    assert_eq!((&updated["phone"], &updated["first_name"]), (&Value::Null, &json!("G")));
+    assert_eq!(shop.staff("PATCH", &path, json!({"email": "ada@example.com"})).await.0, 422);
+
+    let book = format!("{path}/addresses");
+    let saved = shop.admin("POST", &book, address()).await;
+    let entry = format!("{book}/{}", saved["id"].as_str().unwrap());
+    assert_eq!(shop.admin("GET", &entry, Value::Null).await["id"], saved["id"]);
+    assert_eq!(shop.admin("PATCH", &entry, json!({"label": "Office"})).await["label"], "Office");
+    assert_eq!(shop.admin("GET", &book, Value::Null).await["data"].as_array().unwrap().len(), 1);
+    let ada_path = format!("/customers/{}", ada["customer_id"].as_str().unwrap());
+    let crossed = format!("{ada_path}/addresses/{}", saved["id"].as_str().unwrap());
+    assert_eq!(shop.staff("GET", &crossed, Value::Null).await.0, 404);
+    assert_eq!(shop.staff("DELETE", &entry, Value::Null).await.0, 204);
+
+    // A customer staff created claims the account through a reset.
+    let token = shop.reset_token("grace@example.com").await;
+    let (status, grace) = shop.auth("password_resets/complete", json!({"token": token, "password": "new-password-1"})).await;
+    assert_eq!(status, 200, "{grace}");
+    shop.admin("PATCH", &path, json!({"email": "hopper@example.com"})).await;
+    assert_eq!(shop.me(&grace, "GET", "/customers/me", Value::Null).await.0, 401);
+    assert_eq!(shop.outbox("customer.email_changed").await[0].1, json!({"customer_id": c["id"]}));
+
+    let (other, _) = shop.other_store().await;
+    let scopes = ["read_customers".to_string(), "write_customers".to_string()];
+    let key = ecom_identity::create_secret_key(&shop.state.db, &shop.state.keys, other, "b", &scopes).await.unwrap();
+    let foreign = format!("Bearer {}", key.plaintext_token);
+    for (method, target) in [("GET", &path), ("PATCH", &path), ("DELETE", &path), ("GET", &book)] {
+        let (status, out) = shop.raw(method, &format!("/admin{target}"), &[("authorization", &foreign)], json!({})).await;
+        assert_eq!(status, 404, "{method} {target}: {out}");
+    }
+    let (_, list) = shop.raw("GET", "/admin/customers", &[("authorization", &foreign)], Value::Null).await;
+    assert!(list["data"].as_array().unwrap().is_empty());
+    let reader = ecom_identity::create_secret_key(&shop.state.db, &shop.state.keys, shop.store_id, "r", &scopes[..1]).await.unwrap();
+    let reader = format!("Bearer {}", reader.plaintext_token);
+    assert_eq!(shop.raw("DELETE", &format!("/admin{path}"), &[("authorization", &reader)], Value::Null).await.0, 403);
+
+    let (cart, token) = shop.cart("JPY").await;
+    let ada_bearer = format!("Bearer {}", ada["access_token"].as_str().unwrap());
+    let headers = [("authorization", ada_bearer.as_str()), ("x-ecom-cart-token", token.as_str())];
+    assert_eq!(shop.store("POST", &format!("{cart}/associate"), &headers, json!({})).await.0, 200);
+    assert_eq!(shop.staff("DELETE", &ada_path, Value::Null).await.0, 204);
+    assert_eq!(shop.staff("DELETE", &ada_path, Value::Null).await.0, 404);
+    assert_eq!(shop.me(&ada, "GET", "/customers/me", Value::Null).await.0, 401);
+    let (_, detached) = shop.store("GET", &cart, &[("x-ecom-cart-token", &token)], Value::Null).await;
+    assert_eq!(detached["customer_id"], Value::Null);
+    assert_eq!(shop.outbox("customer.deleted").await[0].1, json!({"customer_id": ada["customer_id"]}));
+    assert_eq!(shop.rows("SELECT id FROM customer_sessions WHERE store_id = $1").await.len(), 1);
+}
+
+#[tokio::test]
+async fn customer_has_orders_blocks_delete() {
+    let shop = Shop::new().await;
+    let ada = shop.register("ada@example.com").await;
+    let bob = shop.register("bob@example.com").await;
+    let order = shop.place(Some(&ada), "USD").await;
+    shop.place(Some(&bob), "USD").await;
+    let id = ada["customer_id"].as_str().unwrap();
+    let (status, out) = shop.staff("DELETE", &format!("/customers/{id}"), Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("customer_has_orders")));
+    assert_eq!(shop.me(&ada, "GET", "/customers/me", Value::Null).await.0, 200);
+
+    let orders = shop.admin("GET", &format!("/orders?filter[customer_id][eq]={id}"), Value::Null).await;
+    assert_eq!(orders["data"].as_array().unwrap().len(), 1);
+    assert_eq!(orders["data"][0]["id"], order["id"]);
+    assert_eq!(shop.admin("GET", "/orders", Value::Null).await["data"].as_array().unwrap().len(), 2);
+    assert_eq!(shop.staff("GET", "/orders?filter[customer_id][eq]=nope", Value::Null).await.0, 422);
+}

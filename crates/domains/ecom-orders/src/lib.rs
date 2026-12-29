@@ -456,7 +456,10 @@ pub async fn load_order(tx: &Tx, order_id: Uuid) -> Result<OrderBody, WorkflowEr
 
 /// Staff also see drafts while their payment is processing.
 async fn admin_orders(tx: &Tx, ports: &Ports, only: Option<Uuid>) -> Result<Vec<OrderBody>, WorkflowError> {
-    let orders = read_orders(tx, only, true).await?;
+    visible_orders(tx, ports, read_orders(tx, only, true).await?).await
+}
+
+async fn visible_orders(tx: &Tx, ports: &Ports, orders: Vec<OrderBody>) -> Result<Vec<OrderBody>, WorkflowError> {
     if !orders.iter().any(|order| order.status == "draft") {
         return Ok(orders);
     }
@@ -479,6 +482,12 @@ pub async fn admin_order(tx: &Tx, ports: &Ports, order_id: Uuid) -> Result<Order
 
 pub async fn admin_list_orders(tx: &Tx, ports: &Ports) -> Result<Vec<OrderBody>, WorkflowError> {
     admin_orders(tx, ports, None).await
+}
+
+/// Staff orders of one customer.
+pub async fn admin_customer_orders(tx: &Tx, ports: &Ports, customer: Uuid) -> Result<Vec<OrderBody>, WorkflowError> {
+    let orders = select_orders(tx, " AND customer_id = $2 ORDER BY created_at DESC, id DESC", &[customer]).await?;
+    visible_orders(tx, ports, orders).await
 }
 
 /// A customer's placed orders, newest first, and the cursor of the next page.

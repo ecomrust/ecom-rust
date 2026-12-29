@@ -509,3 +509,18 @@ pub async fn complete_reset(
     sql::commit(tx).await?;
     Ok(login)
 }
+
+/// Remove the credentials, sessions, and tokens of a customer deleted in `tx`.
+pub async fn erase(tx: &Tx, customer: Uuid) -> Res<()> {
+    exec(
+        tx,
+        "DELETE FROM customer_refresh_tokens WHERE store_id = $1 AND session_id IN \
+         (SELECT id FROM customer_sessions WHERE store_id = $1 AND customer_id = $2)",
+        args![customer],
+    )
+    .await?;
+    for table in ["customer_sessions", "customer_password_reset_tokens", "customer_credentials"] {
+        exec(tx, &format!("DELETE FROM {table} WHERE store_id = $1 AND customer_id = $2"), args![customer]).await?;
+    }
+    Ok(())
+}

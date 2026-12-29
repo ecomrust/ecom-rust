@@ -419,6 +419,7 @@ pub async fn associate(
             ));
         }
     }
+    ports.customer.lock(tx, customer_id).await?;
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE carts SET customer_id = $1::uuid, email = COALESCE(email, $2), updated_at = now() \
@@ -1430,6 +1431,24 @@ fn trim_amount(raw: &str) -> String {
 
 #[async_trait::async_trait]
 impl CartPort for Checkout {
+    async fn detach_customer(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
+        let lock = if tx.dialect() == Dialect::Postgres { " FOR UPDATE" } else { "" };
+        let sql = format!(
+            "SELECT CASE WHEN completing_at IS NULL THEN 0 ELSE 1 END AS completing FROM carts \
+             WHERE store_id = $1 AND customer_id = $2 ORDER BY id{lock}"
+        );
+        let rows = tx.conn().query_all_raw(sql::query(tx, &sql, vec![customer.into()])).await.map_err(db_err)?;
+        for row in &rows {
+            if row.try_get::<i32>("", "completing").map_err(db_err)? == 1 {
+                return Err(WorkflowError::new("customer_has_orders", "a checkout of this customer is completing"));
+            }
+        }
+        let sql = "UPDATE carts SET customer_id = NULL, updated_at = now() WHERE store_id = $1 AND customer_id = $2";
+        tx.conn().execute_raw(sql::query(tx, sql, vec![customer.into()])).await.map_err(db_err)?;
+        Ok(())
+    }
+
+
     async fn cart(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
         // Internal view for other domains; it carries no requirements.
         let cart = load_access(tx, id)

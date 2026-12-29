@@ -397,6 +397,26 @@ async fn stores_can_turn_customer_email_off() {
     assert_eq!(s.kernel.ports.email.send(&s.ctx, gone).await.unwrap(), EmailOutcome::Skipped(SkipReason::SubjectGone));
 }
 
+#[tokio::test]
+async fn customer_jobs_send_resets_and_refresh_metrics() {
+    let s = shop().await;
+    let store = s.call("GET", "/admin/store", None, None).await;
+    s.call("PATCH", "/admin/store", None, Some(json!({"storefront_url": "https://shop.example", "lock_version": store["lock_version"]}))).await;
+    let customer = s.call("POST", "/admin/customers", None, Some(json!({"email": "buyer@example.com"}))).await;
+    let id: Uuid = customer["id"].as_str().unwrap().parse().unwrap();
+    s.call("POST", "/store/auth/password_resets", None, Some(json!({"email": "buyer@example.com"}))).await;
+    let (order, _) = s.place().await;
+    s.exec("UPDATE orders SET customer_id = $2 WHERE store_id = $1", Some(id)).await;
+    s.jobs().run_once().await.unwrap();
+    assert!(s.emails().await.contains(&pair("customer.password_reset", "sent")));
+    let shown = s.call("GET", &format!("/admin/customers/{id}"), None, None).await;
+    assert_eq!((&shown["orders_count"], &shown["total_spent"]), (&json!(1), &json!("36.00")));
+    s.call("POST", &format!("/admin/orders/{order}/cancel"), None, Some(json!({}))).await;
+    s.jobs().run_once().await.unwrap();
+    let shown = s.call("GET", &format!("/admin/customers/{id}"), None, None).await;
+    assert_eq!((&shown["orders_count"], &shown["total_spent"]), (&json!(0), &json!("0.00")));
+}
+
 mod webhooks {
     use super::*;
     use ecom_kernel::network::WebhookPolicy;

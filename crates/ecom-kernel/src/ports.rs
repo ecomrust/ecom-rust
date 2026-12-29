@@ -913,6 +913,11 @@ pub trait CartPort: Send + Sync {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
     }
+    /// Detach a customer's carts, locking them in id order. Fails while one is completing.
+    async fn detach_customer(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, customer);
+        Err(missing("CartPort"))
+    }
     /// Recalculate totals the cart owes after an edit. Callers hold no transaction.
     async fn settle_totals(&self, db: &crate::Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
         let _ = (db, ports, ctx, id);

@@ -450,6 +450,56 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::payments::payment_methods_destroy,
         )
         .get(
+            "/customers",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customers_index,
+        )
+        .post(
+            "/customers",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customers_create,
+        )
+        .get(
+            "/customers/{id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customers_show,
+        )
+        .patch(
+            "/customers/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customers_update,
+        )
+        .delete(
+            "/customers/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customers_destroy,
+        )
+        .get(
+            "/customers/{id}/addresses",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customer_addresses_index,
+        )
+        .post(
+            "/customers/{id}/addresses",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customer_addresses_create,
+        )
+        .get(
+            "/customers/{id}/addresses/{address_id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customer_addresses_show,
+        )
+        .patch(
+            "/customers/{id}/addresses/{address_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customer_addresses_update,
+        )
+        .delete(
+            "/customers/{id}/addresses/{address_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customer_addresses_destroy,
+        )
+        .get(
             "/webhook_endpoints",
             Access::Permission(PermissionKey::from_static("read_webhooks")),
             surfaces::admin::webhooks::webhook_endpoints_index,

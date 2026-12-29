@@ -1,5 +1,6 @@
 pub mod auth;
 mod catalog;
+pub mod customers;
 pub mod delivery;
 pub mod fulfillments;
 mod inventory;
@@ -48,16 +49,19 @@ pub(super) fn admin_tenant(req: &axum::extract::Request) -> Result<ecom_kernel::
     Ok(ecom_kernel::TenantContext::new(store_id, actor))
 }
 
-#[utoipa::path(get, path = "/api/v1/admin/orders", responses((status = 200, description = "Admin orders")), tag = "admin")]
+#[utoipa::path(get, path = "/api/v1/admin/orders", params(("filter[customer_id][eq]" = Option<String>, Query)), responses((status = 200, description = "Admin orders")), tag = "admin")]
 pub async fn orders_index(
     State(state): State<AppState>,
     req: axum::extract::Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
+    let customer = inventory::Params::of(&req).id("filter[customer_id][eq]")?;
     let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
-    let orders = ecom_orders::admin_list_orders(&tx, &state.kernel.ports)
-        .await
-        .map_err(ApiError::from_workflow)?;
+    let orders = match customer {
+        Some(customer) => ecom_orders::admin_customer_orders(&tx, &state.kernel.ports, customer).await,
+        None => ecom_orders::admin_list_orders(&tx, &state.kernel.ports).await,
+    }
+    .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(Json(serde_json::json!({
         "data": orders.iter().map(order_json).collect::<Vec<_>>(),

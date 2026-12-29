@@ -260,3 +260,46 @@ pub async fn update(tx: &mut Tx, id: Uuid, patch: CustomerPatch) -> Res<(Custome
     }
     Ok((show(tx, id).await?, moved))
 }
+
+/// Customers newest first, matching `search` on email, name, or phone.
+pub async fn list(tx: &Tx, search: &str, cursor: Option<Uuid>, limit: i32) -> Res<(Vec<Customer>, Option<Uuid>)> {
+    let search = search.trim();
+    if search.chars().count() > 256 || search.contains('\0') {
+        return Err(WorkflowError::invalid("search", "is longer than 256 characters"));
+    }
+    let mut select = customer_select(tx);
+    let mut binds: Vec<sql::Arg> = Vec::new();
+    if !search.is_empty() {
+        let escaped = search.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        binds.push(format!("%{escaped}%").into());
+        select.push_str(
+            " AND (lower(email) LIKE lower($2) ESCAPE '!' \
+             OR lower(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) LIKE lower($2) ESCAPE '!' \
+             OR lower(phone) LIKE lower($2) ESCAPE '!')",
+        );
+    }
+    if let Some(cursor) = cursor {
+        binds.push(cursor.into());
+        select.push_str(&format!(" AND id < ${}", binds.len() + 1));
+    }
+    select.push_str(&format!(" ORDER BY id DESC LIMIT {}", limit + 1));
+    let mut data = sql::all(tx, &select, binds).await?.iter().map(|r| customer(tx, r)).collect::<Res<Vec<_>>>()?;
+    let more = data.len() > limit as usize;
+    data.truncate(limit as usize);
+    let next = if more { data.last().map(|c| c.id) } else { None };
+    Ok((data, next))
+}
+
+/// Delete a customer without orders. The caller erases the customer's identity rows in `tx`.
+pub async fn delete(tx: &mut Tx, ports: &ecom_kernel::Ports, id: Uuid) -> Res<()> {
+    sql::begin_write(tx, TABLE).await?;
+    // Carts are locked before the customer, as checkout does.
+    ports.cart.detach_customer(tx, id).await?;
+    lock_row(tx, id).await?;
+    if ports.order.has_customer_orders(tx, id).await? {
+        return Err(WorkflowError::new("customer_has_orders", "customer has orders"));
+    }
+    exec(tx, "DELETE FROM addresses WHERE store_id = $1 AND customer_id = $2", args![id]).await?;
+    exec(tx, "DELETE FROM customers WHERE store_id = $1 AND id = $2", args![id]).await?;
+    emit(tx, "deleted", id).await
+}
