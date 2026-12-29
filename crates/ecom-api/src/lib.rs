@@ -73,6 +73,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Purchase,
             surfaces::store::cart_remove_item,
         )
+        .patch(
+            "/carts/{id}/fulfillments/{fulfillment_id}",
+            Access::Purchase,
+            surfaces::store::cart_update_fulfillment,
+        )
         .post(
             "/carts/{id}/associate",
             Access::Customer,
@@ -145,6 +150,61 @@ pub fn build_router(state: AppState) -> Router {
             "/markets/{id}",
             Access::Permission(PermissionKey::from_static("write_settings")),
             surfaces::admin::markets_update,
+        )
+        .get(
+            "/delivery_profiles",
+            Access::AnyPermission(&["read_settings", "read_products"]),
+            surfaces::admin::delivery::delivery_profiles_index,
+        )
+        .get(
+            "/delivery_zones",
+            Access::AnyPermission(&["read_settings", "read_delivery_methods"]),
+            surfaces::admin::delivery::delivery_zones_index,
+        )
+        .post(
+            "/delivery_zones",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::delivery::delivery_zones_create,
+        )
+        .get(
+            "/delivery_zones/{id}",
+            Access::AnyPermission(&["read_settings", "read_delivery_methods"]),
+            surfaces::admin::delivery::delivery_zones_show,
+        )
+        .patch(
+            "/delivery_zones/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::delivery::delivery_zones_update,
+        )
+        .delete(
+            "/delivery_zones/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::delivery::delivery_zones_destroy,
+        )
+        .get(
+            "/delivery_methods",
+            Access::Permission(PermissionKey::from_static("read_delivery_methods")),
+            surfaces::admin::delivery::delivery_methods_index,
+        )
+        .post(
+            "/delivery_methods",
+            Access::Permission(PermissionKey::from_static("write_delivery_methods")),
+            surfaces::admin::delivery::delivery_methods_create,
+        )
+        .get(
+            "/delivery_methods/{id}",
+            Access::Permission(PermissionKey::from_static("read_delivery_methods")),
+            surfaces::admin::delivery::delivery_methods_show,
+        )
+        .patch(
+            "/delivery_methods/{id}",
+            Access::Permission(PermissionKey::from_static("write_delivery_methods")),
+            surfaces::admin::delivery::delivery_methods_update,
+        )
+        .delete(
+            "/delivery_methods/{id}",
+            Access::Permission(PermissionKey::from_static("write_delivery_methods")),
+            surfaces::admin::delivery::delivery_methods_destroy,
         )
         .get(
             "/products",

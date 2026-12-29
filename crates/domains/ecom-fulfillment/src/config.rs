@@ -597,7 +597,7 @@ async fn editable_method(tx: &Tx, id: Uuid) -> Result<Method> {
     let current = method(tx, id).await?;
     if !current.editable() {
         return Err(WorkflowError::new(
-            "not_editable",
+            "invalid_transition",
             "digital delivery cannot be changed",
         ));
     }

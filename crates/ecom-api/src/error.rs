@@ -183,6 +183,19 @@ impl ApiError {
                 "Delivery method is unavailable",
             )
             .with_field("delivery_method_id", "is unavailable"),
+            "delivery_unavailable" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "delivery_unavailable",
+                "Delivery is unavailable",
+            ),
+            "rate_not_on_fulfillment" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "rate_not_on_fulfillment",
+                "Rate is not on this fulfillment",
+            )
+            .with_field("selected_delivery_rate_id", "is not on this fulfillment"),
+            "name_taken" => Self::new(StatusCode::CONFLICT, "name_taken", "Name is already used")
+                .with_field("name", "is already used"),
             "checkout_incomplete" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "checkout_incomplete",

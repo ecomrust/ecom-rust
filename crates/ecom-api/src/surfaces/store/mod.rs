@@ -528,6 +528,46 @@ pub async fn cart_update(
     edited_cart(&state, &ctx, tx, cart, true).await
 }
 
+#[derive(serde::Deserialize, ToSchema)]
+pub struct FulfillmentChoice {
+    #[schema(value_type = String)]
+    pub selected_delivery_rate_id: Uuid,
+}
+
+#[utoipa::path(patch, path = "/api/v1/store/carts/{id}/fulfillments/{fulfillment_id}", request_body = FulfillmentChoice, responses((status = 200, description = "Delivery rate selected")), tag = "store")]
+pub async fn cart_update_fulfillment(
+    State(state): State<crate::state::AppState>,
+    Path((id, fulfillment_id)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let fulfillment_id = Uuid::parse_str(&fulfillment_id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let choice: FulfillmentChoice = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let cart = ecom_checkout::select_delivery_rate(
+        &mut tx,
+        &state.kernel.ports,
+        cart_id,
+        fulfillment_id,
+        choice.selected_delivery_rate_id,
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
+    cart_response(tx, &cart, None).await
+}
+
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/items", responses((status = 200, description = "Item added")), tag = "store")]
 pub async fn cart_add_item(
     State(state): State<crate::state::AppState>,

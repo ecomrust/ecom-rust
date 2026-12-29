@@ -1,5 +1,6 @@
 pub mod auth;
 mod catalog;
+pub mod delivery;
 mod settings;
 
 pub use catalog::*;

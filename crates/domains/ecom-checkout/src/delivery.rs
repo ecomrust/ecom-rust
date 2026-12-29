@@ -130,7 +130,7 @@ async fn set_delivery(
         .conn()
         .query_one_raw(query(
             tx,
-            "SELECT item_total FROM carts WHERE store_id = $1 AND id = $2",
+            "SELECT item_total, currency FROM carts WHERE store_id = $1 AND id = $2",
             vec![cart_id.into()],
         ))
         .await
@@ -139,6 +139,9 @@ async fn set_delivery(
     let parse = |raw: &str| Decimal::from_str(raw).map_err(|e| parse_err(e.to_string()));
     let delivery = parse(cost)?;
     let total = parse(&money_text(d, &row, "item_total")?)? + delivery;
+    let currency: String = row.try_get("", "currency").map_err(db_err)?;
+    ecom_db::dialect::bound_money_amount(total, &currency)
+        .map_err(|e| WorkflowError::new("validation_error", e))?;
     let (sql, method): (&str, sea_orm::Value) = match d {
         Dialect::Postgres => (
             "UPDATE carts SET delivery_method_id = $1::uuid, delivery_total = CAST($2 AS numeric), \
