@@ -282,6 +282,32 @@ pub async fn mark_committed(tx: &ecom_kernel::Tx, claim_id: Uuid) -> Result<(), 
     Ok(())
 }
 
+/// Hand a committed claim back so a retryable failure drops it and the same key can run again.
+/// Only for work that is safe to repeat.
+pub async fn release(state: &AppState, claim: &IdempotencyClaim) -> Result<(), ApiError> {
+    let ctx = TenantContext::new(claim.store_id, "idempotency");
+    let tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE idempotency_keys SET status = 'in_progress', updated_at = now() \
+             WHERE store_id = $1::uuid AND id = $2::uuid AND status = 'committed'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE idempotency_keys SET status = 'in_progress', updated_at = datetime('now') \
+             WHERE store_id = ? AND id = ? AND status = 'committed'"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [uuid_val(tx.dialect(), tx.store_id()), uuid_val(tx.dialect(), claim.id)],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    tx.commit().await.map_err(|_| ApiError::internal())
+}
+
 async fn load_row(
     tx: &ecom_kernel::Tx,
     surface: &str,

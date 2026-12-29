@@ -1889,6 +1889,7 @@ dependencies = [
  "ecom-types",
  "sea-orm",
  "serde_json",
+ "url",
  "uuid",
 ]
 

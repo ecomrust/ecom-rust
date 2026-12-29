@@ -165,7 +165,7 @@ async fn shopper_browses_buys_and_cancels_through_the_store_api() {
     let (status, payments) = http(addr, "GET", &format!("/admin/orders/{id}/payments"), &staff, None).await;
     assert_eq!(status, 200, "{payments}");
     let mut staff_view = payments["data"].clone();
-    for key in ["can_capture", "can_void", "refundable_amount"] {
+    for key in ["can_capture", "can_void", "refundable_amount", "needs_review"] {
         assert!(staff_view[0].as_object_mut().unwrap().remove(key).is_some(), "{key}");
     }
     assert_eq!(staff_view, order["payments"]);

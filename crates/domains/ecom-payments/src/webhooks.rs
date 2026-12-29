@@ -158,10 +158,10 @@ impl Payments {
         let mut applied = false;
         for event in &events {
             if let Some(e) = event.get("session") {
-                if let Some(cart) = session_event(&mut tx, ports, endpoint.method, e, &mut applied).await?
-                    && !carts.contains(&cart)
+                if let Some(paid) = session_event(&mut tx, ports, endpoint.method, e, &mut applied).await?
+                    && !carts.contains(&paid)
                 {
-                    carts.push(cart);
+                    carts.push(paid);
                 }
             } else if let Some(e) = event.get("modification") {
                 applied |= lifecycle::modify_by_event(&mut tx, ports, endpoint.method, e).await?;
@@ -174,7 +174,7 @@ impl Payments {
         sql::exec(
             &tx,
             "UPDATE plugin_inbound_webhooks SET outcome = $3 WHERE store_id = $1 AND id = $2",
-            args![inbound, &json!({ "events": events, "carts": carts })],
+            args![inbound, &json!({ "events": events, "payments": carts.iter().map(|(c, p)| json!({"cart_id": c, "payment_id": p})).collect::<Vec<_>>() })],
         )
         .await?;
         // Finishes the checkout even if this request stops after committing.
@@ -184,6 +184,31 @@ impl Payments {
             tracing::warn!(code = e.code, "webhook checkout left for the queued job");
         }
         Ok(())
+    }
+
+    async fn still_on_cart(&self, ctx: &TenantContext, cart: Uuid, payment: Uuid) -> Res<bool> {
+        let tx = self.db.begin_read(ctx).await.map_err(internal)?;
+        let row = sql::one(
+            &tx,
+            "SELECT id FROM payments WHERE store_id = $1 AND id = $2 AND cart_id = $3 AND status IN ('pending', 'completed')",
+            args![payment, cart],
+        )
+        .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(row.is_some())
+    }
+
+    async fn on_draft(&self, ctx: &TenantContext, payment: Uuid) -> Res<bool> {
+        let tx = self.db.begin_read(ctx).await.map_err(internal)?;
+        let row = sql::one(
+            &tx,
+            "SELECT p.id FROM payments p JOIN orders o ON o.store_id = p.store_id AND o.id = p.order_id \
+             WHERE p.store_id = $1 AND p.id = $2 AND o.status = 'draft'",
+            args![payment],
+        )
+        .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(row.is_some())
     }
 
     /// Complete the carts a recorded webhook paid for. Safe to repeat.
@@ -199,18 +224,27 @@ impl Payments {
         let Some(row) = row else { return Ok(()) };
         let outcome = sql::json(&row, "outcome")?;
         let mut status = "processed";
-        for cart in outcome["carts"].as_array().into_iter().flatten() {
-            let Some(cart) = cart.as_str().and_then(|c| c.parse::<Uuid>().ok()) else { continue };
-            match ports.cart.complete_after_payment(&self.db, ports, ctx, cart).await {
-                Ok(()) => {}
-                Err(e) if matches!(e.code, "internal_error" | "concurrent_update" | "completion_in_progress" | "payment_in_flight" | "provider_unavailable" | "plugin_unavailable") => {
-                    return Err(e);
+        let id = |v: &Value| v.as_str().and_then(|c| c.parse::<Uuid>().ok());
+        for paid in outcome["payments"].as_array().into_iter().flatten() {
+            let (Some(cart), Some(payment)) = (id(&paid["cart_id"]), id(&paid["payment_id"])) else { continue };
+            let Err(e) = ports.cart.complete_with_payment(&self.db, ports, ctx, cart, payment).await else { continue };
+            match e.code {
+                "payment_superseded" => {}
+                "checkout_incomplete" | "out_of_stock" | "insufficient_stock" | "not_orderable" | "cart_changed" => {
+                    if self.release_blocked(ctx, ports, cart, Some(payment)).await? {
+                        status = "failed";
+                    } else if self.still_on_cart(ctx, cart, payment).await? {
+                        // Completion may still succeed.
+                        return Err(e);
+                    } else if self.on_draft(ctx, payment).await? {
+                        return Err(e);
+                    }
                 }
-                // The payment stays on the cart for the shopper to finish checkout.
-                Err(e) => {
+                "provider_outcome_unknown" | "payment_failed" | "not_found" => {
                     tracing::warn!(code = e.code, "paid cart could not be completed");
                     status = "failed";
                 }
+                _ => return Err(e),
             }
         }
         let tx = self.db.begin(ctx).await.map_err(internal)?;
@@ -261,7 +295,7 @@ async fn lock_owners(tx: &Tx, method: Uuid, events: &[Value]) -> Res<()> {
 }
 
 /// Apply one session event. Returns the cart to complete when the event paid for it.
-async fn session_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value, applied: &mut bool) -> Res<Option<Uuid>> {
+async fn session_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value, applied: &mut bool) -> Res<Option<(Uuid, Uuid)>> {
     let Some(id) = find_session(tx, method, event).await? else { return Ok(None) };
     let s = sessions::locked(tx, id).await?;
     *applied = true;
@@ -270,13 +304,11 @@ async fn session_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value, 
         action @ ("captured" | "authorized") => {
             settlement.status = "completed".into();
             settlement.captured = action == "captured";
-            if sessions::settle(tx, &s, &settlement).await? {
-                return Ok(Some(s.cart));
-            }
+            return Ok(sessions::settle(tx, ports, &s, &settlement).await?.map(|payment| (s.cart, payment)));
         }
         "canceled" => {
             settlement.status = "canceled".into();
-            sessions::settle(tx, &s, &settlement).await?;
+            sessions::settle(tx, ports, &s, &settlement).await?;
         }
         action @ ("failed" | "refused") => {
             let (kind, code, message) = failure(&settlement.failure);
@@ -302,7 +334,7 @@ async fn session_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value, 
                 }
             } else if action == "failed" {
                 settlement.status = "failed".into();
-                sessions::settle(tx, &s, &settlement).await?;
+                sessions::settle(tx, ports, &s, &settlement).await?;
             } else {
                 sql::exec(
                     tx,

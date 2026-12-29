@@ -276,3 +276,188 @@ async fn session_payloads_match_the_provider_contract() {
         assert_eq!(refused.code, "unsupported", "{operation}: {}", refused.message);
     }
 }
+
+fn code(out: &Value) -> &str {
+    out["error"]["code"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn sessions_need_a_cart_that_can_check_out() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    shop.exec("UPDATE carts SET email = NULL WHERE store_id = $1", &[]).await;
+    let (status, out) = shop.call(&cart, "POST", &cart.sessions(), shop.input()).await;
+    assert_eq!((status, code(&out)), (422, "checkout_incomplete"));
+    assert_eq!(shop.gateway.count("create-session"), 0);
+
+    shop.exec("UPDATE carts SET email = 'buyer@example.com' WHERE store_id = $1", &[]).await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    shop.deactivate_products().await;
+    assert_eq!(shop.complete(&cart, &session).await["status"], "canceled");
+    assert_eq!(shop.count("payments", "status = 'void' AND unapplied_at IS NOT NULL").await, 1);
+
+    // A cart blocked after its payment was applied releases that payment when checkout is tried.
+    shop.exec("UPDATE products SET status = 'active' WHERE store_id = $1", &[]).await;
+    let next = shop.session(&cart).await;
+    shop.gateway.pay(&next);
+    assert_eq!(shop.complete(&cart, &next).await["status"], "completed");
+    shop.deactivate_products().await;
+    let (status, out) = shop.call(&cart, "POST", &format!("{}/complete", cart.path()), json!({})).await;
+    assert_eq!((status, code(&out)), (422, "checkout_incomplete"));
+    assert_eq!(shop.ok(&cart, "GET", &cart.session(&next), Value::Null).await["status"], "canceled");
+    assert_eq!(shop.count("payments", "status = 'void' AND unapplied_at IS NOT NULL").await, 2);
+}
+
+#[tokio::test]
+async fn a_stale_delivery_quote_keeps_the_payment() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    shop.exec("UPDATE carts SET delivery_quote_fingerprint = 'old' WHERE store_id = $1", &[]).await;
+    assert_eq!(shop.complete(&cart, &session).await["status"], "completed");
+    shop.ok(&cart, "POST", &format!("{}/complete", cart.path()), json!({})).await;
+}
+
+#[tokio::test]
+async fn provider_outages_free_the_idempotency_key() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let sessions = cart.sessions();
+    let open = || shop.send("POST", &sessions, &cart.token, Some("open"), shop.input());
+    *shop.gateway.fail.lock().unwrap() = Some("unavailable");
+    assert_eq!(open().await.0, 503);
+    *shop.gateway.fail.lock().unwrap() = None;
+    let (status, session) = open().await;
+    assert_eq!(status, 201, "{session}");
+
+    let path = format!("{}/complete", cart.session(&session));
+    let complete = || shop.send("POST", &path, &cart.token, Some("done"), json!({}));
+    *shop.gateway.fail.lock().unwrap() = Some("unavailable");
+    assert_eq!(complete().await.0, 503);
+    *shop.gateway.fail.lock().unwrap() = None;
+    shop.gateway.pay(&session);
+    let (status, done) = complete().await;
+    assert_eq!((status, &done["status"]), (200, &json!("completed")));
+
+    // A refusal stays final under its key.
+    let other = shop.cart().await;
+    let others = other.sessions();
+    let refuse = || shop.send("POST", &others, &other.token, Some("refused"), shop.input());
+    *shop.gateway.fail.lock().unwrap() = Some("refused");
+    assert_eq!(refuse().await.0, 422);
+    *shop.gateway.fail.lock().unwrap() = None;
+    assert_eq!(refuse().await.0, 422);
+}
+
+#[tokio::test]
+async fn processing_sessions_outlive_the_checkout_expiry() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
+    *shop.gateway.expires_at.lock().unwrap() = Some(soon);
+    let session = shop.session(&cart).await;
+    let expires = session["expires_at"].as_str().unwrap().to_string();
+
+    let external = session["external_id"].as_str().unwrap().to_string();
+    shop.gateway.paid.lock().unwrap().insert(external, json!({"status": "processing"}));
+    let waiting = shop.complete(&cart, &session).await;
+    assert_eq!(waiting["status"], "processing");
+    assert!(waiting["expires_at"].as_str().unwrap() > expires.as_str());
+    assert_eq!(ecom_payments::sessions::expire_sessions(&shop.state.db, &shop.ctx()).await.unwrap(), 0);
+    shop.gateway.pay(&session);
+    assert_eq!(shop.complete(&cart, &session).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn provider_expiry_is_stored() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let at = (now + 7_200) * 1000;
+    *shop.gateway.expires_at.lock().unwrap() = Some(at);
+    let session = shop.session(&cart).await;
+    let tx = shop.state.db.begin_read(&shop.ctx()).await.unwrap();
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => format!("SELECT count(*)::bigint AS n FROM payment_sessions WHERE store_id = '{}' AND expires_at = to_timestamp({})", shop.store_id, at / 1000),
+        ecom_db::Dialect::Sqlite => format!("SELECT count(*) AS n FROM payment_sessions WHERE store_id = x'{}' AND expires_at = datetime({}, 'unixepoch')", shop.store_id.simple(), at / 1000),
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let backend = if tx.dialect() == ecom_db::Dialect::Postgres { DatabaseBackend::Postgres } else { DatabaseBackend::Sqlite };
+    let row = tx.conn().query_one_raw(Statement::from_string(backend, sql)).await.unwrap().unwrap();
+    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 1);
+    tx.commit().await.unwrap();
+    assert!(session["expires_at"].is_string());
+}
+
+#[tokio::test]
+async fn a_paid_replaced_session_is_returned_on_completion() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let first = shop.session(&cart).await;
+    shop.gateway.pay(&first);
+    let body = shop.ok(&cart, "GET", &cart.path(), Value::Null).await;
+    let item = body["items"][0]["id"].as_str().unwrap();
+    shop.ok(&cart, "PATCH", &format!("{}/items/{item}", cart.path()), json!({"quantity": 2})).await;
+    shop.session(&cart).await;
+    assert_eq!(shop.complete(&cart, &first).await["status"], "canceled");
+    assert_eq!(shop.count("payments", "status = 'void' AND unapplied_at IS NOT NULL").await, 1);
+    let (status, out) = shop.call(&cart, "POST", &format!("{}/complete", cart.session(&first)), json!({})).await;
+    assert_eq!((status, code(&out)), (409, "session_not_open"));
+}
+
+#[tokio::test]
+async fn a_cart_edit_during_completion_returns_the_money() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    *shop.gateway.during.lock().unwrap() = Some("UPDATE carts SET total = total + total WHERE store_id = $1".into());
+    assert_eq!(shop.complete(&cart, &session).await["status"], "canceled");
+    assert_eq!(shop.count("payments", "status = 'void' AND unapplied_at IS NOT NULL").await, 1);
+}
+
+#[tokio::test]
+async fn plain_payments_need_a_known_provider_unless_free() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    shop.exec("UPDATE payment_methods SET position = -1 WHERE store_id = $1 AND id = $2", &[shop.method]).await;
+    let path = format!("{}/payments", cart.path());
+    assert_eq!(code(&shop.call(&cart, "POST", &path, json!({})).await.1), "session_required");
+    shop.exec("UPDATE payment_methods SET provider = 'missing:gateway' WHERE store_id = $1 AND id = $2", &[shop.method]).await;
+    let (status, out) = shop.call(&cart, "POST", &path, json!({})).await;
+    assert_eq!((status, code(&out)), (503, "provider_unavailable"));
+    assert_eq!(shop.count("payments", "id IS NOT NULL").await, 0);
+
+    shop.exec(&format!("UPDATE payment_methods SET provider = '{}' WHERE store_id = $1 AND id = $2", hosted::GATEWAY), &[shop.method]).await;
+    shop.exec("UPDATE carts SET total = 0, item_total = 0 WHERE store_id = $1", &[]).await;
+    shop.exec("UPDATE line_items SET price = 0 WHERE store_id = $1", &[]).await;
+    let (status, out) = shop.call(&cart, "POST", &path, json!({})).await;
+    assert_eq!((status, &out["status"]), (200, &json!("not_required")), "{out}");
+}
+
+#[tokio::test]
+async fn storefront_url_must_be_a_web_address() {
+    let shop = Shop::new().await;
+    let bearer = format!("Bearer {}", shop.staff);
+    let store = shop.store_id.to_string();
+    let headers = [("authorization", bearer.as_str()), ("x-ecom-store-id", store.as_str())];
+    let patch = |body: Value| shop.raw("PATCH", "/admin/store", &headers, serde_json::to_vec(&body).unwrap());
+    let version = shop.admin("GET", "/store", Value::Null).await["lock_version"].clone();
+    for bad in ["shop.example", "ftp://shop.example", "https://user@shop.example", "https://shop example"] {
+        let (status, out) = patch(json!({"storefront_url": bad, "lock_version": version})).await;
+        assert_eq!(status, 422, "{bad}: {out}");
+        assert!(out["error"]["fields"]["storefront_url"].is_array(), "{out}");
+    }
+    let saved = shop.admin("PATCH", "/store", json!({"storefront_url": "HTTPS://Shop.Example:443/", "lock_version": version})).await;
+    assert_eq!(saved["storefront_url"], "https://shop.example");
+
+    shop.exec(r#"UPDATE stores SET settings = '{"storefront_url":"legacy.example"}' WHERE id = $1"#, &[]).await;
+    let legacy = shop.admin("GET", "/store", Value::Null).await;
+    assert_eq!(legacy["storefront_url"], "legacy.example");
+    let kept = shop.admin("PATCH", "/store", json!({"name": "Renamed", "lock_version": legacy["lock_version"]})).await;
+    assert_eq!(kept["storefront_url"], "legacy.example");
+    let resent = shop.admin("PATCH", "/store", json!({"storefront_url": "legacy.example", "lock_version": kept["lock_version"]})).await;
+    assert_eq!(resent["storefront_url"], "legacy.example");
+}

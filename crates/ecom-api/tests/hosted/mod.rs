@@ -30,6 +30,11 @@ pub struct Gateway {
     pub paid: Mutex<HashMap<String, Value>>,
     pub fail: Mutex<Option<&'static str>>,
     pub delay: Mutex<u64>,
+    pub expires_at: Mutex<Option<i64>>,
+    /// Answer for capture, void, and refund.
+    pub modify: Mutex<Option<Value>>,
+    /// SQL run on the store while a completion is in flight.
+    pub during: Mutex<Option<String>>,
 }
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
@@ -78,6 +83,10 @@ impl PluginHost for Gateway {
             .await
             .expect("no transaction is held during the provider call")
             .unwrap();
+        let during = if call.operation == "complete-session" { self.during.lock().unwrap().take() } else { None };
+        if let Some(sql) = during {
+            tx.conn().execute_raw(statement(&tx, &sql, &[tenant.store_id()])).await.expect(&sql);
+        }
         tx.commit().await.unwrap();
         let delay = *self.delay.lock().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -94,7 +103,7 @@ impl PluginHost for Gateway {
                     "status": "pending",
                     "client_data": json!({"redirect_url": format!("https://pay.example/cs_{id}")}).to_string(),
                     "provider_data": "{\"private\":true}",
-                    "expires_at": null,
+                    "expires_at": *self.expires_at.lock().unwrap(),
                 })
             }
             "complete-session" => {
@@ -103,7 +112,7 @@ impl PluginHost for Gateway {
                 self.paid.lock().unwrap().get(external).cloned().unwrap_or(json!({"status": "pending"}))
             }
             "cancel-session" => json!(true),
-            "refund" | "void" | "capture" => json!({"outcome": "succeeded", "reference": "re_1", "provider_data": "{}"}),
+            "refund" | "void" | "capture" => self.modify.lock().unwrap().clone().unwrap_or(json!({"outcome": "succeeded", "reference": "re_1", "provider_data": "{}"})),
             "parse-webhook" => {
                 let body: Vec<u8> = serde_json::from_value(p["body"].clone()).unwrap();
                 let services = self.services.lock().unwrap().clone().unwrap();
@@ -150,6 +159,24 @@ impl Gateway {
         });
         self.paid.lock().unwrap().insert(external.into(), settlement.clone());
         settlement
+    }
+}
+
+fn statement(tx: &ecom_kernel::Tx, sql: &str, ids: &[Uuid]) -> Statement {
+    match tx.dialect() {
+        Dialect::Postgres => {
+            let mut text = sql.to_string();
+            for n in (1..=ids.len()).rev() {
+                text = text.replace(&format!("${n}"), &format!("${n}::uuid"));
+            }
+            let values: Vec<sea_orm::Value> = ids.iter().map(|id| id.to_string().into()).collect();
+            Statement::from_sql_and_values(DatabaseBackend::Postgres, text, values)
+        }
+        Dialect::Sqlite => {
+            let text = sql.replace('$', "?").replace("now()", "datetime('now')");
+            let values: Vec<sea_orm::Value> = ids.iter().map(|id| id.as_bytes().to_vec().into()).collect();
+            Statement::from_sql_and_values(DatabaseBackend::Sqlite, text, values)
+        }
     }
 }
 
@@ -221,6 +248,9 @@ impl Shop {
             paid: Mutex::default(),
             fail: Mutex::default(),
             delay: Mutex::default(),
+            expires_at: Mutex::default(),
+            modify: Mutex::default(),
+            during: Mutex::default(),
         });
         let files = std::env::temp_dir().join(format!("ecom-hosted-{}", setup.store_id));
         let plugins = Arc::new(Plugins::new(gateway.clone()));
@@ -258,21 +288,7 @@ impl Shop {
     pub async fn exec(&self, sql: &str, ids: &[Uuid]) -> u64 {
         let tx = self.state.db.begin(&self.ctx()).await.unwrap();
         let ids: Vec<Uuid> = std::iter::once(self.store_id).chain(ids.iter().copied()).collect();
-        let statement = match tx.dialect() {
-            Dialect::Postgres => {
-                let mut text = sql.to_string();
-                for n in (1..=ids.len()).rev() {
-                    text = text.replace(&format!("${n}"), &format!("${n}::uuid"));
-                }
-                let values: Vec<sea_orm::Value> = ids.iter().map(|id| id.to_string().into()).collect();
-                Statement::from_sql_and_values(DatabaseBackend::Postgres, text, values)
-            }
-            Dialect::Sqlite => {
-                let text = sql.replace('$', "?").replace("now()", "datetime('now')");
-                let values: Vec<sea_orm::Value> = ids.iter().map(|id| id.as_bytes().to_vec().into()).collect();
-                Statement::from_sql_and_values(DatabaseBackend::Sqlite, text, values)
-            }
-        };
+        let statement = statement(&tx, sql, &ids);
         let done = tx.conn().execute_raw(statement).await.expect(sql).rows_affected();
         tx.commit().await.unwrap();
         done
@@ -354,6 +370,10 @@ impl Shop {
         )
         .await;
         cart
+    }
+
+    pub async fn deactivate_products(&self) {
+        self.exec("UPDATE products SET status = 'draft' WHERE store_id = $1", &[]).await;
     }
 
     pub fn input(&self) -> Value {

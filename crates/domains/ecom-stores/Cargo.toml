@@ -18,3 +18,4 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
 chrono-tz = { workspace = true }
+url = "2.5.9"

@@ -253,3 +253,13 @@ async fn abandoned_claim_reads_as_restored() {
     let listed = shop.get(&format!("/orders/{order}/payments")).await;
     assert_eq!((&listed["data"][0]["status"], &listed["data"][0]["can_capture"]), (&json!("pending"), &json!(true)));
 }
+
+#[tokio::test]
+async fn admin_payments_show_needs_review() {
+    let shop = shop().await;
+    let (order, payment) = shop.order("processing", "USD").await;
+    let path = format!("/orders/{order}/payments");
+    assert_eq!(shop.get(&path).await["data"][0]["needs_review"], false);
+    shop.exec("UPDATE payments SET needs_review = TRUE WHERE store_id = $1 AND id = $2", &[payment]).await;
+    assert_eq!(shop.get(&path).await["data"][0]["needs_review"], true);
+}

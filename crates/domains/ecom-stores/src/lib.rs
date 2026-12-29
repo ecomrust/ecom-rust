@@ -441,6 +441,21 @@ pub async fn load_admin_store(
     })
 }
 
+/// A normalized absolute http(s) address without credentials.
+fn storefront_address(raw: &str) -> Option<String> {
+    if raw.len() > 2048 || !raw.contains("://") || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+        return Some(parsed.origin().ascii_serialization());
+    }
+    Some(parsed.into())
+}
+
 pub async fn save_admin_store(
     tx: &mut Tx,
     mut patch: AdminStorePatch,
@@ -507,9 +522,19 @@ pub async fn save_admin_store(
             ));
         }
     }
+    let storefront_url = match patch.storefront_url {
+        // A value stored before validation stays until it is changed.
+        Some(Some(raw)) if Some(&raw) != current.storefront_url.as_ref() && !raw.is_empty() => {
+            Some(storefront_address(&raw).ok_or_else(|| {
+                ecom_kernel::ports::dto::WorkflowError::invalid("storefront_url", "storefront_url must be an absolute http or https URL")
+            })?)
+        }
+        Some(value) => value,
+        None => current.storefront_url,
+    };
     let mut settings = serde_json::json!({
         "timezone": timezone,
-        "storefront_url": patch.storefront_url.unwrap_or(current.storefront_url),
+        "storefront_url": storefront_url,
         "sender_email": patch.sender_email.unwrap_or(current.sender_email),
         "support_email": patch.support_email.unwrap_or(current.support_email),
         "send_customer_emails": patch.send_customer_emails.unwrap_or(current.send_customer_emails),

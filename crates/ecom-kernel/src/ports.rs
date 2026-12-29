@@ -662,6 +662,25 @@ pub trait CartPort: Send + Sync {
         ctx: &TenantContext,
         id: Uuid,
     ) -> Result<(), WorkflowError>;
+    /// Like `complete_after_payment`, but only while `payment` still holds the cart's money.
+    /// The payment is checked under the cart lock; otherwise `payment_superseded` is returned.
+    async fn complete_with_payment(
+        &self,
+        db: &crate::Db,
+        ports: &Ports,
+        ctx: &TenantContext,
+        id: Uuid,
+        payment: Uuid,
+    ) -> Result<(), WorkflowError> {
+        let _ = (db, ports, ctx, id, payment);
+        Err(missing("CartPort"))
+    }
+    /// Requirements other than a missing payment that would stop the cart from checking out
+    /// once a payment is applied to it.
+    async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
+        let _ = (tx, ports, id);
+        Err(missing("CartPort"))
+    }
 }
 
 #[async_trait::async_trait]

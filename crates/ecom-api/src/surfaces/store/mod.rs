@@ -982,6 +982,13 @@ pub async fn cart_complete(
     let order = match completed {
         Ok(order) => order,
         Err(err) => {
+            if err.code == "checkout_incomplete" {
+                // A session payment on a cart that can no longer check out goes back to the shopper.
+                sessions::payments(&state)
+                    .release_blocked(&ctx, &state.kernel.ports, cart_id, None)
+                    .await
+                    .map_err(ApiError::from_workflow)?;
+            }
             let mut err = ApiError::from_workflow(err);
             if err.code == "checkout_incomplete" {
                 ecom_checkout::refresh_delivery(&state.db, &state.kernel.ports, &ctx, cart_id)

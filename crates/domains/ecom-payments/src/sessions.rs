@@ -17,6 +17,8 @@ use crate::{Payments, internal, invalidate_checkout, lifecycle, provider_key};
 
 /// How long a session lives when its provider names no expiry.
 const DEFAULT_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
+/// How long a payment the provider is still processing may take to settle.
+const PROCESSING_LIFETIME_MS: i64 = 30 * DEFAULT_LIFETIME_MS;
 
 fn err(code: &'static str, message: &str) -> WorkflowError {
     WorkflowError::new(code, message)
@@ -208,6 +210,11 @@ async fn body(tx: &Tx, s: Session) -> Res<SessionBody> {
     })
 }
 
+/// Whether the cart's total is zero.
+pub async fn owes_nothing(tx: &Tx, cart: Uuid) -> Res<bool> {
+    crate::owes_nothing(tx, cart).await
+}
+
 /// The session `id` of `cart`.
 pub async fn get(tx: &Tx, cart: Uuid, id: Uuid) -> Res<SessionBody> {
     body(tx, of_cart(tx, cart, id).await?).await
@@ -320,6 +327,10 @@ pub async fn open(
     if amount.amount <= Decimal::ZERO {
         return Err(err("nothing_owed", "nothing is owed"));
     }
+    let view = ports.cart.cart(tx, cart).await?;
+    if ports.cart.requirements(tx, ports, &view, true).await?.iter().any(|r| r.code != "payment_required") {
+        return Err(err("checkout_incomplete", "checkout requirements are unmet"));
+    }
     let customer = sql::opt_id(tx, &row, "customer_id")?;
     let capture: Option<String> = sql::get(&row, "capture_method")?;
     let capture = capture.as_deref().or(settings["capture_method"].as_str()).unwrap_or("checkout");
@@ -374,17 +385,25 @@ pub struct Completing {
     id: Uuid,
     cart: Uuid,
     call: bool,
+    closed: bool,
 }
 
 pub async fn claim_completion(tx: &mut Tx, cart: Uuid, id: Uuid) -> Res<Completing> {
     of_cart(tx, cart, id).await?;
     let s = locked(tx, id).await?;
-    let done = |call| Completing { id, cart, call };
+    let done = |call| Completing { id, cart, call, closed: false };
     if s.status == "completed" {
         return Ok(done(false));
     }
-    if !s.open() || s.external_id.is_none() {
+    if s.external_id.is_none() {
         return Err(not_open());
+    }
+    if !s.open() {
+        // A closed session may still have been paid at the provider.
+        if linked(tx, id).await?.is_some() {
+            return Err(not_open());
+        }
+        return Ok(Completing { id, cart, call: true, closed: true });
     }
     sql::exec(
         tx,
@@ -393,6 +412,11 @@ pub async fn claim_completion(tx: &mut Tx, cart: Uuid, id: Uuid) -> Res<Completi
     )
     .await?;
     Ok(done(true))
+}
+
+async fn linked(tx: &Tx, session: Uuid) -> Res<Option<Uuid>> {
+    let row = sql::one(tx, "SELECT id FROM payments WHERE store_id = $1 AND payment_session_id = $2", args![session]).await?;
+    row.map(|row| sql::id(tx, &row, "id")).transpose()
 }
 
 /// What a provider says became of a session.
@@ -445,34 +469,45 @@ pub(crate) async fn fail(tx: &Tx, s: &Session, status: &str, why: &Value) -> Res
     Ok(())
 }
 
-/// Apply a settlement to a session whose owner is locked. Returns whether the cart now holds its payment.
-pub(crate) async fn settle(tx: &mut Tx, s: &Session, settlement: &Settlement) -> Res<bool> {
+/// Apply a settlement to a session whose owner is locked. Returns the payment now paying its cart.
+pub(crate) async fn settle(tx: &mut Tx, ports: &Ports, s: &Session, settlement: &Settlement) -> Res<Option<Uuid>> {
     if s.status == "completed" {
-        return Ok(true);
+        return follow_up(tx, ports, s, settlement).await;
     }
     match settlement.status.as_str() {
         "completed" => {}
-        "pending" | "processing" => {
+        "pending" => {
             sql::exec(
                 tx,
-                "UPDATE payment_sessions SET status = $3, updated_at = now() WHERE store_id = $1 AND id = $2 \
+                "UPDATE payment_sessions SET status = 'pending', updated_at = now() WHERE store_id = $1 AND id = $2 \
                  AND status IN ('pending', 'processing')",
-                args![s.id, settlement.status.as_str()],
+                args![s.id],
             )
             .await?;
-            return Ok(false);
+            return Ok(None);
+        }
+        "processing" => {
+            let until = now_ms() + PROCESSING_LIFETIME_MS;
+            sql::exec(
+                tx,
+                "UPDATE payment_sessions SET status = 'processing', \
+                 expires_at = CASE WHEN expires_at > $3 THEN expires_at ELSE $3 END, updated_at = now() \
+                 WHERE store_id = $1 AND id = $2 AND status IN ('pending', 'processing')",
+                args![s.id, Some(until)],
+            )
+            .await?;
+            return Ok(None);
         }
         status @ ("failed" | "canceled" | "expired") => {
             if s.open() || (s.status == "failed" && status == "canceled") {
                 fail(tx, s, status, &settlement.failure).await?;
             }
-            return Ok(false);
+            return Ok(None);
         }
-        _ => return Ok(false),
+        _ => return Ok(None),
     }
-    let linked = sql::one(tx, "SELECT id FROM payments WHERE store_id = $1 AND payment_session_id = $2", args![s.id]).await?;
-    if linked.is_some() {
-        return Ok(false);
+    if linked(tx, s.id).await?.is_some() {
+        return Ok(None);
     }
     let cart = sql::one(
         tx,
@@ -503,7 +538,8 @@ pub(crate) async fn settle(tx: &mut Tx, s: &Session, settlement: &Settlement) ->
         && paid == s.amount
         && paid == total
         && held.is_none()
-        && sql::get::<i32>(&cart, "done")? == 0;
+        && sql::get::<i32>(&cart, "done")? == 0
+        && ports.cart.checkout_blockers(tx, ports, s.cart).await?.is_empty();
     let data = if settlement.provider_data.as_object().is_some_and(|d| !d.is_empty()) {
         &settlement.provider_data
     } else {
@@ -552,10 +588,49 @@ pub(crate) async fn settle(tx: &mut Tx, s: &Session, settlement: &Settlement) ->
         args![s.id, next],
     )
     .await?;
-    if !applied && !review {
+    if applied {
+        return Ok(Some(payment));
+    }
+    if review {
+        lifecycle::report_review(tx, payment, "unapplied_payment").await?;
+    } else {
         tx.enqueue(RETURN_UNAPPLIED, &json!({ "payment_id": payment }).to_string()).await.map_err(internal)?;
     }
-    Ok(applied)
+    Ok(None)
+}
+
+/// A later settlement of a completed session. A capture after an authorization completes the payment.
+async fn follow_up(tx: &mut Tx, ports: &Ports, s: &Session, settlement: &Settlement) -> Res<Option<Uuid>> {
+    let Some(row) = sql::one(
+        tx,
+        "SELECT id, order_id, status, amount, currency, provider_reference FROM payments \
+         WHERE store_id = $1 AND payment_session_id = $2 AND unapplied_at IS NULL AND status IN ('pending', 'completed')",
+        args![s.id],
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let payment = sql::id(tx, &row, "id")?;
+    let amount = sql::money(tx, &row, "amount", sql::currency(&row)?)?;
+    let reference: Option<String> = sql::get(&row, "provider_reference")?;
+    let same = settlement.amount.is_none_or(|m| m == Ok(amount))
+        && settlement.reference.as_ref().is_none_or(|r| Some(r) == reference.as_ref());
+    if settlement.status == "completed" && settlement.captured && same && sql::get::<String>(&row, "status")? == "pending" {
+        sql::exec(
+            tx,
+            "UPDATE payments SET status = 'completed', previous_status = status, captured_at = now(), updated_at = now() \
+             WHERE store_id = $1 AND id = $2 AND status = 'pending'",
+            args![payment],
+        )
+        .await?;
+        let capture = settlement.capture_reference.clone().or(reference);
+        lifecycle::record_charge(tx, payment, Uuid::now_v7(), &capture).await?;
+        if let Some(order) = sql::opt_id(tx, &row, "order_id")? {
+            ports.order.refresh_payment_status(tx, order).await?;
+        }
+    }
+    Ok(Some(payment))
 }
 
 fn provider_err(e: &PluginInvokeError) -> WorkflowError {
@@ -708,13 +783,22 @@ impl Payments {
     }
 
     /// Ask the provider how a claimed session ended and settle it.
-    pub async fn finish_session(&self, ctx: &TenantContext, claimed: Completing, client_data: &Value) -> Res<SessionBody> {
+    pub async fn finish_session(
+        &self,
+        ctx: &TenantContext,
+        ports: &Ports,
+        claimed: Completing,
+        client_data: &Value,
+    ) -> Res<SessionBody> {
         if !claimed.call {
             return self.read_session(ctx, claimed.id).await;
         }
         let tx = self.db.begin_read(ctx).await.map_err(internal)?;
         let s = of_cart(&tx, claimed.cart, claimed.id).await?;
         tx.commit().await.map_err(internal)?;
+        if claimed.closed {
+            return self.check_closed(ctx, ports, &s, client_data).await;
+        }
         if !s.open() {
             return self.read_session(ctx, claimed.id).await;
         }
@@ -726,7 +810,7 @@ impl Payments {
         let s = locked(&tx, claimed.id).await?;
         match answer {
             Ok(body) => {
-                settle(&mut tx, &s, &Settlement::parse(&body)).await?;
+                settle(&mut tx, ports, &s, &Settlement::parse(&body)).await?;
                 tx.commit().await.map_err(internal)?;
             }
             Err(e) => {
@@ -753,6 +837,75 @@ impl Payments {
             }
         }
         self.read_session(ctx, claimed.id).await
+    }
+
+    /// Record any money a closed session took at its provider.
+    async fn check_closed(&self, ctx: &TenantContext, ports: &Ports, s: &Session, client_data: &Value) -> Res<SessionBody> {
+        let payload = json!({ "session": s.wire(), "client_data": client_data.to_string() });
+        let body = match self.plugins.invoke_provider(ctx, s.call("complete-session", payload)).await {
+            Ok(body) => body,
+            Err(e) => {
+                let failure = provider_err(&e);
+                return Err(if failure.code == "provider_refused" { not_open() } else { failure });
+            }
+        };
+        let settlement = Settlement::parse(&body);
+        if settlement.status != "completed" {
+            return Err(not_open());
+        }
+        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
+        let s = locked(&tx, s.id).await?;
+        settle(&mut tx, ports, &s, &settlement).await?;
+        tx.commit().await.map_err(internal)?;
+        self.read_session(ctx, s.id).await
+    }
+
+    /// Return the session payment of a cart that definitely cannot check out.
+    /// Returns whether the payment was released. A cart with an order or a completion under way keeps it.
+    pub async fn release_blocked(&self, ctx: &TenantContext, ports: &Ports, cart: Uuid, payment: Option<Uuid>) -> Res<bool> {
+        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
+        lock_owner(&tx, cart).await?;
+        let busy = sql::one(
+            &tx,
+            "SELECT id FROM orders WHERE store_id = $1 AND cart_id = $2 \
+             UNION ALL SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND completed_at IS NOT NULL",
+            args![cart],
+        )
+        .await?;
+        if busy.is_some() {
+            return Ok(false);
+        }
+        let Some(row) = sql::one(
+            &tx,
+            "SELECT id, payment_session_id FROM payments WHERE store_id = $1 AND cart_id = $2 \
+             AND payment_session_id IS NOT NULL AND unapplied_at IS NULL AND status IN ('pending', 'completed')",
+            args![cart],
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        let held = sql::id(&tx, &row, "id")?;
+        if payment.is_some_and(|wanted| wanted != held) || ports.cart.checkout_blockers(&tx, ports, cart).await?.is_empty() {
+            return Ok(false);
+        }
+        let session = sql::id(&tx, &row, "payment_session_id")?;
+        sql::exec(
+            &tx,
+            "UPDATE payments SET previous_status = status, status = 'void', unapplied_at = now(), updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            args![held],
+        )
+        .await?;
+        sql::exec(
+            &tx,
+            "UPDATE payment_sessions SET status = 'canceled', updated_at = now() WHERE store_id = $1 AND id = $2",
+            args![session],
+        )
+        .await?;
+        tx.enqueue(RETURN_UNAPPLIED, &json!({ "payment_id": held }).to_string()).await.map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(true)
     }
 
     /// Cancel a closed session at its provider. Safe to repeat.
@@ -817,11 +970,11 @@ impl Payments {
             // The same idempotency key makes a retry of an unknown outcome safe.
             Err(e) => return Err(provider_err(&e)),
         };
-        let tx = self.db.begin(ctx).await.map_err(internal)?;
+        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
         if matches!(result.outcome, Outcome::Succeeded | Outcome::Requested) {
             let done = sql::exec(
                 &tx,
-                "UPDATE payments SET voided_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2 AND voided_at IS NULL",
+                "UPDATE payments SET voided_at = now(), needs_review = FALSE, updated_at = now() WHERE store_id = $1 AND id = $2 AND voided_at IS NULL",
                 args![payment],
             )
             .await?;
@@ -836,13 +989,16 @@ impl Payments {
                 .await?;
             }
         } else {
-            sql::exec(
+            let flagged = sql::exec(
                 &tx,
                 "UPDATE payments SET needs_review = TRUE, failure_kind = $3, failure_code = $4, failure_message = $5, \
-                 updated_at = now() WHERE store_id = $1 AND id = $2 AND voided_at IS NULL",
+                 updated_at = now() WHERE store_id = $1 AND id = $2 AND voided_at IS NULL AND NOT needs_review",
                 args![payment, &result.failure_kind, &result.failure_code, &result.failure_message],
             )
             .await?;
+            if flagged == 1 {
+                lifecycle::report_review(&mut tx, payment, "unapplied_payment").await?;
+            }
         }
         tx.commit().await.map_err(internal)
     }

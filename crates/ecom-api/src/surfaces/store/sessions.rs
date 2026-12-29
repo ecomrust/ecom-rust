@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{actor, cart_context, refresh_for};
 use crate::error::ApiError;
-use crate::idempotency;
+use crate::idempotency::{self, IdempotencyClaim};
 use crate::middleware::RequestAuth;
 use crate::purchase;
 use crate::state::AppState;
@@ -48,6 +48,21 @@ async fn authorize(tx: &Tx, cart: Uuid, auth: &RequestAuth) -> Result<(), ApiErr
 
 async fn bytes(req: Request) -> Result<axum::body::Bytes, ApiError> {
     axum::body::to_bytes(req.into_body(), 64 * 1024).await.map_err(|_| ApiError::validation())
+}
+
+/// A provider outage leaves the session repeatable, so the same idempotency key may try again.
+async fn outcome(state: &AppState, claim: Option<&IdempotencyClaim>, result: Result<SessionBody, WorkflowError>) -> Result<SessionBody, ApiError> {
+    match result {
+        Ok(session) => Ok(session),
+        Err(e) => {
+            if e.code == "provider_unavailable"
+                && let Some(claim) = claim
+            {
+                idempotency::release(state, claim).await?;
+            }
+            Err(ApiError::from_workflow(e))
+        }
+    }
 }
 
 fn session_json(s: &SessionBody) -> Value {
@@ -103,7 +118,7 @@ pub async fn payment_sessions_create(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    let session = payments.start_session(&ctx, opened).await.map_err(ApiError::from_workflow)?;
+    let session = outcome(&state, claim.as_ref(), payments.start_session(&ctx, opened).await).await?;
     Ok((StatusCode::CREATED, Json(session_json(&session))))
 }
 
@@ -143,7 +158,8 @@ pub async fn payment_sessions_complete(
     authorize(&tx, cart, &auth).await?;
     let claimed = sessions::claim_completion(&mut tx, cart, session).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    let done = payments(&state).finish_session(&ctx, claimed, &client_data).await.map_err(ApiError::from_workflow)?;
+    let finished = payments(&state).finish_session(&ctx, &state.kernel.ports, claimed, &client_data).await;
+    let done = outcome(&state, claim.as_ref(), finished).await?;
     Ok(Json(session_json(&done)))
 }
 
@@ -158,15 +174,21 @@ pub(super) async fn refuse_session_method(
     let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
     authorize(&tx, cart, auth).await?;
     let methods = ecom_payments::reads::storefront_methods(&tx).await.map_err(ApiError::from_workflow)?;
+    let free = sessions::owes_nothing(&tx, cart).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    if free {
+        return Ok(());
+    }
     let Some(chosen) = methods.iter().find(|m| method.is_none_or(|wanted| wanted == m.id)) else {
         return Ok(());
     };
     if chosen.storefront_adapter.is_some() {
         return Ok(());
     }
-    let info = payments(state).provider_info(&chosen.provider).await;
-    if info.as_ref().is_some_and(sessions::requires_session) {
+    let Some(info) = payments(state).provider_info(&chosen.provider).await else {
+        return Err(ApiError::from_workflow(WorkflowError::new("provider_unavailable", "payment provider is unavailable")));
+    };
+    if sessions::requires_session(&info) {
         return Err(ApiError::from_workflow(WorkflowError::new("session_required", "payment method requires a session")));
     }
     Ok(())
