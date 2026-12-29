@@ -1,0 +1,414 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use apalis::prelude::{AbortError, BoxDynError};
+use ecom_db::{DbError, Pool};
+use ecom_kernel::{Db, TenantContext};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::backend;
+use crate::relay::{OutboxRow, RELAY_BATCH, relay};
+use crate::sql::{self, id, stmt, text};
+
+const MAX_ATTEMPTS: u32 = 8;
+const TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobError {
+    Retry(String),
+    Fatal(String),
+}
+
+impl JobError {
+    pub fn retry(message: impl fmt::Display) -> Self {
+        Self::Retry(message.to_string())
+    }
+
+    pub fn fatal(message: impl fmt::Display) -> Self {
+        Self::Fatal(message.to_string())
+    }
+}
+
+impl fmt::Display for JobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retry(message) | Self::Fatal(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<DbError> for JobError {
+    fn from(err: DbError) -> Self {
+        Self::Retry(err.0)
+    }
+}
+
+/// What a handler receives. `tenant` is always the store of the source row.
+#[derive(Clone)]
+pub struct JobCtx {
+    pub db: Db,
+    pub tenant: Option<TenantContext>,
+    /// Outbox row id, or a fresh id for scheduled work.
+    pub id: Uuid,
+    /// Job name, or the event name for subscribers.
+    pub name: String,
+    pub payload: Value,
+}
+
+impl JobCtx {
+    pub fn tenant(&self) -> Result<&TenantContext, JobError> {
+        self.tenant
+            .as_ref()
+            .ok_or_else(|| JobError::fatal(format!("{} needs a store", self.name)))
+    }
+}
+
+type Handler =
+    Arc<dyn Fn(JobCtx) -> Pin<Box<dyn Future<Output = Result<(), JobError>> + Send>> + Send + Sync>;
+
+fn handler<F, Fut>(f: F) -> Handler
+where
+    F: Fn(JobCtx) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+{
+    Arc::new(move |ctx| Box::pin(f(ctx)))
+}
+
+struct Subscriber {
+    name: String,
+    patterns: Vec<String>,
+    handler: Handler,
+}
+
+fn matches(pattern: &str, event: &str) -> bool {
+    pattern == "*"
+        || pattern == event
+        || pattern
+            .strip_suffix('*')
+            .is_some_and(|prefix| prefix.ends_with('.') && event.starts_with(prefix))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct JobEnvelope {
+    pub key: String,
+    pub id: Uuid,
+    pub store_id: Option<Uuid>,
+    pub name: String,
+    pub payload: String,
+    pub subscriber: Option<String>,
+    pub attempt: u32,
+}
+
+/// Registry of job handlers and event subscribers.
+pub struct Jobs {
+    db: Db,
+    handlers: HashMap<String, Handler>,
+    subscribers: Vec<Subscriber>,
+}
+
+impl Jobs {
+    pub fn new(db: Db) -> Self {
+        Self {
+            db,
+            handlers: HashMap::new(),
+            subscribers: Vec::new(),
+        }
+    }
+
+    /// Handle `kind = 'job'` rows named `name`.
+    pub fn handle<F, Fut>(&mut self, name: &str, f: F) -> &mut Self
+    where
+        F: Fn(JobCtx) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
+        self.handlers.insert(name.trim().to_string(), handler(f));
+        self
+    }
+
+    /// Deliver matching events to `subscriber`. Patterns are exact names, `<resource>.*`, or `*`.
+    pub fn subscribe<F, Fut>(&mut self, subscriber: &str, patterns: &[&str], f: F) -> &mut Self
+    where
+        F: Fn(JobCtx) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
+        self.subscribers.push(Subscriber {
+            name: subscriber.trim().to_string(),
+            patterns: patterns.iter().map(|p| p.trim().to_string()).collect(),
+            handler: handler(f),
+        });
+        self
+    }
+
+    /// Run every due outbox row inline, without background workers or queue tables.
+    pub async fn run_once(&self) -> Result<usize, DbError> {
+        let mut total = 0;
+        loop {
+            let count = relay(self.db.pool(), "run_once", RELAY_BATCH, |row| async move {
+                for job in self.expand(&row) {
+                    self.perform(&job).await.map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .await?;
+            if count == 0 {
+                return Ok(total);
+            }
+            total += count as usize;
+        }
+    }
+
+    /// Start the background relay and apalis workers. Dropping the handle stops them.
+    pub async fn start(self) -> Result<Workers, DbError> {
+        backend::require_tables(self.db.pool()).await?;
+        let runner = Arc::new(Runner { jobs: self });
+        let mut tasks = Vec::new();
+        let worker = runner.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                if let Err(err) = backend::work(worker.clone()).await {
+                    eprintln!("job worker stopped: {err}");
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match runner.relay().await {
+                    Ok(count) if count >= RELAY_BATCH => continue,
+                    Ok(_) => {}
+                    Err(err) => eprintln!("outbox relay failed: {err}"),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }));
+        Ok(Workers { tasks })
+    }
+
+    fn expand(&self, row: &OutboxRow) -> Vec<JobEnvelope> {
+        let base = JobEnvelope {
+            key: row.id.to_string(),
+            id: row.id,
+            store_id: Some(row.store_id),
+            name: row.name.clone(),
+            payload: row.payload.clone(),
+            subscriber: None,
+            attempt: 1,
+        };
+        if row.kind == "job" {
+            return vec![base];
+        }
+        self.subscribers
+            .iter()
+            .filter(|s| s.patterns.iter().any(|p| matches(p, &row.name)))
+            .map(|s| JobEnvelope {
+                key: format!("{}:{}", row.id, s.name),
+                subscriber: Some(s.name.clone()),
+                ..base.clone()
+            })
+            .collect()
+    }
+
+    async fn perform(&self, job: &JobEnvelope) -> Result<(), JobError> {
+        let (source, handler) = match &job.subscriber {
+            Some(subscriber) => {
+                let found = self.subscribers.iter().find(|s| &s.name == subscriber);
+                let found = found
+                    .ok_or_else(|| JobError::fatal(format!("unknown subscriber {subscriber}")))?;
+                (subscriber.as_str(), found.handler.clone())
+            }
+            None => {
+                let found = self.handlers.get(&job.name);
+                let found =
+                    found.ok_or_else(|| JobError::fatal(format!("unknown job {}", job.name)))?;
+                (job.name.as_str(), found.clone())
+            }
+        };
+        let payload = serde_json::from_str(&job.payload).map_err(JobError::fatal)?;
+        let tenant = job
+            .store_id
+            .map(|store| TenantContext::new(store, format!("system:{source}")));
+        if let Some(tenant) = &tenant {
+            if !self.store_is_live(tenant).await? {
+                return Ok(());
+            }
+            if let Some(subscriber) = &job.subscriber
+                && self.delivered(tenant, job.id, subscriber).await?
+            {
+                return Ok(());
+            }
+        }
+        let ctx = JobCtx {
+            db: self.db.clone(),
+            tenant: tenant.clone(),
+            id: job.id,
+            name: job.name.clone(),
+            payload,
+        };
+        let mut task = AbortOnDrop(tokio::spawn(async move { handler(ctx).await }));
+        match tokio::time::timeout(TIMEOUT, &mut task.0).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(err)) => return Err(JobError::retry(format!("job panicked: {err}"))),
+            Err(_) => return Err(JobError::retry("job timed out")),
+        }
+        if let (Some(tenant), Some(subscriber)) = (&tenant, &job.subscriber) {
+            self.record_delivery(tenant, job.id, subscriber).await?;
+        }
+        Ok(())
+    }
+
+    async fn store_is_live(&self, tenant: &TenantContext) -> Result<bool, DbError> {
+        let d = self.db.pool().dialect();
+        let tx = self.db.begin_read(tenant).await?;
+        let row = sql::one(
+            tx.conn(),
+            stmt(
+                d,
+                "SELECT 1 AS ok FROM stores WHERE id = $1::uuid AND deleted_at IS NULL",
+                "SELECT 1 AS ok FROM stores WHERE id = ? AND deleted_at IS NULL",
+                vec![id(d, tenant.store_id())],
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row.is_some())
+    }
+
+    async fn delivered(
+        &self,
+        tenant: &TenantContext,
+        event: Uuid,
+        subscriber: &str,
+    ) -> Result<bool, DbError> {
+        let d = self.db.pool().dialect();
+        let tx = self.db.begin_read(tenant).await?;
+        let row = sql::one(
+            tx.conn(),
+            stmt(
+                d,
+                "SELECT 1 AS ok FROM event_deliveries WHERE store_id = $1::uuid AND event_id = $2::uuid AND subscriber = $3",
+                "SELECT 1 AS ok FROM event_deliveries WHERE store_id = ? AND event_id = ? AND subscriber = ?",
+                vec![id(d, tenant.store_id()), id(d, event), text(subscriber)],
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row.is_some())
+    }
+
+    async fn record_delivery(
+        &self,
+        tenant: &TenantContext,
+        event: Uuid,
+        subscriber: &str,
+    ) -> Result<(), DbError> {
+        let d = self.db.pool().dialect();
+        let tx = self.db.begin(tenant).await?;
+        sql::exec(
+            tx.conn(),
+            stmt(
+                d,
+                "INSERT INTO event_deliveries (store_id, id, event_id, subscriber, completed_at, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, $3::uuid, $4, now(), now(), now()) \
+                 ON CONFLICT (store_id, event_id, subscriber) DO NOTHING",
+                "INSERT INTO event_deliveries (store_id, id, event_id, subscriber, completed_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now')) \
+                 ON CONFLICT (store_id, event_id, subscriber) DO NOTHING",
+                vec![
+                    id(d, tenant.store_id()),
+                    id(d, Uuid::now_v7()),
+                    id(d, event),
+                    text(subscriber),
+                ],
+            ),
+        )
+        .await?;
+        tx.commit().await
+    }
+}
+
+pub(crate) struct Runner {
+    jobs: Jobs,
+}
+
+impl Runner {
+    pub(crate) fn pool(&self) -> &Pool {
+        self.jobs.db.pool()
+    }
+
+    async fn relay(&self) -> Result<i32, DbError> {
+        relay(self.pool(), "ecom-relay", RELAY_BATCH, |row| async move {
+            for job in self.jobs.expand(&row) {
+                backend::push(self.pool(), job, Duration::ZERO)
+                    .await
+                    .map_err(|e| e.0)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn execute(&self, job: JobEnvelope) -> Result<(), BoxDynError> {
+        match self.jobs.perform(&job).await {
+            Ok(()) => Ok(()),
+            Err(JobError::Retry(_)) if job.attempt < MAX_ATTEMPTS => {
+                // SQLite apalis cannot delay a failed task, so retries are queued as new tasks.
+                let delay = Duration::from_secs((1u64 << job.attempt).min(3600));
+                let root = job.key.split('#').next().unwrap_or(&job.key).to_string();
+                let attempt = job.attempt + 1;
+                let next = JobEnvelope {
+                    key: format!("{root}#{attempt}"),
+                    attempt,
+                    ..job
+                };
+                backend::push(self.pool(), next, delay).await?;
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("job {} failed: {err}", job.name);
+                Err(Box::new(AbortError::new(err.to_string())))
+            }
+        }
+    }
+}
+
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Background relay and workers.
+pub struct Workers {
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches;
+
+    #[test]
+    fn subscriber_patterns_match_names_and_prefixes() {
+        assert!(matches("*", "order.placed"));
+        assert!(matches("order.placed", "order.placed"));
+        assert!(matches("order.*", "order.placed"));
+        assert!(!matches("order.*", "orders.placed"));
+        assert!(!matches("order*", "order.placed"));
+    }
+}

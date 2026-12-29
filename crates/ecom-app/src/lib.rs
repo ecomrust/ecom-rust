@@ -8,7 +8,7 @@ pub use ecom_api::commerce_ports;
 pub use portals::router;
 
 pub use config::{
-    AuthConfig, Config, DatabaseConfig, KeyEntry, PluginsConfig, SecretsConfig, ServerConfig,
+    AuthConfig, Config, DatabaseConfig, JobsConfig, KeyEntry, PluginsConfig, SecretsConfig, ServerConfig,
     load_config, validate_mode,
 };
 
@@ -65,6 +65,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = prepare_data_plane(&config).await?;
     let mut api = None;
     let mut setup = None;
+    let mut kernel_for_jobs = None;
     if let Some(pool) = pool {
         let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
@@ -75,6 +76,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let ports = commerce_ports(db.clone(), plugins.clone());
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
         let _ = kernel.plugins.snapshot();
+        kernel_for_jobs = Some(kernel.clone());
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
             .with_settings(secrets.settings.clone());
         api = Some(state);
@@ -82,6 +84,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let app = router(&config, api)?;
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
+    let _workers = match &kernel_for_jobs {
+        Some(kernel) => start_jobs(&config.jobs, kernel).await?,
+        None => None,
+    };
     // Issued only once this server owns its port, so a failed start keeps the live setup URL.
     if let Some((db, secrets)) = setup
         && ecom_identity::setup_required(&db).await?
@@ -98,6 +104,22 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .await?;
     Ok(())
+}
+
+/// Job handlers and event subscribers the server runs, wired to the kernel ports.
+pub fn job_handlers(kernel: &ecom_kernel::Kernel, _config: &JobsConfig) -> ecom_jobs::Jobs {
+    ecom_jobs::Jobs::new(kernel.db.clone())
+}
+
+/// Start the relay and workers when `jobs.enabled` is set.
+pub async fn start_jobs(
+    config: &JobsConfig,
+    kernel: &ecom_kernel::Kernel,
+) -> Result<Option<ecom_jobs::Workers>, ecom_db::DbError> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    job_handlers(kernel, config).start().await.map(Some)
 }
 
 async fn prepare_data_plane(

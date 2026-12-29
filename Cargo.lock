@@ -1682,6 +1682,8 @@ dependencies = [
  "ecom-kernel",
  "ecom-test-support",
  "sea-orm",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
  "uuid",

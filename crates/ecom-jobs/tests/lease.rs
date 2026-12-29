@@ -190,3 +190,106 @@ async fn enqueue_writes_a_job_with_the_transaction() {
     );
     assert!(row.payload.contains("\"n\""));
 }
+
+use ecom_jobs::{JobCtx, JobError, Jobs};
+use std::sync::{Arc, Mutex};
+
+type Seen = Arc<Mutex<Vec<(Uuid, String)>>>;
+
+fn recorder(seen: &Seen) -> impl Fn(JobCtx) -> std::future::Ready<Result<(), JobError>> + use<> {
+    let seen = seen.clone();
+    move |ctx| {
+        let store = ctx.tenant().unwrap().store_id();
+        seen.lock().unwrap().push((store, ctx.name.clone()));
+        std::future::ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn run_once_drains_without_worker() {
+    let (_test, db, ctx) = fixture().await;
+    let event = emit(&db, &ctx, "order.placed").await;
+    let mut tx = db.begin(&ctx).await.unwrap();
+    let job = tx.enqueue("orders.settle", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+
+    let seen = Seen::default();
+    let mut jobs = Jobs::new(db.clone());
+    jobs.subscribe("mail.confirm", &["order.*"], recorder(&seen))
+        .handle("orders.settle", recorder(&seen));
+    assert_eq!(jobs.run_once().await.unwrap(), 2);
+    assert_eq!(jobs.run_once().await.unwrap(), 0);
+    let store = ctx.store_id();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (store, "order.placed".to_string()),
+            (store, "orders.settle".to_string())
+        ]
+    );
+    assert_eq!(column(&db, &ctx, event, "status").await, "dispatched");
+    assert_eq!(column(&db, &ctx, job, "status").await, "dispatched");
+
+    // A redelivered event skips subscribers that already finished.
+    update(&db, &ctx, "status = 'pending'", "status = 'pending'").await;
+    seen.lock().unwrap().clear();
+    jobs.run_once().await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(store, "orders.settle".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn run_once_reschedules_failed_jobs() {
+    let (_test, db, ctx) = fixture().await;
+    let mut tx = db.begin(&ctx).await.unwrap();
+    let job = tx.enqueue("orders.settle", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+    let mut jobs = Jobs::new(db.clone());
+    jobs.handle("orders.settle", |_| async { Err(JobError::retry("later")) });
+    jobs.run_once().await.unwrap();
+    assert_eq!(column(&db, &ctx, job, "status").await, "pending");
+    assert_eq!(column(&db, &ctx, job, "last_error").await, "later");
+}
+
+#[tokio::test]
+async fn background_workers_deliver_each_row_once() {
+    let (test, db, ctx) = fixture().await;
+    ecom_jobs::setup(test.owner_url()).await.unwrap();
+    let seen = Seen::default();
+    let mut jobs = Jobs::new(db.clone());
+    jobs.subscribe("mail.confirm", &["*"], recorder(&seen))
+        .handle("orders.settle", recorder(&seen));
+    let workers = jobs.start().await.unwrap();
+
+    let event = emit(&db, &ctx, "order.placed").await;
+    let mut tx = db.begin(&ctx).await.unwrap();
+    tx.enqueue("orders.settle", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+    wait_for(&seen, 2).await;
+    assert_eq!(column(&db, &ctx, event, "status").await, "dispatched");
+
+    // Replaying dispatched rows is absorbed by the dedupe keys.
+    update(&db, &ctx, "status = 'pending'", "status = 'pending'").await;
+    emit(&db, &ctx, "order.canceled").await;
+    wait_for(&seen, 3).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    drop(workers);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[2].1, "order.canceled");
+}
+
+async fn wait_for(seen: &Seen, count: usize) {
+    for _ in 0..200 {
+        if seen.lock().unwrap().len() >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "timed out waiting for {count} jobs: {:?}",
+        seen.lock().unwrap()
+    );
+}
