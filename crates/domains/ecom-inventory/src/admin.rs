@@ -993,6 +993,124 @@ pub async fn list_reservations(
     .await
 }
 
+/// Release one cart hold. A hold that is already gone is left alone.
+pub async fn release_reservation(tx: &mut Tx, id: Uuid) -> Result<()> {
+    begin_write(tx).await?;
+    let Some(row) = one(
+        tx,
+        "SELECT stock_level_id, order_id FROM stock_reservations WHERE store_id = $1 AND id = $2",
+        args![id],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let allocation =
+        || WorkflowError::new("not_editable", "order allocations cannot be released here");
+    if opt_uid(tx, &row, "order_id")?.is_some() {
+        return Err(allocation());
+    }
+    let level = uid(tx, &row, "stock_level_id")?;
+    lock_level_id(tx, level).await?;
+    let freed = one(
+        tx,
+        "DELETE FROM stock_reservations WHERE store_id = $1 AND id = $2 \
+         AND cart_id IS NOT NULL AND order_id IS NULL RETURNING quantity",
+        args![id],
+    )
+    .await?;
+    match freed {
+        Some(row) => {
+            let quantity: i32 = get(&row, "quantity")?;
+            bump_reserved(tx, level, -quantity).await?;
+            ledger::reserved(tx, level, -quantity, "staff_release", None).await
+        }
+        None => {
+            let still = one(
+                tx,
+                "SELECT id FROM stock_reservations WHERE store_id = $1 AND id = $2",
+                args![id],
+            )
+            .await?;
+            if still.is_some() {
+                Err(allocation())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Rebuild reserved and incoming counters from cart holds and transfers in flight.
+/// Returns how many levels changed.
+pub async fn recount(tx: &mut Tx) -> Result<u32> {
+    begin_write(tx).await?;
+    let rows = all(
+        tx,
+        "SELECT l.id, l.variant_id FROM stock_levels l WHERE l.store_id = $1 AND l.deleted_at IS NULL AND ( \
+         l.reserved_count <> 0 OR l.incoming_count <> 0 \
+         OR EXISTS (SELECT 1 FROM stock_reservations r WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+           AND r.cart_id IS NOT NULL AND r.order_id IS NULL) \
+         OR EXISTS (SELECT 1 FROM stock_transfer_items i JOIN stock_transfers t \
+           ON t.store_id = i.store_id AND t.id = i.stock_transfer_id \
+           WHERE i.store_id = l.store_id AND i.variant_id = l.variant_id \
+           AND t.destination_location_id = l.stock_location_id \
+           AND t.status IN ('in_transit', 'partially_received'))) \
+         ORDER BY l.variant_id, l.id",
+        vec![],
+    )
+    .await?;
+    let mut changed = 0;
+    for row in rows {
+        let id = uid(tx, &row, "id")?;
+        // Locking frees the level's expired cart holds.
+        lock_level_id(tx, id).await?;
+        let Some(now) = one(
+            tx,
+            "SELECT l.reserved_count, l.incoming_count, \
+             COALESCE((SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL), 0)::bigint AS held, \
+             COALESCE((SELECT SUM(i.quantity_shipped - i.quantity_received - i.quantity_rejected) \
+               FROM stock_transfer_items i JOIN stock_transfers t \
+               ON t.store_id = i.store_id AND t.id = i.stock_transfer_id \
+               WHERE i.store_id = l.store_id AND i.variant_id = l.variant_id \
+               AND t.destination_location_id = l.stock_location_id \
+               AND t.status IN ('in_transit', 'partially_received') \
+               AND i.quantity_shipped > i.quantity_received + i.quantity_rejected), 0)::bigint AS awaited \
+             FROM stock_levels l WHERE l.store_id = $1 AND l.id = $2 AND l.deleted_at IS NULL",
+            args![id],
+        )
+        .await?
+        else {
+            continue;
+        };
+        let reserved: i32 = get(&now, "reserved_count")?;
+        let incoming: i32 = get(&now, "incoming_count")?;
+        let count = |col| {
+            i32::try_from(get::<i64>(&now, col)?)
+                .map_err(|_| WorkflowError::new("quantity_overflow", "stock quantity is too large"))
+        };
+        let (held, awaited) = (count("held")?, count("awaited")?);
+        if (held, awaited) == (reserved, incoming) {
+            continue;
+        }
+        exec(
+            tx,
+            "UPDATE stock_levels SET reserved_count = $3, incoming_count = $4, updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            args![id, held, awaited],
+        )
+        .await?;
+        let delta = held.checked_sub(reserved).ok_or_else(|| {
+            WorkflowError::new("quantity_overflow", "stock quantity is too large")
+        })?;
+        ledger::reserved(tx, id, delta, "recount", None).await?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct VariantPick {
     pub id: Uuid,

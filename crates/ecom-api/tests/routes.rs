@@ -159,6 +159,17 @@ fn inventory_routes_declare_their_access() {
         (".delete(", "/stock_levels/{id}", "write_stock"),
         (".get(", "/stock_movements", "read_stock"),
         (".get(", "/stock_reservations", "read_stock"),
+        (".post(", "/stock_levels/recount", "write_stock"),
+        (".delete(", "/stock_reservations/{id}", "write_stock"),
+        (".get(", "/stock_transfers", "read_stock"),
+        (".post(", "/stock_transfers", "write_stock"),
+        (".get(", "/stock_transfers/{id}", "read_stock"),
+        (".patch(", "/stock_transfers/{id}", "write_stock"),
+        (".delete(", "/stock_transfers/{id}", "write_stock"),
+        (".post(", "/stock_transfers/{id}/mark_in_transit", "write_stock"),
+        (".post(", "/stock_transfers/{id}/stock_receipts", "write_stock"),
+        (".post(", "/stock_transfers/{id}/close", "write_stock"),
+        (".post(", "/stock_transfers/{id}/cancel", "write_stock"),
     ] {
         let registration = format!("{method}\n            \"{path}\"");
         let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);

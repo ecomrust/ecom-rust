@@ -522,6 +522,15 @@ async fn inventory_routes_require_their_permissions() {
         ("POST", "/stock_levels/bulk_upsert".to_string()),
         ("PATCH", format!("/stock_levels/{any}")),
         ("DELETE", format!("/stock_levels/{any}")),
+        ("POST", format!("/stock_levels/recount")),
+        ("DELETE", format!("/stock_reservations/{any}")),
+        ("POST", format!("/stock_transfers")),
+        ("PATCH", format!("/stock_transfers/{any}")),
+        ("DELETE", format!("/stock_transfers/{any}")),
+        ("POST", format!("/stock_transfers/{any}/mark_in_transit")),
+        ("POST", format!("/stock_transfers/{any}/stock_receipts")),
+        ("POST", format!("/stock_transfers/{any}/close")),
+        ("POST", format!("/stock_transfers/{any}/cancel")),
     ] {
         assert_eq!(
             as_reader(method, path.clone()).await,
@@ -613,6 +622,30 @@ async fn other_store_cannot_read_levels() {
         let (status, err) = call(method, path.clone(), body).await;
         assert_eq!(status, 404, "{method} {path}: {err}");
     }
+    let annex = shop
+        .ok("POST", "/stock_locations", json!({"name": "Annex"}))
+        .await;
+    let transfer = shop
+        .ok(
+            "POST",
+            "/stock_transfers",
+            json!({"source_location_id": loc, "destination_location_id": id(&annex)}),
+        )
+        .await;
+    let tpath = format!("/stock_transfers/{}", id(&transfer));
+    assert!(rows(&call("GET", "/stock_transfers".into(), Value::Null).await.1).is_empty());
+    for (method, suffix, body) in [
+        ("GET", "", Value::Null),
+        ("PATCH", "", json!({})),
+        ("DELETE", "", Value::Null),
+        ("POST", "/mark_in_transit", Value::Null),
+        ("POST", "/stock_receipts", Value::Null),
+        ("POST", "/close", Value::Null),
+        ("POST", "/cancel", Value::Null),
+    ] {
+        let (status, err) = call(method, format!("{tpath}{suffix}"), body).await;
+        assert_eq!(status, 404, "{method} {suffix}: {err}");
+    }
     let (_, mine) = call("POST", "/stock_locations".into(), json!({"name": "Mine"})).await;
     for location in [loc.clone(), id(&mine)] {
         let bulk = json!({"stock_levels": [{"variant_id": variant, "stock_location_id": location, "count_on_hand": 1}]});
@@ -684,6 +717,45 @@ async fn inventory_writes_mark_their_idempotency_claim_committed() {
         json!({"adjustment": 1}),
     )
     .await;
+    let route = json!({"source_location_id": level["stock_location_id"], "destination_location_id": id(&created)});
+    let spare = keyed("POST", "/stock_transfers".into(), "t1", route.clone()).await;
+    keyed(
+        "DELETE",
+        format!("/stock_transfers/{}", id(&spare)),
+        "t2",
+        Value::Null,
+    )
+    .await;
+    let items = json!({"items": [{"variant_id": variant, "quantity_shipped": 2}]});
+    let first = keyed("POST", "/stock_transfers".into(), "t3", route.clone()).await;
+    let path = format!("/stock_transfers/{}", id(&first));
+    let edited = keyed("PATCH", path.clone(), "t4", items.clone()).await;
+    keyed("POST", format!("{path}/mark_in_transit"), "t5", Value::Null).await;
+    let line = id(&edited["items"][0]);
+    keyed(
+        "POST",
+        format!("{path}/stock_receipts"),
+        "t6",
+        json!({"items": [{"line_id": line, "quantity_accepted": 1}]}),
+    )
+    .await;
+    keyed("POST", format!("{path}/close"), "t7", Value::Null).await;
+    let second = keyed("POST", "/stock_transfers".into(), "t8", route).await;
+    keyed(
+        "POST",
+        format!("/stock_transfers/{}/cancel", id(&second)),
+        "t9",
+        Value::Null,
+    )
+    .await;
+    keyed("POST", "/stock_levels/recount".into(), "t10", Value::Null).await;
+    keyed(
+        "DELETE",
+        format!("/stock_reservations/{}", Uuid::now_v7()),
+        "t11",
+        Value::Null,
+    )
+    .await;
     keyed("DELETE", format!("/stock_levels/{lid}"), "k5", Value::Null).await;
     keyed("DELETE", loc, "k6", Value::Null).await;
 
@@ -700,7 +772,7 @@ async fn inventory_writes_mark_their_idempotency_claim_committed() {
         )
         .await
         .unwrap();
-    assert_eq!(done.rows_affected(), 6);
+    assert_eq!(done.rows_affected(), 17);
 }
 
 #[tokio::test]
@@ -805,4 +877,246 @@ async fn product_stock_follows_the_default_location() {
         (status, err["error"]["code"].as_str()),
         (409, Some("inactive_default_location"))
     );
+}
+
+impl Shop {
+    async fn keyed(&self, method: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
+        send(
+            &self.app,
+            &self.token,
+            self.store_id,
+            method,
+            path,
+            Some(key),
+            body,
+        )
+        .await
+    }
+
+    async fn refused(&self, method: &str, path: &str, body: Value) -> (u16, String) {
+        let (status, err) = self.call(method, path, body).await;
+        (
+            status,
+            err["error"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+
+    async fn sql(&self, sql: &str) {
+        let tx = self
+            .state
+            .db
+            .begin(&TenantContext::new(self.store_id, "test"))
+            .await
+            .unwrap();
+        let sql = match tx.dialect() {
+            Dialect::Postgres => sql.to_string(),
+            Dialect::Sqlite => sql.replace("now()", "datetime('now')"),
+        };
+        tx.conn().execute_unprepared(&sql).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+}
+
+fn lit(v: impl AsRef<str>) -> String {
+    let id = Uuid::parse_str(v.as_ref()).unwrap();
+    match ecom_test_support::test_dialect() {
+        Dialect::Postgres => format!("'{id}'::uuid"),
+        Dialect::Sqlite => format!("x'{}'", id.simple()),
+    }
+}
+
+#[tokio::test]
+async fn transfer_routes_round_trip() {
+    let shop = shop().await;
+    let variant = shop.variant("Tee", "TEE-1", 10).await;
+    let level = shop.level_of(&variant).await;
+    let source = level["stock_location_id"].as_str().unwrap().to_string();
+    let annex = id(&shop
+        .ok("POST", "/stock_locations", json!({"name": "Annex"}))
+        .await);
+    let code = |status: u16, code: &str| (status, code.to_string());
+
+    let same = json!({"source_location_id": source, "destination_location_id": source});
+    assert_eq!(
+        shop.refused("POST", "/stock_transfers", same).await,
+        code(422, "same_location")
+    );
+    let route = json!({"source_location_id": source, "destination_location_id": annex, "reference": "Run 7"});
+    let (status, created) = shop.call("POST", "/stock_transfers", route.clone()).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["status"], "draft");
+    assert_eq!(created["editable"], true);
+    assert_eq!(created["source_location_name"], "Stock Store");
+    assert_eq!(created["destination_location_name"], "Annex");
+    let path = format!("/stock_transfers/{}", id(&created));
+    let ship = format!("{path}/mark_in_transit");
+    assert_eq!(
+        shop.refused("POST", &ship, Value::Null).await,
+        code(422, "items_required")
+    );
+
+    let items = |n: i32| json!({"items": [{"variant_id": variant, "quantity_shipped": n}]});
+    shop.ok("PATCH", &path, items(11)).await;
+    assert_eq!(
+        shop.refused("POST", &ship, Value::Null).await,
+        code(422, "insufficient_stock")
+    );
+    let edited = shop.ok("PATCH", &path, items(6)).await;
+    let line = id(&edited["items"][0]);
+    assert_eq!(edited["items"][0]["variant_name"], "Tee");
+    assert_eq!(edited["items"][0]["variant_sku"], "TEE-1");
+
+    let shipped = shop.keyed("POST", &ship, "ship-1", Value::Null).await;
+    assert_eq!(shipped.0, 200, "{}", shipped.1);
+    assert_eq!(shipped.1["status"], "in_transit");
+    assert_eq!(
+        shop.keyed("POST", &ship, "ship-1", Value::Null).await,
+        shipped
+    );
+    assert_eq!(shop.level_of(&variant).await["count_on_hand"], 4);
+    assert_eq!(
+        shop.movements(&id(&level)).await[0]["stock_transfer_id"],
+        id(&created)
+    );
+    assert_eq!(
+        shop.refused("PATCH", &path, items(1)).await,
+        code(409, "not_editable")
+    );
+    assert_eq!(
+        shop.refused("DELETE", &path, Value::Null).await,
+        code(409, "not_editable")
+    );
+
+    let receipts = format!("{path}/stock_receipts");
+    let body = json!({"items": [{"line_id": line, "quantity_accepted": 2}]});
+    let received = shop.keyed("POST", &receipts, "recv-1", body.clone()).await;
+    assert_eq!(received.0, 201, "{}", received.1);
+    assert_eq!(received.1["number"], "SR1");
+    assert_eq!(received.1["stock_transfer"]["status"], "partially_received");
+    assert_eq!(
+        shop.keyed("POST", &receipts, "recv-1", body).await,
+        received
+    );
+    let at_annex = format!("/stock_levels?filter[stock_location_id][eq]={annex}");
+    let dest = rows(&shop.get(&at_annex).await)[0].clone();
+    assert_eq!(
+        (
+            dest["count_on_hand"].as_i64(),
+            dest["incoming_count"].as_i64()
+        ),
+        (Some(2), Some(4))
+    );
+
+    let shown = shop.get(&path).await;
+    assert_eq!(shown["editable"], false);
+    assert_eq!(shown["items"][0]["outstanding"], 4);
+    let listed = shop
+        .get("/stock_transfers?filter[search][contains]=run%207")
+        .await;
+    assert_eq!(rows(&listed).len(), 1);
+    assert_eq!(rows(&listed)[0]["number"], "T1");
+
+    let cancel = format!("{path}/cancel");
+    assert_eq!(
+        shop.refused("POST", &cancel, json!({})).await,
+        code(422, "in_transit_resolution_required")
+    );
+    let body = json!({"on_in_transit": "restock", "reason": "wrong depot"});
+    let canceled = shop.keyed("POST", &cancel, "cancel-1", body.clone()).await;
+    assert_eq!(canceled.0, 200, "{}", canceled.1);
+    assert_eq!(canceled.1["status"], "canceled");
+    assert_eq!(
+        shop.keyed("POST", &cancel, "cancel-1", body).await,
+        canceled
+    );
+    assert_eq!(shop.level_of(&variant).await["count_on_hand"], 8);
+    assert_eq!(rows(&shop.get(&at_annex).await)[0]["incoming_count"], 0);
+
+    let spare = shop.ok("POST", "/stock_transfers", route.clone()).await;
+    let spare = format!("/stock_transfers/{}", id(&spare));
+    assert_eq!(shop.call("DELETE", &spare, Value::Null).await.0, 204);
+    assert_eq!(shop.call("GET", &spare, Value::Null).await.0, 404);
+
+    let mut next = route;
+    next["items"] = items(3)["items"].clone();
+    let next = shop.ok("POST", "/stock_transfers", next).await;
+    let path = format!("/stock_transfers/{}", id(&next));
+    shop.ok("POST", &format!("{path}/mark_in_transit"), Value::Null)
+        .await;
+    shop.ok(
+        "POST",
+        &format!("{path}/stock_receipts"),
+        json!({"items": [{"line_id": id(&next["items"][0]), "quantity_accepted": 1}]}),
+    )
+    .await;
+    let closed = shop
+        .ok("POST", &format!("{path}/close"), json!({"reason": "short"}))
+        .await;
+    assert_eq!(closed["status"], "received");
+    assert_eq!(closed["closed_short"], true);
+    assert_eq!(closed["close_reason"], "short");
+}
+
+#[tokio::test]
+async fn reservation_release_replay() {
+    let shop = shop().await;
+    let variant = shop.variant("Tee", "TEE-1", 10).await;
+    let level = shop.level_of(&variant).await;
+    let lid = id(&level);
+    let store = lit(shop.store_id.to_string());
+    let later = match ecom_test_support::test_dialect() {
+        Dialect::Postgres => "now() + interval '5 minutes'",
+        Dialect::Sqlite => "datetime('now', '+5 minutes')",
+    };
+    let (hold, allocation) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+    for (rid, owner, quantity) in [(&hold, "cart_id", 3), (&allocation, "order_id", 2)] {
+        shop.sql(&format!(
+            "INSERT INTO stock_reservations (id, store_id, stock_level_id, line_item_id, {owner}, quantity, \
+             expires_at, created_at, updated_at) VALUES ({}, {store}, {}, {}, {}, {quantity}, {later}, now(), now())",
+            lit(rid),
+            lit(&lid),
+            lit(Uuid::now_v7().to_string()),
+            lit(Uuid::now_v7().to_string()),
+        ))
+        .await;
+    }
+    shop.sql(&format!(
+        "UPDATE stock_levels SET reserved_count = 7, incoming_count = 5, allocated_count = 2 WHERE store_id = {store}"
+    ))
+    .await;
+
+    let rebuilt = shop.ok("POST", "/stock_levels/recount", Value::Null).await;
+    assert_eq!(rebuilt["stock_level_count"], 1);
+    let now = shop.level_of(&variant).await;
+    assert_eq!(now["reserved_count"], 3);
+    assert_eq!(now["incoming_count"], 0);
+    assert_eq!(now["allocated_count"], 2);
+    assert_eq!(
+        shop.ok("POST", "/stock_levels/recount", Value::Null).await["stock_level_count"],
+        0
+    );
+
+    let path = format!("/stock_reservations/{hold}");
+    assert_eq!(shop.call("DELETE", &path, Value::Null).await.0, 204);
+    assert_eq!(shop.call("DELETE", &path, Value::Null).await.0, 204);
+    assert_eq!(shop.level_of(&variant).await["reserved_count"], 0);
+    let moves = shop.movements(&lid).await;
+    assert_eq!(moves[0]["kind"], "unreserved");
+    assert_eq!(moves[0]["quantity"], 3);
+    assert_eq!(moves[1]["reason"], "recount");
+
+    let refused = shop
+        .refused(
+            "DELETE",
+            &format!("/stock_reservations/{allocation}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(refused, (409, "not_editable".to_string()));
+    let left = shop.get("/stock_reservations").await;
+    assert_eq!(rows(&left).len(), 1);
+    assert_eq!(rows(&left)[0]["id"], allocation.as_str());
 }

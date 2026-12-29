@@ -1438,3 +1438,68 @@ async fn opposing_transfers_keep_lock_order() {
         assert_eq!(counters(&shop, variant, other).await, (100, 0));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recount_and_release_settle_once() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(10)).await;
+    let transfer = draft(&shop, other, &[(variant, 4)]).await;
+    ship(&shop, transfer.id).await.unwrap();
+    let cart = shop.cart(&[variant]).await;
+    shop.reserve(cart, &[line(variant, 2)]).await;
+    shop.sql(&format!(
+        "UPDATE stock_levels SET reserved_count = 0, incoming_count = 0 WHERE store_id = {}",
+        shop.store()
+    ))
+    .await;
+    let recount = || {
+        let shop = shop.clone();
+        tokio::spawn(async move {
+            let mut tx = shop.tx().await;
+            let changed = admin::recount(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+            changed
+        })
+    };
+    let (a, b) = (recount(), recount());
+    assert_eq!(a.await.unwrap() + b.await.unwrap(), 2);
+    assert_eq!(shop.level(variant).await.reserved_count, 2);
+    assert_eq!(counters(&shop, variant, other).await, (0, 4));
+
+    let tx = shop.tx().await;
+    let held = admin::list_reservations(
+        &tx,
+        None,
+        Paging {
+            cursor: None,
+            limit: 10,
+        },
+    )
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    let hold = held.data[0].id;
+    let running: Vec<_> = (0..3)
+        .map(|_| {
+            let shop = shop.clone();
+            tokio::spawn(async move {
+                let mut tx = shop.tx().await;
+                admin::release_reservation(&mut tx, hold).await.unwrap();
+                tx.commit().await.unwrap();
+            })
+        })
+        .collect();
+    for task in running {
+        task.await.unwrap();
+    }
+    let level = shop.level(variant).await;
+    assert_eq!(level.reserved_count, 0);
+    let released = shop
+        .moves(level.id)
+        .await
+        .into_iter()
+        .filter(|(k, _)| k == "unreserved")
+        .count();
+    assert_eq!(released, 1);
+}
