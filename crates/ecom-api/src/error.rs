@@ -193,6 +193,12 @@ impl ApiError {
             ),
             "payment_method_unavailable" | "nothing_owed" | "no_payment_found" => Self::validation(),
             "invalid_credentials" => Self::invalid_credentials(),
+            "stale_object" => {
+                Self::new(StatusCode::CONFLICT, "stale_object", "The record was changed")
+            }
+            "invalid_timezone" => Self::validation().with_field("timezone", err.message),
+            "invalid_sender_email" => Self::validation().with_field("sender_email", err.message),
+            "invalid_support_email" => Self::validation().with_field("support_email", err.message),
             _ => Self::internal(),
         }
     }

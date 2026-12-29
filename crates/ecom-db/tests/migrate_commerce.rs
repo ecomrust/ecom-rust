@@ -110,6 +110,10 @@ async fn migrate_commerce_creates_catalog_tables() {
         "carts.company_id must exist"
     );
     assert!(
+        column_exists(&db, "markets", "return_window_days").await,
+        "markets.return_window_days must exist"
+    );
+    assert!(
         index_exists(&db, "carts_store_token_hash").await,
         "carts token_hash uniqueness must remain"
     );

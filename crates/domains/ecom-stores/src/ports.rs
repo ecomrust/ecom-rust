@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use ecom_db::Dialect;
+use ecom_kernel::Tx;
 use ecom_kernel::ports::dto::{ChannelInfo, MarketInfo, Publishable, StoreSnapshot, WorkflowError};
 use ecom_kernel::ports::{PublicationPort, StorePort};
-use ecom_kernel::Tx;
 use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
 
@@ -78,11 +78,13 @@ impl StorePort for Stores {
     async fn markets(&self, tx: &Tx) -> Result<Vec<MarketInfo>, WorkflowError> {
         let sql = match tx.dialect() {
             Dialect::Postgres => {
-                "SELECT id, name, currency, is_default FROM markets \
+                "SELECT id, name, currency, is_default, tax_inclusive, default_country_code, \
+                 return_window_days FROM markets \
                  WHERE store_id = $1::uuid AND deleted_at IS NULL"
             }
             Dialect::Sqlite => {
-                "SELECT id, name, currency, is_default FROM markets \
+                "SELECT id, name, currency, is_default, tax_inclusive, default_country_code, \
+                 return_window_days FROM markets \
                  WHERE store_id = ? AND deleted_at IS NULL"
             }
         };
@@ -103,6 +105,9 @@ impl StorePort for Stores {
                 name: row.try_get("", "name").map_err(db_err)?,
                 currency: row.try_get("", "currency").map_err(db_err)?,
                 is_default: flag(tx.dialect(), &row, "is_default")?,
+                tax_inclusive: flag(tx.dialect(), &row, "tax_inclusive")?,
+                default_country_code: row.try_get("", "default_country_code").map_err(db_err)?,
+                return_window_days: row.try_get("", "return_window_days").ok().flatten(),
             });
         }
         Ok(out)

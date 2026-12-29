@@ -3,6 +3,7 @@ pub mod files;
 pub mod permissions;
 pub mod plugins;
 pub mod ports;
+pub mod secrets;
 pub mod tx;
 
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 pub use context::TenantContext;
 pub use plugins::{EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
 pub use ports::Ports;
+pub use secrets::SecretBox;
 pub use tx::{Db, GlobalTx, Tx};
 
 #[derive(Clone)]

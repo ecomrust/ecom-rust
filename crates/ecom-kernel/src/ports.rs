@@ -57,6 +57,9 @@ pub mod dto {
         pub name: String,
         pub currency: String,
         pub is_default: bool,
+        pub tax_inclusive: bool,
+        pub default_country_code: String,
+        pub return_window_days: Option<i32>,
     }
 
     #[derive(Clone, Debug)]

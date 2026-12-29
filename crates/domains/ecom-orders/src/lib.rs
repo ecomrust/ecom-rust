@@ -97,39 +97,6 @@ fn token_matches(token: &str, stored: &[u8]) -> bool {
         == 0
 }
 
-async fn next_number(tx: &mut Tx) -> Result<String, WorkflowError> {
-    // One upsert, so concurrent first orders in a store cannot both insert the sequence.
-    let upsert = match tx.dialect() {
-        Dialect::Postgres => {
-            "INSERT INTO number_sequences (id, store_id, key, scope, period, value, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'order', '', '', 1001, now(), now()) \
-             ON CONFLICT (store_id, key, scope, period) \
-             DO UPDATE SET value = number_sequences.value + 1, updated_at = now() RETURNING value"
-        }
-        Dialect::Sqlite => {
-            "INSERT INTO number_sequences (id, store_id, key, scope, period, value, created_at, updated_at) \
-             VALUES (?, ?, 'order', '', '', 1001, datetime('now'), datetime('now')) \
-             ON CONFLICT (store_id, key, scope, period) \
-             DO UPDATE SET value = number_sequences.value + 1, updated_at = datetime('now') RETURNING value"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            upsert,
-            [
-                uuid_val(tx.dialect(), Uuid::now_v7()),
-                uuid_val(tx.dialect(), tx.store_id()),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("internal_error", "order number missing"))?;
-    let value: i64 = row.try_get("", "value").map_err(db_err)?;
-    Ok(format!("R{value}"))
-}
-
 pub async fn create_from_cart(tx: &mut Tx, cart_id: Uuid) -> Result<PlacedOrders, WorkflowError> {
     if let Some(existing) = for_cart(tx, cart_id).await? {
         return Ok(existing);
@@ -166,7 +133,10 @@ pub async fn create_from_cart(tx: &mut Tx, cart_id: Uuid) -> Result<PlacedOrders
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
     let order_id = Uuid::now_v7();
-    let number = next_number(tx).await?;
+    let number = tx
+        .next_number("order", "R")
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     let token_hash = bytes(&cart, "token_hash").map_err(parse_err)?;
     let insert = match tx.dialect() {
         Dialect::Postgres => {

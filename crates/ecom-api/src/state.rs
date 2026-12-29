@@ -18,6 +18,8 @@ pub struct ServerSettings {
     /// The first key encrypts; the rest only decrypt during rotation.
     pub secret_keys: Vec<[u8; 32]>,
     pub signing_key: [u8; 32],
+    /// Built from `secret_keys` where the server resolves secrets.
+    pub secrets: ecom_kernel::SecretBox,
 }
 
 impl ServerSettings {
@@ -28,10 +30,12 @@ impl ServerSettings {
                 .try_into()
                 .expect("hmac-sha256 is 32 bytes")
         };
+        let secret_keys = vec![derive("ecom:idempotency-response-key")];
         Self {
             public_url: String::new(),
             development: false,
-            secret_keys: vec![derive("ecom:idempotency-response-key")],
+            secrets: ecom_kernel::SecretBox::new(secret_keys.clone()).expect("derived secret key"),
+            secret_keys,
             signing_key: derive("ecom:signing-key"),
         }
     }

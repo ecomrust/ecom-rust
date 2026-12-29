@@ -48,6 +48,26 @@ async fn pool_reuse_does_not_leak_store() {
 }
 
 #[tokio::test]
+async fn next_number_increases() {
+    let db = TestDb::new().await;
+    let seeded = seed_two_stores(db.db()).await.expect("seed two stores");
+    let kernel = Db::new(db.db().clone());
+    let ctx = TenantContext::new(seeded.store_a, "system:test");
+    let mut tx = kernel.begin(&ctx).await.expect("begin");
+    let first = tx.next_number("invoice", "INV").await.expect("first");
+    let second = tx.next_number("invoice", "INV").await.expect("second");
+    tx.commit().await.expect("commit");
+    assert_eq!(first, "INV1");
+    assert_eq!(second, "INV2");
+
+    let ctx_b = TenantContext::new(seeded.store_b, "system:test");
+    let mut tx_b = kernel.begin(&ctx_b).await.expect("begin B");
+    let other = tx_b.next_number("invoice", "INV").await.expect("store B");
+    tx_b.commit().await.expect("commit B");
+    assert_eq!(other, "INV1", "numbers are per store");
+}
+
+#[tokio::test]
 async fn query_outside_tx_is_guarded_or_empty() {
     let db = TestDb::new().await;
     seed_two_stores(db.db()).await.expect("seed");

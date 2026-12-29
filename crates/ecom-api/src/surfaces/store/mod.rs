@@ -40,6 +40,7 @@ pub struct StorefrontStore {
     pub default_currency: String,
     pub default_locale: String,
     pub default_country_code: String,
+    pub tax_inclusive: bool,
     pub server_side_key: bool,
 }
 
@@ -71,6 +72,7 @@ pub async fn store_show(
         default_currency: store.default_currency,
         default_locale: store.content_locale,
         default_country_code: store.default_country,
+        tax_inclusive: store.tax_inclusive,
         server_side_key,
     }))
 }

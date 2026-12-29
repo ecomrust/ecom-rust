@@ -124,6 +124,26 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::auth::dashboard_context,
         )
         .get(
+            "/store",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::store_show,
+        )
+        .patch(
+            "/store",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::store_update,
+        )
+        .get(
+            "/markets",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::markets_index,
+        )
+        .patch(
+            "/markets/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::markets_update,
+        )
+        .get(
             "/products",
             Access::Permission(PermissionKey::from_static("read_products")),
             surfaces::admin::products_index,
