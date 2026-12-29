@@ -494,8 +494,6 @@ fn write_sink(dir: &std::path::Path, name: &str, mime: &[u8]) -> std::io::Result
         std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
     }
     folder.create(dir)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     file.open(dir.join(name))?.write_all(mime)
 }
 
