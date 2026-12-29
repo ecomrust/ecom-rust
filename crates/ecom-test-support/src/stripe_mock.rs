@@ -177,6 +177,14 @@ impl StripeMock {
             .with_state(state)
     }
 
+    /// Press `pay`, `cancel`, or `pending` on a hosted page. Returns where the shopper is sent.
+    pub async fn press(&self, page: &str, action: &str) -> String {
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("client");
+        let res = client.post(format!("{page}/{action}")).send().await.expect("press hosted button");
+        assert_eq!(res.status(), 303, "hosted page redirects");
+        res.headers()["location"].to_str().expect("location").to_string()
+    }
+
     async fn send(&self, event: Value) {
         let (url, secret) = {
             let mut inner = self.lock();

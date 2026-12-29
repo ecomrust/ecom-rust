@@ -1,0 +1,21 @@
+id = "ecom.stripe"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Stripe"
+description = "Stripe hosted Checkout payment provider."
+kind = "extension"
+category = "payment"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = false
+
+[capabilities]
+http = ["api.stripe.com"]
+
+[[providers]]
+contract = "payment"
+key = "checkout"
+label = "Stripe"
+secrets = ["secret_key", "webhook_secret"]
+features = ["sessions", "webhooks"]
+storefront_adapter = "redirect"

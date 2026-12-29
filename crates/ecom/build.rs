@@ -9,6 +9,7 @@ fn main() {
     build_guest(&repo, "ecom.tax", "ecom_tax.wasm");
     build_guest(&repo, "ecom.payments", "ecom_payments.wasm");
     build_guest(&repo, "ecom.shipping", "ecom_shipping.wasm");
+    build_guest(&repo, "ecom.stripe", "ecom_stripe.wasm");
 }
 
 fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str) {
