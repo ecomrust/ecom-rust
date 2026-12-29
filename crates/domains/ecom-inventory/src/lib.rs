@@ -247,6 +247,9 @@ async fn reserve(tx: &mut Tx, owner: Uuid, items: &[StockLine]) -> Result<(), Wo
 async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<(), WorkflowError> {
     let location = ensure_default_location(tx).await?;
     let cart_id = order_cart(tx, order_id).await?;
+    // Allocate and deallocate lock stock levels in variant order so they cannot deadlock.
+    let mut items: Vec<&StockLine> = items.iter().collect();
+    items.sort_by_key(|item| item.variant_id);
     for item in items {
         if item.quantity <= 0 {
             return Err(WorkflowError::new(
@@ -516,13 +519,16 @@ async fn delete_cart_holds(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowErr
 }
 
 async fn deallocate_order(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
-    let location = ensure_default_location(tx).await?;
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND order_id = $2::uuid"
+            "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
+             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+             WHERE r.store_id = $1::uuid AND r.order_id = $2::uuid"
         }
         Dialect::Sqlite => {
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND order_id = ?"
+            "SELECT DISTINCT l.id, l.variant_id FROM stock_reservations r \
+             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
+             WHERE r.store_id = ? AND r.order_id = ?"
         }
     };
     let rows = tx
@@ -537,30 +543,43 @@ async fn deallocate_order(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowErr
         ))
         .await
         .map_err(db_err)?;
+    let mut levels = Vec::new();
     for row in rows {
-        let variant = parse_uuid(tx.dialect(), &row, "variant_id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?;
-        let quantity: i32 = row.try_get("", "quantity").map_err(db_err)?;
-        let level = lock_level(tx, variant, location).await?;
-        bump_allocated(tx, level.id, -quantity).await?;
+        let parse = |col| {
+            parse_uuid(tx.dialect(), &row, col).map_err(|e| WorkflowError::new("internal_error", e))
+        };
+        levels.push((parse("variant_id")?, parse("id")?));
     }
-    let clear = match tx.dialect() {
-        Dialect::Postgres => {
-            "DELETE FROM stock_reservations WHERE store_id = $1::uuid AND order_id = $2::uuid"
+    levels.sort();
+    for (_, level_id) in levels {
+        lock_level_id(tx, level_id).await?;
+        // Re-read under the level lock so a repeated release finds nothing left.
+        let quantity = order_allocated(tx, order_id, level_id).await?;
+        if quantity > 0 {
+            bump_allocated(tx, level_id, -quantity).await?;
         }
-        Dialect::Sqlite => "DELETE FROM stock_reservations WHERE store_id = ? AND order_id = ?",
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            clear,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), order_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
+        let clear = match tx.dialect() {
+            Dialect::Postgres => {
+                "DELETE FROM stock_reservations \
+                 WHERE store_id = $1::uuid AND order_id = $2::uuid AND stock_level_id = $3::uuid"
+            }
+            Dialect::Sqlite => {
+                "DELETE FROM stock_reservations WHERE store_id = ? AND order_id = ? AND stock_level_id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                clear,
+                [
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), order_id),
+                    uuid_val(tx.dialect(), level_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -680,7 +699,18 @@ async fn lock_level_id(tx: &mut Tx, level_id: Uuid) -> Result<(), WorkflowError>
         Dialect::Postgres => {
             "SELECT id FROM stock_levels WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE"
         }
-        Dialect::Sqlite => "SELECT id FROM stock_levels WHERE store_id = ? AND id = ?",
+        Dialect::Sqlite => {
+            let touch = Statement::from_sql_and_values(
+                backend(Dialect::Sqlite),
+                "UPDATE stock_levels SET updated_at = updated_at WHERE store_id = ? AND id = ?",
+                [
+                    uuid_val(Dialect::Sqlite, tx.store_id()),
+                    uuid_val(Dialect::Sqlite, level_id),
+                ],
+            );
+            tx.conn().execute_raw(touch).await.map_err(db_err)?;
+            return Ok(());
+        }
     };
     tx.conn()
         .query_one_raw(Statement::from_sql_and_values(

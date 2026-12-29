@@ -422,6 +422,35 @@ pub async fn for_cart(tx: &Tx, cart_id: Uuid) -> Result<Option<PlacedOrders>, Wo
     })
 }
 
+/// Lock the order before any stock level, the same order checkout finalize uses.
+async fn lock_status(tx: &mut Tx, order_id: Uuid) -> Result<String, WorkflowError> {
+    let values = [
+        uuid_val(tx.dialect(), tx.store_id()),
+        uuid_val(tx.dialect(), order_id),
+    ];
+    if tx.dialect() == Dialect::Sqlite {
+        // A SQLite SELECT takes no lock, so write the row to take the write lock first.
+        let touch = Statement::from_sql_and_values(
+            backend(Dialect::Sqlite),
+            "UPDATE orders SET updated_at = updated_at WHERE store_id = ? AND id = ?",
+            values,
+        );
+        tx.conn().execute_raw(touch).await.map_err(db_err)?;
+        return status_of(tx, order_id).await;
+    }
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            "SELECT status FROM orders WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE",
+            values,
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_found", "order was not found"))?;
+    row.try_get("", "status").map_err(db_err)
+}
+
 pub async fn status_of(tx: &Tx, order_id: Uuid) -> Result<String, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => "SELECT status FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
@@ -479,7 +508,7 @@ pub async fn complete_order(
     ports: &Ports,
     order_id: Uuid,
 ) -> Result<PlacedOrders, WorkflowError> {
-    let status = status_of(tx, order_id).await?;
+    let status = lock_status(tx, order_id).await?;
     if status == "placed" {
         return Ok(PlacedOrders { order_id });
     }
@@ -632,13 +661,13 @@ pub async fn cancel_order(
     ports: &Ports,
     order_id: Uuid,
 ) -> Result<OrderBody, WorkflowError> {
+    let status = lock_status(tx, order_id).await?;
     if ecom_payments_in_flight(tx, order_id).await? {
         return Err(WorkflowError::new(
             "payment_in_flight",
             "payment is still processing",
         ));
     }
-    let status = status_of(tx, order_id).await?;
     if status != "placed" {
         return Err(WorkflowError::new("not_cancellable", "order cannot be canceled"));
     }

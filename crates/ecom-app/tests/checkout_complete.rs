@@ -553,6 +553,81 @@ async fn staff_and_shopper_can_cancel_a_placed_order() {
     assert_eq!(canceled["status"], "canceled");
 }
 
+async fn placed_order(shop: &Shop, variant: Uuid, quantity: i32) -> (String, String) {
+    let (cart_id, token) = fill_cart(shop, variant, quantity).await;
+    pay(shop, &cart_id, &token, false).await;
+    let (status, completed) = complete(shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{completed}");
+    (
+        completed["order"]["id"].as_str().unwrap().to_string(),
+        token,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cancels_release_an_orders_stock_once() {
+    use ecom_kernel::ports::InventoryPort;
+    let (shop, _) = fake_shop("cancel-race@example.com", "Cancel Race Shop").await;
+    let variant = live_variant(&shop, "Shared Tote", 20).await;
+    let (bystander, _) = placed_order(&shop, variant, 5).await;
+    for round in 0..8 {
+        let (order_id, token) = placed_order(&shop, variant, 2).await;
+        assert_eq!(allocated_count(&shop, variant).await, 7);
+        let cancels: Vec<_> = (0..4)
+            .map(|n| {
+                let (surface, mut headers) = if n % 2 == 0 {
+                    ("store", guest(&shop, &token))
+                } else {
+                    ("admin", admin(&shop))
+                };
+                headers.push(("idempotency-key", format!("cancel-{round}-{n}")));
+                let path = format!("/api/v1/{surface}/orders/{order_id}/cancel");
+                let app = shop.app.clone();
+                tokio::spawn(async move {
+                    call(app, "POST", &path, &headers, Some(serde_json::json!({}))).await
+                })
+            })
+            .collect();
+        let mut wins = 0;
+        for cancel in cancels {
+            let (status, body) = cancel.await.unwrap();
+            if status == 200 {
+                assert_eq!(body["status"], "canceled");
+                wins += 1;
+            } else {
+                assert_eq!(status, 422, "{body}");
+                assert_eq!(body["error"]["code"], "not_cancellable");
+            }
+        }
+        assert_eq!(wins, 1, "round {round}");
+        assert_eq!(allocated_count(&shop, variant).await, 5, "round {round}");
+    }
+    assert_eq!(
+        count(&shop, "idempotency_keys", "status = 'completed'").await,
+        32
+    );
+    assert_eq!(
+        count(&shop, "stock_reservations", "order_id IS NOT NULL").await,
+        1
+    );
+
+    // Releasing directly, without the cancel lock, is also safe to repeat.
+    let inventory = ecom_inventory::Inventory::new(shop.kernel_db.clone());
+    let order = Uuid::parse_str(&bystander).unwrap();
+    let release = || async {
+        let mut tx = shop
+            .kernel_db
+            .begin(&TenantContext::new(shop.store_id, "test"))
+            .await
+            .expect("begin");
+        inventory.release(&mut tx, order).await.expect("release");
+        tx.commit().await.expect("commit");
+    };
+    tokio::join!(release(), release());
+    release().await;
+    assert_eq!(allocated_count(&shop, variant).await, 0);
+}
+
 #[tokio::test]
 async fn unknown_payment_refuses_cancel() {
     let shop = shop("inflight@example.com", "Inflight Shop").await;
