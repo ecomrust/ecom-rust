@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use uuid::Uuid;
 
+use crate::retry;
 use crate::sql::{self, Arg, Res, all, args, exec, get, one};
 
 pub const DELIVER: &str = "webhooks.deliver";
@@ -23,6 +24,9 @@ pub const TEST_EVENT: &str = "webhook.test";
 const MAX_ATTEMPTS: i32 = 5;
 const DISABLE_AFTER: i32 = 15;
 const PER_MINUTE: i64 = 600;
+/// Deliveries one endpoint may have in flight at once.
+pub const IN_FLIGHT: i64 = 2;
+const DELIVERIES: &str = "webhook_deliveries";
 const MAX_RESPONSE: usize = 10_000;
 const TABLE: &str = "webhook_endpoints";
 
@@ -66,6 +70,11 @@ pub fn event_permission(event: &str) -> Option<&'static str> {
         return None;
     }
     RESOURCES.iter().find(|(r, _)| *r == resource).map(|(_, p)| *p)
+}
+
+/// Subscriber patterns for every catalogued resource.
+pub fn event_patterns() -> Vec<String> {
+    RESOURCES.iter().map(|(r, _)| format!("{r}.*")).collect()
 }
 
 fn holds(perms: &PermissionSet, key: &'static str) -> bool {
@@ -214,10 +223,20 @@ pub async fn check_url(runtime: &WebhookRuntime, raw: &str) -> Res<CheckedUrl> {
     let policy = runtime.policy();
     let url = parse_url(&policy, raw)?;
     resolve(&policy, &url).await?;
-    Ok(CheckedUrl(url.into()))
+    Ok(CheckedUrl(url.into(), true))
 }
 
-pub struct CheckedUrl(String);
+/// A normalized URL and whether its host was resolved.
+pub struct CheckedUrl(String, bool);
+
+/// Check a URL for an existing endpoint. The stored URL is accepted again without resolving it.
+pub async fn recheck_url(runtime: &WebhookRuntime, raw: &str, stored: &str) -> Res<CheckedUrl> {
+    let url = parse_url(&runtime.policy(), raw)?;
+    if url.as_str() == stored {
+        return Ok(CheckedUrl(stored.to_string(), false));
+    }
+    check_url(runtime, raw).await
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -488,7 +507,10 @@ pub async fn update(tx: &mut Tx, perms: &PermissionSet, id: Uuid, patch: Endpoin
     let subs = patch.subscriptions.map(|s| subscriptions(&s, perms)).transpose()?;
     let current = lock(tx, id).await?;
     let url = match patch.url {
-        Some(CheckedUrl(url)) if url != current.url => {
+        Some(CheckedUrl(url, resolved)) if url != current.url => {
+            if !resolved {
+                return Err(WorkflowError::new("concurrent_update", "webhook was changed"));
+            }
             // Whoever moves an endpoint receives what it sends.
             require_subscriptions(subs.as_deref().unwrap_or(&current.subscriptions), perms)?;
             let unfinished = all(
@@ -560,8 +582,9 @@ pub async fn disable(tx: &mut Tx, id: Uuid, reason: Option<String>) -> Res<Endpo
     get_endpoint(tx, id).await
 }
 
-pub async fn rotate_secret(tx: &mut Tx, runtime: &WebhookRuntime, id: Uuid) -> Res<(Endpoint, String)> {
-    lock(tx, id).await?;
+pub async fn rotate_secret(tx: &mut Tx, runtime: &WebhookRuntime, perms: &PermissionSet, id: Uuid) -> Res<(Endpoint, String)> {
+    let current = lock(tx, id).await?;
+    require_subscriptions(&current.subscriptions, perms)?;
     let (secret, sealed) = new_secret(runtime, tx, id)?;
     exec(tx, "UPDATE webhook_endpoints SET secret = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![id, sealed]).await?;
     emit(tx, "updated", id).await?;
@@ -573,7 +596,7 @@ pub async fn delete(tx: &mut Tx, id: Uuid) -> Res<()> {
     exec(tx, "UPDATE webhook_endpoints SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
     exec(
         tx,
-        "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, updated_at = now() \
+        "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, next_attempt_at = NULL, updated_at = now() \
          WHERE store_id = $1 AND webhook_endpoint_id = $2 AND status IN ('pending', 'retrying')",
         args![id],
     )
@@ -621,7 +644,7 @@ async fn queue(tx: &mut Tx, id: Uuid, endpoint: Uuid, event: Option<Uuid>, name:
     )
     .await?;
     if inserted == 1 {
-        tx.enqueue(DELIVER, &json!({"delivery_id": id}).to_string()).await.map_err(sql::internal)?;
+        retry::schedule(tx, DELIVERIES, DELIVER, id, 0).await?;
     }
     Ok(())
 }
@@ -711,11 +734,12 @@ async fn post(policy: &WebhookPolicy, target: &str, secret: &[u8], event: &str, 
         Ok(url) => url,
         Err(_) => return Attempt::failed("blocked_address", "the webhook address is not allowed"),
     };
-    let exchange = async {
+    let deadline = tokio::time::Instant::now() + policy.timeout;
+    let send = async {
         let addrs = match resolve(policy, &url).await {
             Ok(addrs) => addrs,
-            Err(err) if err.code == "blocked_address" => return Attempt::failed("blocked_address", &err.message),
-            Err(err) => return Attempt::failed("connection_error", &err.message),
+            Err(err) if err.code == "blocked_address" => return Err(Attempt::failed("blocked_address", &err.message)),
+            Err(err) => return Err(Attempt::failed("connection_error", &err.message)),
         };
         let internal = internal_allowed(policy, &host_of(&url));
         let Ok(client) = reqwest::Client::builder()
@@ -728,11 +752,11 @@ async fn post(policy: &WebhookPolicy, target: &str, secret: &[u8], event: &str, 
             .timeout(policy.timeout)
             .build()
         else {
-            return Attempt::failed("connection_error", "the HTTP client could not start");
+            return Err(Attempt::failed("connection_error", "the HTTP client could not start"));
         };
         let raw = serde_json::to_vec(payload).unwrap_or_default();
         let timestamp = sql::unix_now();
-        let sent = client
+        client
             .post(url)
             .header("content-type", "application/json")
             .header("user-agent", "Ecom-Webhooks/1.0")
@@ -742,39 +766,39 @@ async fn post(policy: &WebhookPolicy, target: &str, secret: &[u8], event: &str, 
             .header("x-ecom-webhook-signature", signature(secret, timestamp, &raw))
             .body(raw)
             .send()
-            .await;
-        let mut response = match sent {
-            Ok(response) => response,
-            Err(err) => return transport(err),
-        };
-        let status = response.status();
-        let mut bytes = Vec::new();
-        // The status decides the outcome; a broken body only loses detail.
-        while bytes.len() < MAX_RESPONSE * 4 {
-            match response.chunk().await {
-                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk[..chunk.len().min(MAX_RESPONSE * 4 - bytes.len())]),
-                _ => break,
-            }
-        }
-        Attempt {
-            code: Some(i32::from(status.as_u16())),
-            body: Some(sql::stored(&String::from_utf8_lossy(&bytes), MAX_RESPONSE)),
-            error: (!status.is_success()).then(|| ("http_status", format!("the endpoint answered {}", status.as_u16()))),
-        }
+            .await
+            .map_err(transport)
     };
-    tokio::time::timeout(policy.timeout, exchange)
-        .await
-        .unwrap_or_else(|_| Attempt::failed("timeout", "the endpoint did not answer in time"))
+    let mut response = match tokio::time::timeout_at(deadline, send).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(attempt)) => return attempt,
+        Err(_) => return Attempt::failed("timeout", "the endpoint did not answer in time"),
+    };
+    let status = response.status();
+    let mut bytes = Vec::new();
+    // The status decides the outcome; a broken or stalled body only loses detail.
+    let body_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+    while bytes.len() < MAX_RESPONSE * 4 {
+        match tokio::time::timeout_at(body_deadline, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk[..chunk.len().min(MAX_RESPONSE * 4 - bytes.len())]),
+            _ => break,
+        }
+    }
+    Attempt {
+        code: Some(i32::from(status.as_u16())),
+        body: Some(sql::stored(&String::from_utf8_lossy(&bytes), MAX_RESPONSE)),
+        error: (!status.is_success()).then(|| ("http_status", format!("the endpoint answered {}", status.as_u16()))),
+    }
 }
 
-fn later(message: &str) -> WorkflowError {
-    WorkflowError::new("webhook_retry", message)
+async fn count(tx: &Tx, sql: &str, binds: Vec<Arg>) -> Res<i64> {
+    one(tx, sql, binds).await?.map(|r| get::<i64>(&r, "n")).transpose().map(Option::unwrap_or_default)
 }
 
-/// Make one delivery attempt. An error asks the job to try again later.
-pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, id: Uuid) -> Res<()> {
+/// Make one delivery attempt, or schedule the next one. Only database failures are errors.
+pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, id: Uuid, schedule: Option<i32>) -> Res<()> {
     let policy = runtime.policy();
-    let tx = sql::write(db, tenant, TABLE).await?;
+    let mut tx = sql::write(db, tenant, TABLE).await?;
     let Some(row) = one(&tx, "SELECT webhook_endpoint_id FROM webhook_deliveries WHERE store_id = $1 AND id = $2", args![id]).await? else {
         return Ok(());
     };
@@ -790,10 +814,61 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
     if !matches!(current.status.as_str(), "pending" | "retrying") {
         return Ok(());
     }
+    let now = sql::unix_now();
+    let lease = policy.timeout.as_secs() as i64 + 30;
+    let state = one(
+        &tx,
+        "SELECT schedule, CASE WHEN claimed_at IS NOT NULL AND claimed_at >= $3 THEN 1 ELSE 0 END AS held \
+         FROM webhook_deliveries WHERE store_id = $1 AND id = $2",
+        args![id, now - lease],
+    )
+    .await?
+    .ok_or_else(missing)?;
+    if schedule.is_some_and(|n| get::<i32>(&state, "schedule").ok() != Some(n)) {
+        return Ok(());
+    }
     let Some(target) = target.filter(|_| policy.enabled) else {
-        exec(&tx, "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
+        exec(&tx, "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, next_attempt_at = NULL, updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
         return sql::commit(tx).await;
     };
+    if get::<i32>(&state, "held")? == 1 {
+        retry::schedule(&mut tx, DELIVERIES, DELIVER, id, lease).await?;
+        return sql::commit(tx).await;
+    }
+    if current.attempts >= MAX_ATTEMPTS {
+        // The last attempt's worker died before recording it.
+        exec(
+            &tx,
+            "UPDATE webhook_deliveries SET status = 'failed', error_type = COALESCE(error_type, 'timeout'), \
+             error_message = COALESCE(error_message, 'the last attempt did not finish'), claimed_at = NULL, \
+             next_attempt_at = NULL, updated_at = now() WHERE store_id = $1 AND id = $2",
+            args![id],
+        )
+        .await?;
+        tally(&mut tx, endpoint, &current.event_name, "failed").await?;
+        return sql::commit(tx).await;
+    }
+    let flying = count(
+        &tx,
+        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 \
+         AND status IN ('pending', 'retrying') AND claimed_at >= $3",
+        args![endpoint, now - lease],
+    )
+    .await?;
+    if flying >= IN_FLIGHT {
+        retry::schedule(&mut tx, DELIVERIES, DELIVER, id, retry::backoff(2)).await?;
+        return sql::commit(tx).await;
+    }
+    let busy = count(
+        &tx,
+        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 AND delivered_at > $3",
+        args![endpoint, now - 60],
+    )
+    .await?;
+    if busy >= PER_MINUTE {
+        retry::schedule(&mut tx, DELIVERIES, DELIVER, id, retry::backoff(4)).await?;
+        return sql::commit(tx).await;
+    }
     let url: String = get(&target, "url")?;
     let sealed: Vec<u8> = get(&target, "secret")?;
     let secret = runtime
@@ -801,31 +876,15 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
         .ok_or_else(|| sql::internal("secret keys are not set"))?
         .open(tenant.store_id(), TABLE, "secret", endpoint, &sealed)
         .map_err(sql::internal)?;
-    let now = sql::unix_now();
-    let busy = one(
-        &tx,
-        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 AND delivered_at > $3",
-        args![endpoint, now - 60],
-    )
-    .await?
-    .map(|r| get::<i64>(&r, "n"))
-    .transpose()?
-    .unwrap_or_default();
-    if busy >= PER_MINUTE {
-        return Err(later("the endpoint reached its delivery rate"));
-    }
     let attempt = current.attempts + 1;
-    let lease = policy.timeout.as_secs() as i64 + 30;
-    let claimed = exec(
+    // A worker that dies here is replaced by the recovery sweep once the lease runs out.
+    exec(
         &tx,
-        "UPDATE webhook_deliveries SET attempts = $3, claimed_at = now(), updated_at = now() \
-         WHERE store_id = $1 AND id = $2 AND (claimed_at IS NULL OR claimed_at < $4)",
-        args![id, attempt, now - lease],
+        "UPDATE webhook_deliveries SET attempts = $3, claimed_at = now(), next_attempt_at = $4, updated_at = now() \
+         WHERE store_id = $1 AND id = $2",
+        args![id, attempt, now + lease],
     )
     .await?;
-    if claimed == 0 {
-        return Err(later("this delivery is being sent"));
-    }
     sql::commit(tx).await?;
 
     let started = Instant::now();
@@ -833,13 +892,7 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
     let duration = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
 
     let mut tx = sql::write(db, tenant, TABLE).await?;
-    let owner = one(
-        &tx,
-        "SELECT consecutive_failures FROM webhook_endpoints WHERE store_id = $1 AND id = $2 AND status = 'active' \
-         AND deleted_at IS NULL FOR UPDATE",
-        args![endpoint],
-    )
-    .await?;
+    one(&tx, "SELECT id FROM webhook_endpoints WHERE store_id = $1 AND id = $2 FOR UPDATE", args![endpoint]).await?;
     let status = match &result.error {
         None => "succeeded",
         Some(_) if attempt >= MAX_ATTEMPTS => "failed",
@@ -852,7 +905,8 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
     let recorded = exec(
         &tx,
         "UPDATE webhook_deliveries SET status = $4, response_code = $5, response_body = $6, duration_ms = $7, \
-         error_type = $8, error_message = $9, delivered_at = now(), claimed_at = NULL, updated_at = now() \
+         error_type = $8, error_message = $9, delivered_at = now(), claimed_at = NULL, next_attempt_at = NULL, \
+         updated_at = now() \
          WHERE store_id = $1 AND id = $2 AND attempts = $3 AND claimed_at IS NOT NULL AND status IN ('pending', 'retrying')",
         args![id, attempt, status, result.code, result.body, duration, kind, message],
     )
@@ -860,24 +914,34 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
     if recorded == 0 {
         return Ok(());
     }
-    // Test events do not count toward disabling an endpoint.
-    if let Some(owner) = owner.filter(|_| current.event_name != TEST_EVENT) {
-        let failures: i32 = get(&owner, "consecutive_failures")?;
-        let next = match status {
-            "succeeded" => 0,
-            "failed" => failures + 1,
-            _ => failures,
-        };
-        if next != failures {
-            exec(&tx, "UPDATE webhook_endpoints SET consecutive_failures = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![endpoint, next]).await?;
-        }
-        if next >= DISABLE_AFTER {
-            turn_off(&mut tx, endpoint, Some("too many failed deliveries".into())).await?;
-        }
-    }
-    sql::commit(tx).await?;
     if status == "retrying" {
-        return Err(later("the webhook delivery failed"));
+        retry::schedule(&mut tx, DELIVERIES, DELIVER, id, retry::backoff(attempt)).await?;
+    }
+    tally(&mut tx, endpoint, &current.event_name, status).await?;
+    sql::commit(tx).await
+}
+
+/// Count a finished delivery toward disabling its endpoint.
+async fn tally(tx: &mut Tx, endpoint: Uuid, event: &str, status: &str) -> Res<()> {
+    if event == TEST_EVENT || status == "retrying" {
+        return Ok(());
+    }
+    let Some(owner) = one(
+        tx,
+        "SELECT consecutive_failures FROM webhook_endpoints WHERE store_id = $1 AND id = $2 AND status = 'active' AND deleted_at IS NULL",
+        args![endpoint],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let failures: i32 = get(&owner, "consecutive_failures")?;
+    let next = if status == "succeeded" { 0 } else { failures + 1 };
+    if next != failures {
+        exec(tx, "UPDATE webhook_endpoints SET consecutive_failures = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![endpoint, next]).await?;
+    }
+    if next >= DISABLE_AFTER {
+        turn_off(tx, endpoint, Some("too many failed deliveries".into())).await?;
     }
     Ok(())
 }

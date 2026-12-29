@@ -197,3 +197,35 @@ async fn webhook_routes_check_event_permissions() {
     let moved = json!({"url": "https://1.0.0.1/elsewhere"});
     assert_eq!(s.send(&writer, "PATCH", &format!("/{id}"), None, moved).await.0, 403);
 }
+
+#[tokio::test]
+async fn rotating_a_secret_needs_event_permissions() {
+    let s = shop().await;
+    let (id, _) = s.create("https://1.1.1.1/hook").await;
+    let writer = s.key(&["write_webhooks"]).await;
+    let path = format!("/{id}/rotate_secret");
+    assert_eq!(s.send(&writer, "POST", &path, None, Value::Null).await.0, 403);
+    let reader = s.key(&["write_webhooks", "read_orders"]).await;
+    assert_eq!(s.send(&reader, "POST", &path, None, Value::Null).await.0, 200);
+}
+
+#[tokio::test]
+async fn unchanged_urls_skip_the_dns_check() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let s = shop().await;
+    let (id, _) = s.create("https://1.1.1.1/hook").await;
+    let stored = "https://receiver.invalid/hook";
+    let tx = s.state.db.begin(&TenantContext::new(s.store_id, "test")).await.unwrap();
+    let statement = match tx.dialect() {
+        ecom_db::Dialect::Postgres => Statement::from_sql_and_values(DatabaseBackend::Postgres, "UPDATE webhook_endpoints SET url = $2 WHERE store_id = $1::uuid", [s.store_id.to_string().into(), stored.into()]),
+        ecom_db::Dialect::Sqlite => Statement::from_sql_and_values(DatabaseBackend::Sqlite, "UPDATE webhook_endpoints SET url = ?2 WHERE store_id = ?1", [s.store_id.as_bytes().to_vec().into(), stored.into()]),
+    };
+    tx.conn().execute_raw(statement).await.unwrap();
+    tx.commit().await.unwrap();
+    let saved = s.ok("PATCH", &format!("/{id}"), json!({"name": "Renamed", "url": "https://Receiver.invalid/hook"})).await;
+    assert_eq!((saved["name"].as_str(), saved["url"].as_str()), (Some("Renamed"), Some(stored)));
+    // A changed URL is still resolved; resolvers differ in how they answer unknown hosts.
+    let (status, out) = s.call("PATCH", &format!("/{id}"), json!({"url": "https://other.invalid/hook"})).await;
+    assert_eq!(status, 422, "{out}");
+    assert!(matches!(out["error"]["code"].as_str(), Some("invalid_webhook_url" | "blocked_address")), "{out}");
+}

@@ -16,7 +16,12 @@ use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::retry;
 use crate::sql::{self, Res, args, exec, get, one};
+
+pub const RETRY: &str = "email.retry";
+const TABLE: &str = "email_deliveries";
+const MAX_ATTEMPTS: i32 = 8;
 
 pub const PROVIDER: &str = "ecom.email:smtp";
 const DEFAULT_SENDER: &str = "no-reply@localhost";
@@ -38,11 +43,11 @@ pub const TEMPLATES: &[Template] = &[
         body: "<h1>Thanks for your order</h1><p>We received order {{ order.number }}.</p>\
                <ul>{% for line in order.lines %}<li>{{ line.quantity }} × {{ line.name }} — {{ line.amount }}</li>{% endfor %}</ul>\
                <p>Items: {{ order.item_total }}<br>Delivery: {{ order.delivery_total }}<br>Discounts: {{ order.discount_total }}<br>\
-               Tax: {{ order.additional_tax_total }}<br><strong>Total: {{ order.total }} {{ order.currency }}</strong></p>",
+               {% if order.fee_total %}Fees: {{ order.fee_total }}<br>{% endif %}Tax: {{ order.additional_tax_total }}<br><strong>Total: {{ order.total }} {{ order.currency }}</strong></p>",
         text: "Thanks for your order.\nWe received order {{ order.number }}.\n\n\
                {% for line in order.lines %}{{ line.quantity }} x {{ line.name }} - {{ line.amount }}\n{% endfor %}\n\
                Items: {{ order.item_total }}\nDelivery: {{ order.delivery_total }}\nDiscounts: {{ order.discount_total }}\n\
-               Tax: {{ order.additional_tax_total }}\nTotal: {{ order.total }} {{ order.currency }}\n",
+               {% if order.fee_total %}Fees: {{ order.fee_total }}\n{% endif %}Tax: {{ order.additional_tax_total }}\nTotal: {{ order.total }} {{ order.currency }}\n",
     },
     Template {
         key: "order.cancel",
@@ -147,6 +152,8 @@ fn money(raw: &str, currency: &str) -> Res<String> {
 
 fn order_json(o: &OrderEmail) -> Res<Value> {
     let m = |raw: &str| money(raw, &o.currency);
+    let fees = Decimal::from_str(&o.fee_total).map_err(sql::internal)?;
+    let fees = if fees.is_zero() { None } else { Some(m(&o.fee_total)?) };
     let lines = o
         .lines
         .iter()
@@ -158,6 +165,7 @@ fn order_json(o: &OrderEmail) -> Res<Value> {
         "item_total": m(&o.item_total)?,
         "delivery_total": m(&o.delivery_total)?,
         "discount_total": m(&o.discount_total)?,
+        "fee_total": fees,
         "additional_tax_total": m(&o.additional_tax_total)?,
         "total": m(&o.total)?,
         "lines": lines,
@@ -247,6 +255,47 @@ impl EmailPort for Email {
     }
 
     async fn send(&self, tenant: &TenantContext, req: EmailRequest) -> Res<EmailOutcome> {
+        self.deliver(tenant, req, None).await
+    }
+
+    async fn dispatch(&self, tenant: &TenantContext, event: Uuid, name: &str, payload: &Value) -> Res<()> {
+        self.dispatch_event(tenant, event, name, payload).await
+    }
+
+    async fn retry(&self, tenant: &TenantContext, delivery: Uuid, schedule: Option<i32>) -> Res<()> {
+        self.run_retry(tenant, delivery, schedule).await
+    }
+}
+
+impl Email {
+    /// Send the email of an outbox event and schedule retries for it.
+    async fn dispatch_event(&self, tenant: &TenantContext, event: Uuid, name: &str, payload: &Value) -> Res<()> {
+        let Some(req) = for_event(event, name, payload)? else { return Ok(()) };
+        let context = json!({"event_id": event, "name": name, "payload": payload});
+        match self.deliver(tenant, req, Some((context, None))).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == "email_failed" || err.code == "email_in_progress" || err.code == "invalid_template" => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Run a scheduled retry.
+    async fn run_retry(&self, tenant: &TenantContext, id: Uuid, schedule: Option<i32>) -> Res<()> {
+        let tx = self.db.begin_read(tenant).await.map_err(sql::internal)?;
+        let row = one(&tx, "SELECT retry::text AS retry FROM email_deliveries WHERE store_id = $1 AND id = $2 AND retry IS NOT NULL", args![id]).await?;
+        let context = row.map(|r| sql::json(&r, "retry")).transpose()?;
+        sql::commit(tx).await?;
+        let Some(context) = context else { return Ok(()) };
+        let event = context["event_id"].as_str().and_then(|e| e.parse().ok()).ok_or_else(|| sql::internal("email retry has no event"))?;
+        let Some(req) = for_event(event, context["name"].as_str().unwrap_or_default(), &context["payload"])? else { return Ok(()) };
+        match self.deliver(tenant, req, Some((context, schedule))).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == "email_failed" || err.code == "email_in_progress" || err.code == "invalid_template" => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn deliver(&self, tenant: &TenantContext, req: EmailRequest, managed: Option<(Value, Option<i32>)>) -> Res<EmailOutcome> {
         let template = TEMPLATES
             .iter()
             .find(|t| t.key == req.key)
@@ -288,7 +337,7 @@ impl EmailPort for Email {
         }
         let locale = req.locale.or(subject.locale).filter(|l| !l.is_empty()).unwrap_or(store_locale);
 
-        let tx = sql::write(&self.db, tenant, "email_deliveries").await?;
+        let mut tx = sql::write(&self.db, tenant, TABLE).await?;
         let fresh = Uuid::now_v7();
         let (status, attempts) = if skip.is_some() { ("skipped", 0) } else { ("sending", 1) };
         let inserted = exec(
@@ -313,11 +362,20 @@ impl EmailPort for Email {
         )
         .await?;
         let claim = if inserted == 1 {
+            if let (Some((context, _)), None) = (&managed, skip) {
+                exec(
+                    &tx,
+                    "UPDATE email_deliveries SET retry = $3, next_attempt_at = $4 WHERE store_id = $1 AND id = $2",
+                    args![fresh, context, sql::unix_now() + LEASE_SECONDS],
+                )
+                .await?;
+            }
             Claim::Mine(fresh, attempts)
         } else {
             let row = one(
                 &tx,
-                "SELECT id, status, attempts FROM email_deliveries WHERE store_id = $1 AND dedupe_key = $2 FOR UPDATE",
+                "SELECT id, status, attempts, schedule, CASE WHEN next_attempt_at IS NULL THEN 0 ELSE 1 END AS due \
+                 FROM email_deliveries WHERE store_id = $1 AND dedupe_key = $2 FOR UPDATE",
                 args![&dedupe],
             )
             .await?
@@ -325,6 +383,28 @@ impl EmailPort for Email {
             let id = sql::id(&tx, &row, "id")?;
             let current: String = get(&row, "status")?;
             let tried: i32 = get(&row, "attempts")?;
+            if let Some((_, schedule)) = &managed {
+                let stale = schedule.is_some_and(|n| get::<i32>(&row, "schedule").ok() != Some(n));
+                // A replayed event leaves an existing delivery to its own schedule.
+                if stale || schedule.is_none() || get::<i32>(&row, "due")? == 0 {
+                    return Ok(EmailOutcome::AlreadySent);
+                }
+                if tried >= MAX_ATTEMPTS && current != "sent" && current != "skipped" {
+                    let ended = exec(
+                        &tx,
+                        "UPDATE email_deliveries SET status = 'failed', next_attempt_at = NULL, retry = NULL, \
+                         error_message = COALESCE(error_message, 'the last attempt did not finish'), updated_at = now() \
+                         WHERE store_id = $1 AND id = $2 AND (status = 'failed' OR updated_at < $3)",
+                        args![id, sql::unix_now() - LEASE_SECONDS],
+                    )
+                    .await?;
+                    if ended == 0 {
+                        retry::schedule(&mut tx, TABLE, RETRY, id, LEASE_SECONDS).await?;
+                    }
+                    sql::commit(tx).await?;
+                    return Ok(EmailOutcome::AlreadySent);
+                }
+            }
             match current.as_str() {
                 "sent" | "skipped" => Claim::Done,
                 _ => {
@@ -337,7 +417,18 @@ impl EmailPort for Email {
                     )
                     .await?;
                     if taken == 0 {
+                        if managed.is_some() {
+                            retry::schedule(&mut tx, TABLE, RETRY, id, LEASE_SECONDS).await?;
+                            sql::commit(tx).await?;
+                        }
                         return Err(WorkflowError::new("email_in_progress", "this email is being sent"));
+                    }
+                    if managed.is_some() {
+                        if skip.is_some() {
+                            exec(&tx, "UPDATE email_deliveries SET next_attempt_at = NULL, retry = NULL WHERE store_id = $1 AND id = $2", args![id]).await?;
+                        } else {
+                            exec(&tx, "UPDATE email_deliveries SET next_attempt_at = $3 WHERE store_id = $1 AND id = $2", args![id, sql::unix_now() + LEASE_SECONDS]).await?;
+                        }
                     }
                     Claim::Mine(id, next)
                 }
@@ -402,13 +493,14 @@ impl EmailPort for Email {
             }
         };
 
-        let tx = sql::write(&self.db, tenant, "email_deliveries").await?;
+        let mut tx = sql::write(&self.db, tenant, TABLE).await?;
         // Only the claim that sent may record its outcome.
-        match &outcome {
+        let recorded = match &outcome {
             Ok(message_id) => {
                 exec(
                     &tx,
-                    "UPDATE email_deliveries SET status = 'sent', message_id = $4, sent_at = now(), updated_at = now() \
+                    "UPDATE email_deliveries SET status = 'sent', message_id = $4, sent_at = now(), updated_at = now(), \
+                     next_attempt_at = NULL, retry = NULL \
                      WHERE store_id = $1 AND id = $2 AND attempts = $3 AND status = 'sending'",
                     args![id, attempt, message_id],
                 )
@@ -424,9 +516,40 @@ impl EmailPort for Email {
                 .await?
             }
         };
+        if managed.is_some() && recorded == 1 && outcome.is_err() {
+            if attempt < MAX_ATTEMPTS {
+                retry::schedule(&mut tx, TABLE, RETRY, id, retry::backoff(attempt)).await?;
+            } else {
+                exec(&tx, "UPDATE email_deliveries SET next_attempt_at = NULL, retry = NULL WHERE store_id = $1 AND id = $2", args![id]).await?;
+            }
+        }
         sql::commit(tx).await?;
         outcome.map(|message_id| EmailOutcome::Sent { message_id })
     }
+}
+
+/// Requeue managed emails whose job was lost, and fail abandoned direct sends.
+pub(crate) async fn recover(db: &Db, tenant: &TenantContext, late: i64) -> Res<()> {
+    let mut tx = sql::write(db, tenant, TABLE).await?;
+    let rows = sql::all(
+        &tx,
+        "SELECT id FROM email_deliveries WHERE store_id = $1 AND status IN ('sending', 'failed') \
+         AND next_attempt_at < $2 ORDER BY id LIMIT 500 FOR UPDATE",
+        args![late],
+    )
+    .await?;
+    for row in rows {
+        let id = sql::id(&tx, &row, "id")?;
+        retry::schedule(&mut tx, TABLE, RETRY, id, 0).await?;
+    }
+    exec(
+        &tx,
+        "UPDATE email_deliveries SET status = 'failed', error_message = 'the send did not finish', updated_at = now() \
+         WHERE store_id = $1 AND status = 'sending' AND next_attempt_at IS NULL AND updated_at < $2",
+        args![late],
+    )
+    .await?;
+    sql::commit(tx).await
 }
 
 /// The email an outbox event sends, if any.
@@ -480,6 +603,7 @@ mod tests {
             item_total: "1200.00".into(),
             delivery_total: "0.00".into(),
             discount_total: "0.00".into(),
+            fee_total: "0.00".into(),
             additional_tax_total: "0.00".into(),
             total: "1200.00".into(),
             lines: vec![ecom_kernel::ports::dto::LineBody {
@@ -509,7 +633,11 @@ mod tests {
         let confirm = render(&TEMPLATES[0], &ctx).unwrap();
         assert!(confirm.html.contains("&lt;b&gt;Mug"));
         assert!(confirm.text.contains("Total: 1200 JPY"), "{}", confirm.text);
+        assert!(!confirm.text.contains("Fees"));
         assert_eq!(money("12.5", "USD").unwrap(), "12.50");
+        let charged = OrderEmail { fee_total: "150.00".into(), total: "1350.00".into(), ..order };
+        let mail = render(&TEMPLATES[0], &json!({"store": {"name": "S"}, "order": order_json(&charged).unwrap()})).unwrap();
+        assert!(mail.text.contains("Fees: 150\n") && mail.html.contains("Fees: 150<br>"), "{}", mail.text);
     }
 
     #[test]

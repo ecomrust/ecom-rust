@@ -228,15 +228,17 @@ impl Jobs {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }));
-        let worker = runner.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                if let Err(err) = backend::work(worker.clone()).await {
-                    eprintln!("job worker stopped: {err}");
+        for queue in backend::QUEUES {
+            let worker = runner.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    if let Err(err) = backend::work(worker.clone(), queue).await {
+                        eprintln!("job worker for {queue} stopped: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }));
+            }));
+        }
         tasks.push(tokio::spawn(async move {
             loop {
                 match runner.relay().await {

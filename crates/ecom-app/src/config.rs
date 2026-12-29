@@ -321,6 +321,9 @@ pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfi
         }
     }
     let smtp = match &config.mail.smtp {
+        Some(_) if !development && config.mail.from.is_none() => {
+            return Err(figment::Error::from("invalid configuration at mail.from: required with mail.smtp in production"));
+        }
         Some(smtp) => {
             let host = smtp.host.trim().to_ascii_lowercase();
             let tls = smtp.tls.trim().to_ascii_lowercase();
@@ -363,8 +366,18 @@ pub struct WebhooksConfig {
     #[serde(default, deserialize_with = "string_list")]
     pub allowed_internal_hosts: Vec<String>,
     /// How long one delivery may take, such as `30s`.
-    #[serde(default = "webhook_timeout")]
+    #[serde(default = "webhook_timeout", deserialize_with = "duration_text")]
     pub timeout: String,
+}
+
+/// Accepts `30s`, `500ms`, or a whole number of seconds.
+fn duration_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(raw) => Ok(raw),
+        serde_json::Value::Number(n) if n.is_u64() => Ok(format!("{n}s")),
+        _ => Err(D::Error::custom("expected a duration")),
+    }
 }
 
 fn webhook_timeout() -> String {
@@ -575,6 +588,9 @@ mod tests {
         config.mode = "production".into();
         assert!(host_config(&config).is_err());
         config.plugins.dev_http_overrides.clear();
+        let missing = host_config(&config).unwrap_err().to_string();
+        assert!(missing.contains("mail.from"), "{missing}");
+        config.mail.from = Some("shop@example.com".into());
         assert!(!host_config(&config).unwrap().development);
         config.mail.smtp.as_mut().unwrap().tls = "none".into();
         assert!(host_config(&config).is_err());
@@ -595,6 +611,10 @@ mod tests {
         config.mode = "production".into();
         assert!(webhook_policy(&config).is_err());
         config.webhooks.allowed_internal_hosts.clear();
+        for value in [serde_json::json!(45), serde_json::json!("45")] {
+            let numbered = extract(Figment::from(Serialized::default("webhooks.timeout", value)));
+            assert_eq!(webhook_policy(&numbered).unwrap().timeout.as_secs(), 45);
+        }
         config.webhooks.timeout = "0s".into();
         assert!(webhook_policy(&config).is_err());
     }

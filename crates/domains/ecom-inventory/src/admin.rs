@@ -189,6 +189,20 @@ fn location(tx: &Tx, row: &QueryResult) -> Result<Location> {
     })
 }
 
+/// Location names, including deleted locations, for records that still refer to them.
+pub async fn location_names(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let mut q = Query::new("");
+        let list = q.ids(chunk);
+        let sql = format!("SELECT id, name FROM stock_locations WHERE store_id = $1 AND id IN ({list})");
+        for row in all(tx, &sql, q.args).await? {
+            out.insert(uid(tx, &row, "id")?, get(&row, "name")?);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) async fn locations_of(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, LocationInfo>> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(500) {

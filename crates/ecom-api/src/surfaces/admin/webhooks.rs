@@ -91,15 +91,23 @@ fn status_filter(params: &Params) -> Result<Option<&str>, ApiError> {
 async fn checked<T: DeserializeOwned>(
     state: &AppState,
     req: Request,
+    existing: Option<Uuid>,
     url: impl Fn(&T) -> Option<&str>,
 ) -> Result<(Tx, T, Option<webhooks::CheckedUrl>), ApiError> {
     let ctx = admin_tenant(&req)?;
     let claim = req.extensions().get::<crate::idempotency::IdempotencyClaim>().map(|c| c.id);
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024).await.map_err(|_| ApiError::validation())?;
     let body: T = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
-    let checked = match url(&body) {
-        Some(raw) => Some(webhooks::check_url(&state.kernel.ports.webhooks, raw).await.map_err(ApiError::from_workflow)?),
-        None => None,
+    let runtime = &state.kernel.ports.webhooks;
+    let checked = match (url(&body), existing) {
+        (Some(raw), Some(id)) => {
+            let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+            let stored = webhooks::get_endpoint(&tx, id).await;
+            let stored = done(tx, stored).await?;
+            Some(webhooks::recheck_url(runtime, raw, &stored.url).await.map_err(ApiError::from_workflow)?)
+        }
+        (Some(raw), None) => Some(webhooks::check_url(runtime, raw).await.map_err(ApiError::from_workflow)?),
+        (None, _) => None,
     };
     let tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
     if let Some(claim) = claim {
@@ -126,7 +134,7 @@ pub async fn webhook_endpoints_index(State(state): State<AppState>, req: Request
 #[utoipa::path(post, path = "/api/v1/admin/webhook_endpoints", request_body = WebhookEndpointBody, responses((status = 201, description = "Webhook endpoint created with its secret")), tag = "admin")]
 pub async fn webhook_endpoints_create(State(state): State<AppState>, req: Request) -> Result<(StatusCode, Json<Value>), ApiError> {
     let perms = permissions(&req)?;
-    let (mut tx, body, url) = checked::<WebhookEndpointBody>(&state, req, |b| b.url.as_deref()).await?;
+    let (mut tx, body, url) = checked::<WebhookEndpointBody>(&state, req, None, |b| b.url.as_deref()).await?;
     let url = url.ok_or_else(|| ApiError::validation().with_field("url", "is required"))?;
     let input = NewEndpoint {
         name: body.name.flatten(),
@@ -149,7 +157,7 @@ pub async fn webhook_endpoints_show(State(state): State<AppState>, Path(id): Pat
 #[utoipa::path(patch, path = "/api/v1/admin/webhook_endpoints/{id}", request_body = WebhookEndpointBody, responses((status = 200, description = "Webhook endpoint updated")), tag = "admin")]
 pub async fn webhook_endpoints_update(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Reply {
     let perms = permissions(&req)?;
-    let (mut tx, body, url) = checked::<WebhookEndpointBody>(&state, req, |b| b.url.as_deref()).await?;
+    let (mut tx, body, url) = checked::<WebhookEndpointBody>(&state, req, Some(id), |b| b.url.as_deref()).await?;
     if body.active.is_some() {
         return Err(ApiError::validation().with_field("active", "use enable or disable"));
     }
@@ -183,8 +191,9 @@ pub async fn webhook_endpoints_disable(State(state): State<AppState>, Path(id): 
 
 #[utoipa::path(post, path = "/api/v1/admin/webhook_endpoints/{id}/rotate_secret", responses((status = 200, description = "Webhook endpoint with its new secret")), tag = "admin")]
 pub async fn webhook_endpoints_rotate_secret(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Reply {
+    let perms = permissions(&req)?;
     let mut tx = write(&state, req).await?;
-    let rotated = webhooks::rotate_secret(&mut tx, &state.kernel.ports.webhooks, id).await;
+    let rotated = webhooks::rotate_secret(&mut tx, &state.kernel.ports.webhooks, &perms, id).await;
     let (endpoint, secret) = done(tx, rotated).await?;
     Ok(Json(with_secret(&endpoint, secret)))
 }

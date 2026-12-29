@@ -335,3 +335,15 @@ async fn store_order_includes_shipping_address() {
     let admin = shop.ok("GET", &format!("/orders/{order}"), None).await;
     assert!(admin.get("fulfillments").is_none());
 }
+
+#[tokio::test]
+async fn deleted_locations_keep_their_name_on_fulfillments() {
+    let shop = Shop::new().await;
+    let (order, _, _) = shop.order().await;
+    let base = format!("/orders/{order}/fulfillments");
+    let before = shop.ok("GET", &base, None).await["data"][0]["stock_location_name"].clone();
+    assert!(before.is_string());
+    shop.exec("UPDATE stock_locations SET deleted_at = created_at WHERE store_id = ?1").await;
+    let after = shop.ok("GET", &base, None).await;
+    assert_eq!(after["data"][0]["stock_location_name"], before);
+}

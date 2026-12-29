@@ -563,6 +563,7 @@ pub mod dto {
         pub item_total: String,
         pub delivery_total: String,
         pub discount_total: String,
+        pub fee_total: String,
         pub additional_tax_total: String,
         pub total: String,
         pub lines: Vec<LineBody>,
@@ -938,12 +939,12 @@ pub trait OrderPort: Send + Sync {
         let _ = (tx, ports, id);
         Err(missing("OrderPort"))
     }
-    /// Recompute the order's fulfillment status.
     /// The placed order's email content, or `None` when it is gone.
     async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<OrderEmail>, WorkflowError> {
         let _ = (tx, id);
         Err(missing("OrderPort"))
     }
+    /// Recompute the order's fulfillment status.
     async fn refresh_status(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, ports, id);
         Ok(())
@@ -1132,12 +1133,12 @@ pub trait FulfillmentPort: Send + Sync {
         let _ = (tx, order, fulfillment, totals);
         Ok(())
     }
-    /// The order's fulfillment statuses and whether a live item is backordered.
     /// The fulfillment's email content, or `None` when it is gone.
     async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<FulfillmentEmail>, WorkflowError> {
         let _ = (tx, id);
         Err(missing("FulfillmentPort"))
     }
+    /// The order's fulfillment statuses and whether a live item is backordered.
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<dto::FulfillmentSummary, WorkflowError> {
         let _ = (tx, order);
         Ok(dto::FulfillmentSummary::default())
@@ -1244,6 +1245,16 @@ pub trait EmailPort: Send + Sync {
     /// Render and deliver one email outside any transaction, once per `dedupe_key`.
     async fn send(&self, tenant: &TenantContext, req: EmailRequest) -> Result<EmailOutcome, WorkflowError> {
         let _ = (tenant, req);
+        Err(missing("EmailPort"))
+    }
+    /// Send an outbox event's email and keep retrying it until it is sent or given up.
+    async fn dispatch(&self, tenant: &TenantContext, event: Uuid, name: &str, payload: &serde_json::Value) -> Result<(), WorkflowError> {
+        let _ = (tenant, event, name, payload);
+        Err(missing("EmailPort"))
+    }
+    /// Run a scheduled retry of a dispatched email.
+    async fn retry(&self, tenant: &TenantContext, delivery: Uuid, schedule: Option<i32>) -> Result<(), WorkflowError> {
+        let _ = (tenant, delivery, schedule);
         Err(missing("EmailPort"))
     }
     /// The sender used when a store has none.

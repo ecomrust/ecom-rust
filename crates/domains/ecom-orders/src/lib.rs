@@ -1004,7 +1004,7 @@ impl OrderPort for Orders {
             return Ok(None);
         };
         let dialect = tx.dialect();
-        let sql = "SELECT customer_id, locale FROM orders WHERE store_id = $1 AND id = $2";
+        let sql = "SELECT customer_id, locale, fee_total FROM orders WHERE store_id = $1 AND id = $2";
         let row = tx
             .conn()
             .query_one_raw(ids_statement(dialect, sql, &[tx.store_id(), id]))
@@ -1014,6 +1014,7 @@ impl OrderPort for Orders {
         Ok(Some(ecom_kernel::ports::dto::OrderEmail {
             customer_id: opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?,
             locale: row.try_get("", "locale").map_err(db_err)?,
+            fee_total: money_text(dialect, &row, "fee_total")?,
             lines: order_lines(tx, id).await?,
             number: body.number,
             email: body.email,

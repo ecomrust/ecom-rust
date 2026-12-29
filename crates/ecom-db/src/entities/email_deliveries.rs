@@ -20,6 +20,9 @@ pub struct Model {
     pub attempts: i32,
     pub error_message: Option<String>,
     pub sent_at: Option<String>,
+    pub next_attempt_at: Option<String>,
+    pub schedule: i32,
+    pub retry: Option<Json>,
     pub created_at: String,
     pub updated_at: String,
 }

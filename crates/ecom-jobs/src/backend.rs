@@ -49,20 +49,34 @@ pub async fn wire_primary(url: &str) -> Result<(), DbError> {
     setup(url).await
 }
 
-const QUEUE: &str = "default";
+/// Each queue has its own workers, so slow work on one cannot hold up the others.
+pub const QUEUES: [&str; 3] = ["default", "mail", "webhooks"];
+
+/// The queue a job or subscriber runs on.
+pub fn queue_of(name: &str) -> &'static str {
+    match name {
+        "webhooks.deliver" | "webhooks.fan_out" => "webhooks",
+        "orders.send_email" | "email.dispatch" | "email.retry" => "mail",
+        _ => "default",
+    }
+}
+
+fn concurrency(queue: &str) -> usize {
+    if queue == "mail" { 5 } else { 10 }
+}
 
 // One job per fetch keeps apalis heartbeats and result writes running while workers are busy.
-fn postgres_storage(pool: &Pool) -> PostgresStorage<JobEnvelope> {
+fn postgres_storage(pool: &Pool, queue: &str) -> PostgresStorage<JobEnvelope> {
     PostgresStorage::new(pool.conn().get_postgres_connection_pool()).with_config(
         apalis_postgres::Config::default()
-            .queue(QUEUE)
+            .queue(queue)
             .batch_size(1),
     )
 }
 
-fn sqlite_storage(pool: &Pool) -> SqliteStorage<JobEnvelope> {
+fn sqlite_storage(pool: &Pool, queue: &str) -> SqliteStorage<JobEnvelope> {
     SqliteStorage::new(pool.conn().get_sqlite_connection_pool())
-        .with_config(apalis_sqlite::Config::default().queue(QUEUE).batch_size(1))
+        .with_config(apalis_sqlite::Config::default().queue(queue).batch_size(1))
 }
 
 pub(crate) async fn require_tables(pool: &Pool) -> Result<(), DbError> {
@@ -84,6 +98,7 @@ pub(crate) async fn require_tables(pool: &Pool) -> Result<(), DbError> {
 pub(crate) async fn push(pool: &Pool, job: JobEnvelope, delay: Duration) -> Result<(), DbError> {
     let d = pool.dialect();
     let key = job.key.clone();
+    let queue = queue_of(job.subscriber.as_deref().unwrap_or(&job.name));
     let seen = sql::one(
         pool.conn(),
         stmt(
@@ -104,11 +119,11 @@ pub(crate) async fn push(pool: &Pool, job: JobEnvelope, delay: Duration) -> Resu
         .run_after(delay)
         .build();
     let pushed = match d {
-        Dialect::Postgres => postgres_storage(pool)
+        Dialect::Postgres => postgres_storage(pool, queue)
             .push_task(task)
             .await
             .map_err(|e| e.to_string()),
-        Dialect::Sqlite => sqlite_storage(pool)
+        Dialect::Sqlite => sqlite_storage(pool, queue)
             .push_task(task)
             .await
             .map_err(|e| e.to_string()),
@@ -120,7 +135,7 @@ pub(crate) async fn push(pool: &Pool, job: JobEnvelope, delay: Duration) -> Resu
                 d,
                 "SELECT 1 AS ok FROM apalis.jobs WHERE job_type = $1 AND idempotency_key = $2",
                 "SELECT 1 AS ok FROM Jobs WHERE job_type = ? AND idempotency_key = ?",
-                vec![text(QUEUE), text(&key)],
+                vec![text(queue), text(&key)],
             ),
         )
         .await?;
@@ -144,15 +159,15 @@ pub(crate) async fn push(pool: &Pool, job: JobEnvelope, delay: Duration) -> Resu
 }
 
 /// Run one apalis worker until it stops.
-pub(crate) async fn work(runner: Arc<Runner>) -> Result<(), DbError> {
+pub(crate) async fn work(runner: Arc<Runner>, queue: &'static str) -> Result<(), DbError> {
     let pool = runner.pool().clone();
     let name = format!("ecom-jobs-{}", uuid::Uuid::now_v7());
     let poll = Duration::from_secs(1);
     match pool.dialect() {
         Dialect::Postgres => {
             WorkerBuilder::new(name)
-                .backend(postgres_storage(&pool).poll_with_interval(poll))
-                .concurrency(10)
+                .backend(postgres_storage(&pool, queue).poll_with_interval(poll))
+                .concurrency(concurrency(queue))
                 .data(runner)
                 .build(execute)
                 .run()
@@ -160,8 +175,8 @@ pub(crate) async fn work(runner: Arc<Runner>) -> Result<(), DbError> {
         }
         Dialect::Sqlite => {
             WorkerBuilder::new(name)
-                .backend(sqlite_storage(&pool).poll_with_interval(poll))
-                .concurrency(10)
+                .backend(sqlite_storage(&pool, queue).poll_with_interval(poll))
+                .concurrency(concurrency(queue))
                 .data(runner)
                 .build(execute)
                 .run()
