@@ -1,5 +1,7 @@
 use rust_decimal::Decimal;
+use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
@@ -11,6 +13,7 @@ pub enum MoneyError {
     TooManyDecimals,
     Overflow,
     InvalidAmount,
+    CurrencyMismatch,
 }
 
 impl fmt::Display for MoneyError {
@@ -20,6 +23,7 @@ impl fmt::Display for MoneyError {
             Self::TooManyDecimals => "too_many_decimals",
             Self::Overflow => "money_overflow",
             Self::InvalidAmount => "invalid_amount",
+            Self::CurrencyMismatch => "currency_mismatch",
         })
     }
 }
@@ -101,6 +105,180 @@ impl Money {
             currency,
         }
     }
+
+    /// Canonical decimal string at the currency exponent, then [`Money::new`].
+    pub fn parse(amount: &str, currency: CurrencyCode) -> Result<Self, MoneyError> {
+        let amount = parse_canonical(amount)?;
+        if amount.scale() > currency.exponent() {
+            return Err(MoneyError::TooManyDecimals);
+        }
+        Self::new(amount, currency)
+    }
+
+    pub fn checked_add(self, rhs: Money) -> Result<Money, MoneyError> {
+        self.same_currency(rhs)?;
+        Self::new(
+            self.amount
+                .checked_add(rhs.amount)
+                .ok_or(MoneyError::Overflow)?,
+            self.currency,
+        )
+    }
+
+    pub fn checked_sub(self, rhs: Money) -> Result<Money, MoneyError> {
+        self.same_currency(rhs)?;
+        Self::new(
+            self.amount
+                .checked_sub(rhs.amount)
+                .ok_or(MoneyError::Overflow)?,
+            self.currency,
+        )
+    }
+
+    /// Multiply by a rate. Callers round with [`Money::round`].
+    pub fn mul_decimal(self, factor: Decimal) -> Result<Money, MoneyError> {
+        let amount = self
+            .amount
+            .checked_mul(factor)
+            .ok_or(MoneyError::Overflow)?;
+        // Intermediate products may exceed storage scale; bound the absolute range only.
+        let max = Decimal::from_str(MAX_ABS).expect("max");
+        if amount.abs() > max {
+            return Err(MoneyError::Overflow);
+        }
+        Ok(Self {
+            amount,
+            currency: self.currency,
+        })
+    }
+
+    /// Half-up (away from zero on ties) at the currency exponent.
+    pub fn round(self) -> Self {
+        let amount = self.amount.round_dp_with_strategy(
+            self.currency.exponent(),
+            RoundingStrategy::MidpointAwayFromZero,
+        );
+        Self {
+            amount,
+            currency: self.currency,
+        }
+    }
+
+    pub fn to_minor_units(self) -> Result<i64, MoneyError> {
+        if self.amount.scale() > self.currency.exponent() {
+            return Err(MoneyError::TooManyDecimals);
+        }
+        let factor = Decimal::from(10i64.pow(self.currency.exponent()));
+        let mut scaled = (self.amount * factor).round();
+        scaled.rescale(0);
+        scaled
+            .to_string()
+            .parse::<i64>()
+            .map_err(|_| MoneyError::Overflow)
+    }
+
+    /// Split without losing minor units. Extra units go to the largest remainders, then by index.
+    pub fn allocate(self, weights: &[Decimal]) -> Result<Vec<Money>, MoneyError> {
+        if weights.is_empty() {
+            return Err(MoneyError::InvalidAmount);
+        }
+        if weights.iter().any(|w| w.is_sign_negative()) {
+            return Err(MoneyError::InvalidAmount);
+        }
+        let total_weight: Decimal = weights.iter().copied().sum();
+        if total_weight.is_zero() {
+            return Err(MoneyError::InvalidAmount);
+        }
+        let n = self.to_minor_units()?;
+        let sign = if n < 0 { -1i64 } else { 1i64 };
+        let abs_n = n.unsigned_abs();
+        let mut shares = Vec::with_capacity(weights.len());
+        let mut remainders = Vec::with_capacity(weights.len());
+        let mut assigned = 0u64;
+        for weight in weights {
+            let raw = Decimal::from(abs_n) * *weight / total_weight;
+            let floor = raw.floor();
+            let share = floor
+                .to_string()
+                .parse::<u64>()
+                .map_err(|_| MoneyError::Overflow)?;
+            assigned = assigned.checked_add(share).ok_or(MoneyError::Overflow)?;
+            shares.push(share);
+            remainders.push(raw - floor);
+        }
+        let mut leftover = abs_n.saturating_sub(assigned);
+        let mut order: Vec<usize> = (0..weights.len()).collect();
+        order.sort_by(|&a, &b| match remainders[b].cmp(&remainders[a]) {
+            Ordering::Equal => a.cmp(&b),
+            other => other,
+        });
+        for idx in order {
+            if leftover == 0 {
+                break;
+            }
+            shares[idx] += 1;
+            leftover -= 1;
+        }
+        let exponent = self.currency.exponent();
+        shares
+            .into_iter()
+            .map(|share| {
+                let units = sign * share as i64;
+                let amount = Decimal::new(units, exponent);
+                Self::new(amount, self.currency)
+            })
+            .collect()
+    }
+
+    fn same_currency(self, rhs: Money) -> Result<(), MoneyError> {
+        if self.currency != rhs.currency {
+            Err(MoneyError::CurrencyMismatch)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Signed total of item minus discounts plus fees plus delivery plus exclusive tax.
+/// Inclusive tax is reported separately and is not added into the total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TotalsFold {
+    pub total: Money,
+    pub included_tax: Money,
+}
+
+pub fn fold_totals(
+    item: Money,
+    delivery: Money,
+    discounts: &[Money],
+    fees: &[Money],
+    exclusive_tax: &[Money],
+    included_tax: Money,
+) -> Result<TotalsFold, MoneyError> {
+    let mut total = item.checked_sub(sum_money(item.currency, discounts)?)?;
+    total = total.checked_add(sum_money(item.currency, fees)?)?;
+    total = total.checked_add(delivery)?;
+    total = total.checked_add(sum_money(item.currency, exclusive_tax)?)?;
+    if included_tax.currency != item.currency {
+        return Err(MoneyError::CurrencyMismatch);
+    }
+    Ok(TotalsFold {
+        total,
+        included_tax,
+    })
+}
+
+fn sum_money(currency: CurrencyCode, rows: &[Money]) -> Result<Money, MoneyError> {
+    let mut total = Money::zero(currency);
+    for row in rows {
+        total = total.checked_add(*row)?;
+    }
+    Ok(total)
+}
+
+/// Canonical decimal text: optional leading minus, digits, optional fractional digits.
+pub fn parse_canonical_amount(raw: &str) -> Result<Decimal, MoneyError> {
+    parse_canonical(raw)
 }
 
 impl Serialize for Money {
@@ -182,7 +360,10 @@ fn format_amount(amount: Decimal, exponent: u32) -> String {
         s.extend(std::iter::repeat_n('0', scale as usize));
     } else if let Some((_, frac)) = s.split_once('.') {
         if (frac.len() as u32) < scale {
-            s.extend(std::iter::repeat_n('0', (scale - frac.len() as u32) as usize));
+            s.extend(std::iter::repeat_n(
+                '0',
+                (scale - frac.len() as u32) as usize,
+            ));
         }
     }
     s

@@ -1,3 +1,4 @@
+use ecom_types::{CurrencyCode, Money};
 use rust_decimal::Decimal;
 use std::sync::OnceLock;
 
@@ -47,6 +48,12 @@ pub const SQLITE_PRAGMAS: &[&str] = &[
     "PRAGMA busy_timeout=5000;",
     "PRAGMA synchronous=NORMAL;",
 ];
+
+/// Bound a stored amount with [`Money`], not decimal scale alone.
+pub fn bound_money_amount(amount: Decimal, currency: &str) -> Result<Money, String> {
+    let currency = CurrencyCode::parse(currency).map_err(|err| err.to_string())?;
+    Money::new(amount, currency).map_err(|err| err.to_string())
+}
 
 /// Entity column type for scaled decimals. Scale 4 is money storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
