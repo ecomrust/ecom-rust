@@ -369,12 +369,10 @@ pub async fn list_fulfillments(
     ports: &Ports,
     order: Uuid,
 ) -> Result<Vec<OrderFulfillment>> {
-    if !has_fulfillments(tx, order).await? {
-        let state = ports.order.lock(tx, order).await?;
-        if state.status == "placed" {
-            ensure(tx, order, true).await?;
-            ports.order.refresh_status(tx, ports, order).await?;
-        }
+    let state = ports.order.lock(tx, order).await?;
+    if state.status == "placed" && !has_fulfillments(tx, order).await? {
+        ensure(tx, order, true).await?;
+        ports.order.refresh_status(tx, ports, order).await?;
     }
     order_fulfillments(tx, order).await
 }

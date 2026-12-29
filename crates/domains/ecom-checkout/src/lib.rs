@@ -1100,6 +1100,20 @@ async fn load_body(
     })
 }
 
+/// The order's shipping address and its id.
+pub async fn order_shipping_address(tx: &Tx, order_id: Uuid) -> Result<Option<(Uuid, AddressInput)>, WorkflowError> {
+    let row = tx
+        .conn()
+        .query_one_raw(sql::query(tx, "SELECT ship_address_id FROM orders WHERE store_id = $1 AND id = $2", vec![order_id.into()]))
+        .await
+        .map_err(db_err)?;
+    let Some(row) = row else { return Ok(None) };
+    let Some(id) = opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)? else {
+        return Ok(None);
+    };
+    Ok(load_address(tx, id).await?.map(|address| (id, address)))
+}
+
 async fn load_address(tx: &Tx, id: Uuid) -> Result<Option<AddressInput>, WorkflowError> {
     let sql = "SELECT first_name, last_name, address1, address2, city, postal_code, country_code, state_code \
                FROM addresses WHERE store_id = $1 AND id = $2";

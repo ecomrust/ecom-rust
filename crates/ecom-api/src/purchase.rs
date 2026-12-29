@@ -67,6 +67,62 @@ fn fulfillment_json(fulfillment: &ecom_kernel::ports::dto::FulfillmentView) -> V
     })
 }
 
+fn address_json(id: Option<uuid::Uuid>, a: &ecom_checkout::AddressInput) -> Value {
+    json!({
+        "id": id,
+        "first_name": a.first_name,
+        "last_name": a.last_name,
+        "address1": a.address1,
+        "address2": a.address2,
+        "city": a.city,
+        "state_code": a.state_code,
+        "postal_code": a.postal_code,
+        "country_code": a.country_code,
+    })
+}
+
+pub fn order_fulfillment_json(f: &ecom_fulfillment::OrderFulfillment) -> Value {
+    let items = f.items.iter().map(|item| {
+        json!({
+            "id": item.id,
+            "line_item_id": item.line_item_id,
+            "variant_id": item.variant_id,
+            "name": item.name,
+            "quantity": item.quantity,
+            "status": item.status,
+        })
+    });
+    let deliveries = f.deliveries.iter().map(|d| {
+        json!({
+            "id": d.id,
+            "tracking_number": d.tracking_number,
+            "carrier": d.carrier,
+            "status": d.status,
+            "delivered_at": d.delivered_at,
+        })
+    });
+    let primary = f.deliveries.first();
+    json!({
+        "id": f.id,
+        "number": f.number,
+        "order_id": f.order_id,
+        "status": f.status,
+        "fulfillment_type": f.fulfillment_type,
+        "stock_location_id": f.stock_location_id,
+        "currency": f.currency,
+        "cost": f.cost,
+        "total": f.total,
+        "delivery_method_name": f.delivery_method_name,
+        "tracking_number": primary.map(|d| &d.tracking_number),
+        "carrier": primary.and_then(|d| d.carrier.as_ref()),
+        "items": items.collect::<Vec<_>>(),
+        "deliveries": deliveries.collect::<Vec<_>>(),
+        "fulfilled_at": f.fulfilled_at,
+        "delivered_at": f.delivered_at,
+        "canceled_at": f.canceled_at,
+    })
+}
+
 /// Commit `tx` and return the cart with its payments, read on that same transaction.
 pub async fn cart_response(
     tx: Tx,
@@ -77,19 +133,7 @@ pub async fn cart_response(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    let address = cart.shipping_address.as_ref().map(|a| {
-        json!({
-            "id": cart.ship_address_id,
-            "first_name": a.first_name,
-            "last_name": a.last_name,
-            "address1": a.address1,
-            "address2": a.address2,
-            "city": a.city,
-            "state_code": a.state_code,
-            "postal_code": a.postal_code,
-            "country_code": a.country_code,
-        })
-    });
+    let address = cart.shipping_address.as_ref().map(|a| address_json(cart.ship_address_id, a));
     Ok(axum::Json(json!({
         "id": cart.id,
         "token": token,
@@ -120,7 +164,8 @@ pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
         "number": order.number,
         "status": order.status,
         "payment_status": order.payment_status,
-        "fulfillment_status": "unfulfilled",
+        // Orders placed before fulfillments were recorded read as unfulfilled.
+        "fulfillment_status": order.fulfillment_status.as_deref().unwrap_or("unfulfilled"),
         "cart_id": order.cart_id,
         "email": order.email,
         "currency": order.currency,
@@ -136,7 +181,7 @@ pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
     })
 }
 
-/// Order detail with its lines. Payments are inlined only where `with_payments` allows it.
+/// Order detail with its lines. Payments, address and fulfillments are inlined only for shoppers.
 pub async fn order_detail(
     tx: Tx,
     order: &ecom_orders::OrderBody,
@@ -152,6 +197,14 @@ pub async fn order_detail(
             .await
             .map_err(ApiError::from_workflow)?;
         body["payments"] = payments.iter().map(payment_json).collect();
+        let address = ecom_checkout::order_shipping_address(&tx, order.id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        body["shipping_address"] = address.map_or(Value::Null, |(id, a)| address_json(Some(id), &a));
+        let fulfillments = ecom_fulfillment::order_fulfillments(&tx, order.id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        body["fulfillments"] = fulfillments.iter().map(order_fulfillment_json).collect();
     }
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(body)
