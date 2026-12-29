@@ -46,7 +46,10 @@ async fn shop() -> Shop {
     .await
     .expect("setup");
     let files = std::env::temp_dir().join(format!("ecom-files-{}", setup.store_id));
-    let state = AppState::commerce(db, keys, files.clone());
+    let mut state = AppState::commerce(db, keys, files.clone());
+    let mut settings = (*state.settings).clone();
+    settings.public_url = "https://shop.example".into();
+    state = state.with_settings(settings);
     Shop {
         _db: test_db,
         app: build_router(state.clone()),
@@ -256,6 +259,10 @@ async fn variant_edit_persists_sku_price_stock_and_options() {
     let shown = shop.ok("GET", &format!("/products/{pid}"), Value::Null).await;
     assert_eq!(shown["variants"][0], swapped);
     assert_eq!(shop.events("variant.updated").await, 3);
+
+    let cleared = shop.ok("PATCH", &path, json!({"sku": ""})).await;
+    assert!(cleared["sku"].is_null());
+    shop.ok("PATCH", &path, json!({"sku": "TEE-2"})).await;
 
     let other = shop.product(json!({"name": "Other"})).await;
     let wrong = format!("/products/{}/variants/{vid}", id(&other));
@@ -601,4 +608,275 @@ async fn product_delete_and_option_removal_race_safely() {
     let dangling = "SELECT 'x' AS v FROM variant_option_values o LEFT JOIN option_values w \
                     ON w.store_id = o.store_id AND w.id = o.option_value_id WHERE o.store_id = $1 AND w.id IS NULL";
     assert!(shop.sql(dangling, &[], Some("v")).await.is_empty());
+}
+
+fn png(size: usize) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(size.max(16), 7);
+    bytes
+}
+
+async fn upload(shop: &Shop, content_type: &str, file: &[u8]) -> (u16, Value) {
+    let mut body = format!(
+        "--b0und\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: {content_type}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(file);
+    body.extend_from_slice(b"\r\n--b0und--\r\n");
+    let (status, _, bytes) = send(
+        &shop.app,
+        "POST",
+        "/api/v1/admin/files",
+        &[
+            ("authorization", &format!("Bearer {}", shop.token)),
+            ("x-ecom-store-id", &shop.store_id.to_string()),
+            ("content-type", "multipart/form-data; boundary=b0und"),
+            ("idempotency-key", "upload-once"),
+        ],
+        body,
+    )
+    .await;
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+impl Shop {
+    async fn media(&self, product: &str, alt: &str) -> Value {
+        let (status, file) = upload(self, "image/png", &png(64)).await;
+        assert_eq!(status, 201, "{file}");
+        self.ok("POST", &format!("/products/{product}/media"), json!({"file_id": id(&file), "alt": alt})).await
+    }
+
+    async fn raw(&self, uri: &str) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+        send(&self.app, "GET", uri, &[], Vec::new()).await
+    }
+}
+
+#[tokio::test]
+async fn uploads_respect_limits_and_public_images_are_served() {
+    let shop = shop().await;
+    let mut big = png(1024 * 1024);
+    big[100..109].copy_from_slice(b"xx--b0und");
+    big.extend_from_slice(b"\r\n");
+    let (status, file) = upload(&shop, "image/png", &big).await;
+    assert_eq!(status, 201, "{file}");
+    let (status, again) = upload(&shop, "image/png", &big).await;
+    assert_eq!(status, 201);
+    assert_ne!(id(&file), id(&again), "uploads skip idempotency");
+
+    let (status, body) = upload(&shop, "image/png", &png(6 * 1024 * 1024)).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (413, Some("request_too_large")));
+    let (status, body) = upload(&shop, "image/png", &png(5 * 1024 * 1024 + 1)).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (413, Some("request_too_large")));
+    let (status, body) = shop.call("POST", "/products", json!({"name": "x", "description": "y".repeat(300 * 1024)})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (413, Some("request_too_large")));
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    assert_eq!(upload(&shop, "image/svg+xml", svg).await.0, 422);
+
+    let product = shop.product(tee()).await;
+    let media = shop.ok("POST", &format!("/products/{}/media", id(&product)), json!({"file_id": id(&file)})).await;
+    let url = media["original_url"].as_str().unwrap().to_string();
+    assert!(url.starts_with(&format!("/files/public/{}/", shop.store_id)), "{url}");
+    let (status, headers, bytes) = shop.raw(&url).await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, big);
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert!(headers["cache-control"].to_str().unwrap().contains("immutable"));
+
+    let store = shop.store_id;
+    let fid = id(&file);
+    let month = url.split('/').nth(4).unwrap().to_string();
+    for bad in [
+        format!("/files/public/{store}/1999-01/{fid}"),
+        format!("/files/public/{store}/{month}/{}", Uuid::now_v7()),
+        format!("/files/public/{}/{month}/{fid}", Uuid::now_v7()),
+        format!("/files/public/{store}/{month}/{}", fid.to_uppercase()),
+        format!("/files/public/{store}/{month}/{}", fid.replace('-', "")),
+        "/files/public/..%2F..%2Fetc%2Fpasswd".to_string(),
+        format!("/files/public/{store}/..%2F{fid}/x"),
+        "/files/public/nothing".to_string(),
+        "/files/public/%FF".to_string(),
+    ] {
+        assert_eq!(shop.raw(&bad).await.0, 404, "{bad}");
+    }
+    let fid = uuid(&fid);
+    shop.sql("UPDATE files SET content_type = 'image/svg+xml' WHERE store_id = $1 AND id = $2", &[fid], None).await;
+    assert_eq!(shop.raw(&url).await.0, 404, "script-capable types stay unserved");
+    shop.sql("UPDATE files SET content_type = 'image/png', visibility = 'private' WHERE store_id = $1 AND id = $2", &[fid], None)
+        .await;
+    assert_eq!(shop.raw(&url).await.0, 404);
+    let (status, _) = shop.call("POST", &format!("/products/{}/media", id(&product)), json!({"file_id": fid})).await;
+    assert_eq!(status, 422, "private files cannot become product media");
+}
+
+#[tokio::test]
+async fn product_media_is_listed_edited_and_removed() {
+    let shop = shop().await;
+    let product = shop.product(tee()).await;
+    let pid = id(&product);
+    assert!(product["thumbnail_url"].is_null());
+    let first = shop.media(&pid, "front").await;
+    let second = shop.media(&pid, "back").await;
+    assert_eq!((first["position"].as_i64(), second["position"].as_i64()), (Some(0), Some(1)));
+
+    let shown = shop.ok("GET", &format!("/products/{pid}"), Value::Null).await;
+    assert_eq!(shown["media"], json!([first, second]));
+    assert_eq!(shown["thumbnail_url"], first["original_url"]);
+    for key in ["id", "file_id", "alt", "position", "original_url"] {
+        assert!(!shown["media"][0][key].is_null(), "{key}");
+    }
+    let list = shop.ok("GET", &format!("/products/{pid}/media"), Value::Null).await;
+    assert_eq!(list["data"], shown["media"]);
+
+    let path = format!("/products/{pid}/media/{}", id(&second));
+    let edited = shop.ok("PATCH", &path, json!({"alt": "rear", "position": 5})).await;
+    assert_eq!((edited["alt"].as_str(), edited["position"].as_i64()), (Some("rear"), Some(5)));
+    let cleared = shop.ok("PATCH", &path, json!({"alt": null})).await;
+    assert!(cleared["alt"].is_null());
+    assert_eq!(cleared["position"], 5);
+
+    let other = shop.product(json!({"name": "Other"})).await;
+    let wrong = format!("/products/{}/media/{}", id(&other), id(&second));
+    assert_eq!(shop.call("PATCH", &wrong, json!({"alt": "x"})).await.0, 404);
+    assert_eq!(shop.call("DELETE", &wrong, Value::Null).await.0, 404);
+
+    assert_eq!(shop.call("DELETE", &path, Value::Null).await.0, 204);
+    let list = shop.ok("GET", &format!("/products/{pid}/media"), Value::Null).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(shop.events("media_item.updated").await, 2);
+    assert_eq!(shop.events("media_item.deleted").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_media_placements_get_distinct_positions() {
+    let shop = std::sync::Arc::new(shop().await);
+    let pid = id(&shop.product(tee()).await);
+    let mut tasks = Vec::new();
+    for n in 0..5 {
+        let s = shop.clone();
+        let pid = pid.clone();
+        tasks.push(tokio::spawn(async move { s.media(&pid, &format!("m{n}")).await["position"].as_i64().unwrap() }));
+    }
+    let mut positions = Vec::new();
+    for task in tasks {
+        positions.push(task.await.unwrap());
+    }
+    positions.sort();
+    assert_eq!(positions, [0, 1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn store_detail_lists_variants_options_and_media() {
+    let shop = shop().await;
+    let size = shop.ok("POST", "/option_types", json!({"label": "Size", "values": ["S", "M", "Unused"]})).await;
+    shop.ok("POST", "/option_types", json!({"label": "Material", "values": ["Wool"]})).await;
+    let pick = |i: usize| json!([{"option_type_id": id(&size), "option_value_id": id(&size["values"][i])}]);
+    let product = shop.product(tee()).await;
+    let pid = id(&product);
+    let vid = id(&product["variants"][0]);
+    shop.ok("PATCH", &format!("/products/{pid}/variants/{vid}"), json!({"options": pick(0)})).await;
+    let variants = format!("/products/{pid}/variants");
+    let sold = shop.ok("POST", &variants, json!({"sku": "TEE-M", "price": {"amount": "11.00"}, "stock": 0, "options": pick(1)})).await;
+    let bare = shop.ok("POST", &variants, json!({"sku": "TEE-X", "stock": 2})).await;
+    let media = shop.media(&pid, "front").await;
+    shop.ok("POST", &format!("/products/{pid}/activate"), Value::Null).await;
+
+    let (status, detail) = shop.store("/products/tee?expand=variants").await;
+    assert_eq!(status, 200, "{detail}");
+    let first = &detail["variants"][0];
+    assert_eq!(first["id"], vid.as_str());
+    assert_eq!(first["sku"], "TEE-1");
+    assert_eq!(first["price"]["amount"], "10.00");
+    assert_eq!(first["options_text"], "Size: S");
+    assert_eq!(first["option_value_ids"], json!([id(&size["values"][0])]));
+    assert_eq!((first["in_stock"].as_bool(), first["purchasable"].as_bool()), (Some(true), Some(true)));
+    let by_id = |v: &Value| detail["variants"].as_array().unwrap().iter().find(|x| x["id"] == v["id"]).unwrap().clone();
+    assert_eq!(by_id(&sold)["in_stock"], false);
+    assert_eq!(by_id(&sold)["purchasable"], false);
+    assert!(by_id(&bare)["price"].is_null());
+    assert_eq!(by_id(&bare)["purchasable"], false);
+    for v in detail["variants"].as_array().unwrap() {
+        assert!(v.get("stock").is_none() && v.get("available_stock").is_none());
+    }
+
+    let types = detail["option_types"].as_array().unwrap();
+    assert_eq!(types.len(), 1);
+    assert_eq!(types[0]["values"].as_array().unwrap().len(), 2);
+    let url = format!("https://shop.example{}", media["original_url"].as_str().unwrap());
+    assert_eq!(detail["media"], json!([{"id": media["id"], "alt": "front", "position": 0, "original_url": url}]));
+
+    let (_, list) = shop.store("/products").await;
+    assert_eq!(list["data"][0]["thumbnail_url"], url.as_str());
+    assert_eq!(list["data"][0]["in_stock"], true);
+}
+
+#[tokio::test]
+async fn nested_category_resolves_by_encoded_permalink() {
+    let shop = shop().await;
+    let parent = shop.ok("POST", "/categories", json!({"name": "Shoes"})).await;
+    let child = shop.ok("POST", "/categories", json!({"name": "Boots", "parent_id": id(&parent)})).await;
+    let mut input = tee();
+    input["category_ids"] = json!([id(&child)]);
+    let product = shop.product(input).await;
+    let other = shop.product(json!({"name": "Hat", "price": {"amount": "3.00"}})).await;
+    for p in [&product, &other] {
+        shop.ok("POST", &format!("/products/{}/activate", id(p)), Value::Null).await;
+    }
+    let (status, found) = shop.store("/categories/shoes%2Fboots").await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["permalink"], "shoes/boots");
+    let (_, list) = shop.store(&format!("/products?filter[category_id][in]={}", id(&found))).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["id"], product["id"]);
+}
+
+#[tokio::test]
+async fn new_catalog_routes_stay_inside_their_store() {
+    let shop = shop().await;
+    let product = shop.product(tee()).await;
+    let pid = id(&product);
+    let vid = id(&product["variants"][0]);
+    let mid = id(&shop.media(&pid, "a").await);
+    let option = shop.ok("POST", "/option_types", json!({"label": "Size", "values": ["S"]})).await;
+    shop.ok("POST", &format!("/products/{pid}/activate"), Value::Null).await;
+
+    let other = Uuid::now_v7();
+    let mut tx = shop.state.db.begin(&TenantContext::new(other, "system:test")).await.unwrap();
+    ecom_stores::create_store(
+        &mut tx,
+        ecom_stores::NewStore { id: other, name: "Other".into(), country_code: "US".into(), currency: None, locale: None },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let key = shop.key(other, &["read_products", "write_products"]).await;
+    let mine = admin_as(&shop.app, &key, other, "POST", "/products", json!({"name": "Mine"})).await.1;
+    let mine = id(&mine);
+
+    for (method, path) in [
+        ("PATCH", format!("/products/{pid}/variants/{vid}")),
+        ("DELETE", format!("/products/{pid}/variants/{vid}")),
+        ("PATCH", format!("/products/{mine}/variants/{vid}")),
+        ("DELETE", format!("/products/{mine}/variants/{vid}")),
+        ("POST", format!("/products/{pid}/archive")),
+        ("POST", format!("/products/{pid}/draft")),
+        ("DELETE", format!("/products/{pid}")),
+        ("PATCH", format!("/option_types/{}", id(&option))),
+        ("GET", format!("/products/{pid}/media")),
+        ("PATCH", format!("/products/{pid}/media/{mid}")),
+        ("DELETE", format!("/products/{pid}/media/{mid}")),
+        ("PATCH", format!("/products/{mine}/media/{mid}")),
+        ("DELETE", format!("/products/{mine}/media/{mid}")),
+    ] {
+        let (status, body) = admin_as(&shop.app, &key, other, method, &path, json!({})).await;
+        assert_eq!(status, 404, "{method} {path}: {body}");
+    }
+    let (_, list) = admin_as(&shop.app, &key, other, "GET", "/products?filter[search][contains]=tee", Value::Null).await;
+    assert!(list["data"].as_array().unwrap().is_empty());
+    let publishable = ecom_identity::create_publishable_key(&shop.state.db, &shop.state.keys, other, "k", None, false)
+        .await
+        .unwrap()
+        .plaintext_token;
+    let (status, _, _) = send(&shop.app, "GET", &format!("/api/v1/store/products/{pid}"), &[("x-ecom-api-key", &publishable)], vec![]).await;
+    assert_eq!(status, 404);
 }

@@ -40,6 +40,13 @@ async fn kernel_holds_unimplemented_ports_and_marketplace_ports_stay_none() {
         .await
         .expect_err("payment port starts unimplemented");
     assert_eq!(err.code, "port_unimplemented");
+    let err = kernel
+        .ports
+        .file
+        .open_public("store/2026-01/file")
+        .await
+        .expect_err("file port starts unimplemented");
+    assert_eq!(err.code, "port_unimplemented");
 }
 
 #[test]

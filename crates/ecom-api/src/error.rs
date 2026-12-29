@@ -91,6 +91,10 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", "Resource was not found")
     }
 
+    pub fn request_too_large() -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "Request body is too large")
+    }
+
     pub fn validation() -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -120,6 +124,7 @@ impl ApiError {
                 "option_value_in_use",
                 "A variant uses this option value",
             ),
+            "file_too_large" => Self::request_too_large(),
             "invalid_name" => Self::validation().with_field("name", err.message),
             "invalid_price" => Self::validation().with_field("price", err.message),
             "invalid_stock" => Self::validation().with_field("stock", err.message),

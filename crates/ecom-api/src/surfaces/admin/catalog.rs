@@ -1,4 +1,5 @@
 use crate::error::ApiError;
+use crate::files::public_path;
 use crate::middleware::{LocaleContext, RequestAuth};
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -7,6 +8,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use crate::query::{query_pairs, query_value};
 use ecom_catalog::{
+    UpdateMedia, destroy_media, list_media, media_for_file, update_media,
     UpdateOptionType, archive_product, destroy_product, draft_product, update_option_type,
     activate_product, attach_media, create_category, create_option_type, create_product,
     create_variant, destroy_variant, get_product, list_categories, list_option_types,
@@ -88,6 +90,8 @@ pub struct ProductBody {
     pub price: Option<MoneyBody>,
     pub created_at: String,
     pub updated_at: String,
+    pub thumbnail_url: Option<String>,
+    pub media: Vec<MediaBody>,
     pub variants: Vec<VariantBody>,
 }
 
@@ -110,6 +114,27 @@ pub struct MoneyBody {
 }
 
 #[derive(Serialize)]
+pub struct MediaBody {
+    pub id: Uuid,
+    pub product_id: Uuid,
+    pub file_id: Uuid,
+    pub alt: Option<String>,
+    pub position: i32,
+    pub original_url: String,
+}
+
+fn media_body(media: ecom_catalog::MediaView) -> MediaBody {
+    MediaBody {
+        original_url: public_path(&media.storage_key),
+        id: media.id,
+        product_id: media.product_id,
+        file_id: media.file_id,
+        alt: media.alt,
+        position: media.position,
+    }
+}
+
+#[derive(Serialize)]
 pub struct ListBody<T> {
     pub data: Vec<T>,
 }
@@ -129,6 +154,8 @@ fn tenant(req: &axum::extract::Request) -> Result<TenantContext, ApiError> {
 
 fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
     ProductBody {
+        thumbnail_url: view.thumbnail().map(|m| public_path(&m.storage_key)),
+        media: view.media.into_iter().map(media_body).collect(),
         id: view.id,
         name: view.name,
         slug: view.slug,
@@ -555,9 +582,9 @@ pub async fn files_upload(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = axum::body::to_bytes(req.into_body(), 6 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(req.into_body(), crate::routing::UPLOAD_BODY_LIMIT)
         .await
-        .map_err(|_| ApiError::validation())?;
+        .map_err(|_| ApiError::request_too_large())?;
     let (filename, declared, file_bytes) = parse_multipart(&content_type, &bytes)?;
     let stored = state
         .kernel
@@ -599,31 +626,29 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> Result<(String, String, V
         .filter(|value| !value.is_empty())
         .ok_or_else(ApiError::validation)?;
     let marker = format!("--{boundary}");
-    let text_boundary = marker.as_bytes();
+    // Later delimiters start on their own line, so image bytes do not split a part.
+    let delimiter = format!("\r\n{marker}");
     let mut parts = Vec::new();
-    let mut start = 0;
-    while let Some(pos) = find_subslice(&body[start..], text_boundary) {
-        let abs = start + pos;
-        if start != 0 {
-            parts.push(&body[start..abs]);
-        }
-        start = abs + text_boundary.len();
+    let mut start = find_subslice(body, marker.as_bytes()).ok_or_else(ApiError::validation)? + marker.len();
+    loop {
         if body.get(start..start + 2) == Some(b"--") {
             break;
         }
         if body.get(start..start + 2) == Some(b"\r\n") {
             start += 2;
         }
+        let Some(pos) = find_subslice(&body[start..], delimiter.as_bytes()) else {
+            break;
+        };
+        parts.push(&body[start..start + pos]);
+        start += pos + delimiter.len();
     }
     for part in parts {
         let Some(split) = find_subslice(part, b"\r\n\r\n") else {
             continue;
         };
         let headers = String::from_utf8_lossy(&part[..split]);
-        let mut data = &part[split + 4..];
-        if data.ends_with(b"\r\n") {
-            data = &data[..data.len() - 2];
-        }
+        let data = &part[split + 4..];
         if !headers.contains("filename=") {
             continue;
         }
@@ -671,15 +696,7 @@ pub async fn media_create(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "id": media.id,
-            "product_id": media.product_id,
-            "file_id": media.file_id,
-            "alt": media.alt,
-        })),
-    ))
+    Ok((StatusCode::CREATED, Json(media_body(media))))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/media/{id}", responses((status = 200, description = "Media")), tag = "admin")]
@@ -687,23 +704,70 @@ pub async fn media_show(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     req: axum::extract::Request,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<MediaBody>, ApiError> {
     let ctx = tenant(&req)?;
     let tx = state
         .db
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let media = ecom_catalog::media_for_file(&tx, id)
+    let media = media_for_file(&tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(serde_json::json!({
-        "id": media.id,
-        "product_id": media.product_id,
-        "file_id": media.file_id,
-        "alt": media.alt,
-    })))
+    Ok(Json(media_body(media)))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/products/{id}/media", responses((status = 200, description = "Product media")), tag = "admin")]
+pub async fn media_index(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<ListBody<MediaBody>>, ApiError> {
+    let ctx = tenant(&req)?;
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let rows = list_media(&tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(Json(ListBody { data: rows.into_iter().map(media_body).collect() }))
+}
+
+#[derive(Deserialize)]
+pub struct MediaPatch {
+    #[serde(default, deserialize_with = "nullable")]
+    pub alt: Option<Option<String>>,
+    pub position: Option<i32>,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[utoipa::path(patch, path = "/api/v1/admin/products/{id}/media/{mid}", responses((status = 200, description = "Media updated")), tag = "admin")]
+pub async fn media_update(
+    State(state): State<AppState>,
+    Path((id, mid)): Path<(Uuid, Uuid)>,
+    req: axum::extract::Request,
+) -> Result<Json<MediaBody>, ApiError> {
+    let ctx = tenant(&req)?;
+    let input: MediaPatch = read_body(req).await?;
+    let mut tx = begin(&state, &ctx).await?;
+    let patch = UpdateMedia { alt: input.alt, position: input.position };
+    let media = update_media(&mut tx, &state.kernel.ports, id, mid, patch).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(Json(media_body(media)))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/products/{id}/media/{mid}", responses((status = 204, description = "Media removed")), tag = "admin")]
+pub async fn media_destroy(
+    State(state): State<AppState>,
+    Path((id, mid)): Path<(Uuid, Uuid)>,
+    req: axum::extract::Request,
+) -> Result<StatusCode, ApiError> {
+    let ctx = tenant(&req)?;
+    let mut tx = begin(&state, &ctx).await?;
+    destroy_media(&mut tx, id, mid).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // LocaleContext is read by store handlers; admin catalog writes stay on the tenant tx.

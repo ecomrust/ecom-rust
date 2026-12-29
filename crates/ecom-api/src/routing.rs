@@ -22,6 +22,9 @@ pub enum Access {
     Purchase,
 }
 
+pub const DEFAULT_BODY_LIMIT: usize = 256 * 1024;
+pub const UPLOAD_BODY_LIMIT: usize = 6 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct RouteSpec {
     pub surface: Surface,
@@ -31,6 +34,7 @@ pub struct RouteSpec {
     pub method: &'static str,
     #[allow(dead_code)]
     pub path: &'static str,
+    pub body_limit: usize,
 }
 
 pub struct SurfaceRouter {
@@ -94,7 +98,12 @@ impl SurfaceRouter {
         access: Access,
         method_router: MethodRouter<AppState>,
     ) -> Self {
+        let body_limit = match (self.surface, method, path) {
+            (Surface::Admin, "POST", "/files") => UPLOAD_BODY_LIMIT,
+            _ => DEFAULT_BODY_LIMIT,
+        };
         let spec = RouteSpec {
+            body_limit,
             surface: self.surface,
             group: self.group,
             access,

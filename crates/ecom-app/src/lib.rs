@@ -63,31 +63,36 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
     let pool = prepare_data_plane(&config).await?;
     let mut api = None;
+    let mut setup = None;
     if let Some(pool) = pool {
         let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
         host.ensure_bundled("ecom.payments").await?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
-        if ecom_identity::setup_required(&db).await? {
-            match operator::print_setup_url(&db, &secrets).await {
-                // Another node may finish setup between the check and the issue.
-                Err(_) if !ecom_identity::setup_required(&db).await? => {}
-                result => result?,
-            }
-        }
         let kernel = ecom_kernel::Kernel::with_ports(
             db.clone(),
             std::sync::Arc::new(host.plugins()),
-            commerce_ports(db, std::sync::Arc::new(host.plugins())),
+            commerce_ports(db.clone(), std::sync::Arc::new(host.plugins())),
         );
         let _ = kernel.plugins.snapshot();
-        let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys, kernel)
-            .with_settings(secrets.settings);
+        let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
+            .with_settings(secrets.settings.clone());
         api = Some(state);
+        setup = Some((db, secrets));
     }
     let app = router(&config, api)?;
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
+    // Issued only once this server owns its port, so a failed start keeps the live setup URL.
+    if let Some((db, secrets)) = setup
+        && ecom_identity::setup_required(&db).await?
+    {
+        match operator::print_setup_url(&db, &secrets).await {
+            // Another node may finish setup between the check and the issue.
+            Err(_) if !ecom_identity::setup_required(&db).await? => {}
+            result => result?,
+        }
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }

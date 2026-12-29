@@ -1,4 +1,5 @@
 mod error;
+mod files;
 mod idempotency;
 mod middleware;
 mod openapi;
@@ -75,7 +76,7 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::order_cancel,
         )
         .finish();
-    let admin = SurfaceRouter::new(Surface::Admin, state)
+    let admin = SurfaceRouter::new(Surface::Admin, state.clone())
         .layer_group(Group::Public)
         .get("/openapi.json", Access::Public, openapi::admin_openapi)
         .post("/auth/login", Access::Public, surfaces::admin::auth::login)
@@ -186,6 +187,21 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_media")),
             surfaces::admin::files_upload,
         )
+        .get(
+            "/products/{id}/media",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::media_index,
+        )
+        .patch(
+            "/products/{id}/media/{mid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::media_update,
+        )
+        .delete(
+            "/products/{id}/media/{mid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::media_destroy,
+        )
         .post(
             "/products/{id}/media",
             Access::Permission(PermissionKey::from_static("write_products")),
@@ -215,4 +231,5 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1/store", store)
         .nest("/api/v1/admin", admin)
+        .merge(files::router(state))
 }

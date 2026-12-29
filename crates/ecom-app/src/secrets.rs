@@ -98,13 +98,7 @@ pub fn resolve_secrets(config: &Config, dir: &Path) -> Result<ResolvedSecrets, S
         return Err(format!("production requires {}", missing.join(", ")));
     };
 
-    let public_url = public_url.trim_end_matches('/').to_string();
-    let uri: axum::http::Uri = public_url
-        .parse()
-        .map_err(|_| "server.public_url must be an http or https URL")?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
-        return Err("server.public_url must be an http or https URL".into());
-    }
+    let public_url = normalize_public_url(&public_url)?;
 
     let keys = AuthKeys::from_config(
         decode_list("auth.jwt_keys", jwt_keys)?,
@@ -120,6 +114,39 @@ pub fn resolve_secrets(config: &Config, dir: &Path) -> Result<ResolvedSecrets, S
         signing_key: decode_key("secrets.signing_key", signing_key)?,
     };
     Ok(ResolvedSecrets { keys, settings })
+}
+
+fn normalize_public_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim_end_matches('/');
+    let uri: axum::http::Uri = url
+        .parse()
+        .map_err(|_| "server.public_url must be an http or https URL")?;
+    let (Some(scheme @ ("http" | "https")), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return Err("server.public_url must be an http or https URL".into());
+    };
+    // Browsers omit default ports from Origin, which is compared with this URL.
+    let default_port = matches!((scheme, authority.port_u16()), ("https", Some(443)) | ("http", Some(80)));
+    let Some((head, rest)) = url.split_once("://").filter(|_| default_port) else {
+        return Ok(url.to_string());
+    };
+    let tail = &rest[authority.as_str().len()..];
+    let host = authority.as_str().rsplit_once(':').map_or(authority.as_str(), |(host, _)| host);
+    Ok(format!("{head}://{host}{tail}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn public_url_drops_default_ports() {
+        for (raw, want) in [
+            ("https://shop.example:443/", "https://shop.example"),
+            ("http://[::1]:80/base", "http://[::1]/base"),
+            ("http://shop.example:443", "http://shop.example:443"),
+            ("https://shop.example:8443", "https://shop.example:8443"),
+        ] {
+            assert_eq!(super::normalize_public_url(raw).unwrap(), want);
+        }
+    }
 }
 
 fn decode_key(name: &str, raw: &str) -> Result<[u8; 32], String> {
