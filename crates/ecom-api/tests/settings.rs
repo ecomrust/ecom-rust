@@ -229,6 +229,42 @@ async fn store_settings_round_trip() {
 }
 
 #[tokio::test]
+async fn store_settings_reject_bad_timezone_and_email() {
+    let shop = shop("fields@example.com", "Field Store").await;
+    let headers = admin(&shop);
+    let (status, zone) = call(
+        shop.app.clone(),
+        "PATCH",
+        "/api/v1/admin/store",
+        &headers,
+        Some(serde_json::json!({
+            "timezone": "Not/AZone",
+            "lock_version": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, 422, "{zone}");
+    assert!(zone["error"]["fields"]["timezone"].is_array(), "{zone}");
+
+    let (status, email) = call(
+        shop.app.clone(),
+        "PATCH",
+        "/api/v1/admin/store",
+        &headers,
+        Some(serde_json::json!({
+            "sender_email": "not-an-email",
+            "lock_version": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, 422, "{email}");
+    assert!(
+        email["error"]["fields"]["sender_email"].is_array(),
+        "{email}"
+    );
+}
+
+#[tokio::test]
 async fn stale_lock_version() {
     let shop = shop("stale@example.com", "Stale Store").await;
     let headers = admin(&shop);

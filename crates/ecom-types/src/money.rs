@@ -153,15 +153,12 @@ impl Money {
     }
 
     /// Half-up (away from zero on ties) at the currency exponent.
-    pub fn round(self) -> Self {
+    pub fn round(self) -> Result<Self, MoneyError> {
         let amount = self.amount.round_dp_with_strategy(
             self.currency.exponent(),
             RoundingStrategy::MidpointAwayFromZero,
         );
-        Self {
-            amount,
-            currency: self.currency,
-        }
+        Self::new(amount, self.currency)
     }
 
     pub fn to_minor_units(self) -> Result<i64, MoneyError> {
@@ -287,6 +284,9 @@ impl Serialize for Money {
         struct Wire<'a> {
             amount: &'a str,
             currency: CurrencyCode,
+        }
+        if self.amount.scale() > 4 {
+            return Err(serde::ser::Error::custom("too_many_decimals"));
         }
         let formatted = format_amount(self.amount, self.currency.exponent());
         Wire {

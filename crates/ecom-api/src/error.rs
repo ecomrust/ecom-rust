@@ -196,6 +196,9 @@ impl ApiError {
             "stale_object" => {
                 Self::new(StatusCode::CONFLICT, "stale_object", "The record was changed")
             }
+            "invalid_timezone" => Self::validation().with_field("timezone", err.message),
+            "invalid_sender_email" => Self::validation().with_field("sender_email", err.message),
+            "invalid_support_email" => Self::validation().with_field("support_email", err.message),
             _ => Self::internal(),
         }
     }

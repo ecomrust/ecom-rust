@@ -285,6 +285,34 @@ fn store_code(name: &str) -> String {
     }
 }
 
+fn valid_timezone(name: &str) -> bool {
+    if name.is_empty() || name.contains("..") || name.starts_with('/') || name.contains('\\') {
+        return false;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"]
+        .iter()
+        .any(|root| std::path::Path::new(root).join(name).is_file())
+}
+
+fn valid_email(raw: &str) -> bool {
+    let value = raw.trim();
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !value.bytes().any(|b| b.is_ascii_whitespace())
+        && value.matches('@').count() == 1
+}
+
 fn market_flag(
     dialect: Dialect,
     row: &sea_orm::QueryResult,
@@ -465,6 +493,25 @@ pub async fn save_admin_store(
         .unwrap_or_else(|| current.timezone.clone());
     if timezone.trim().is_empty() {
         return Err(workflow("validation_error", "timezone is required"));
+    }
+    if patch.timezone.is_some() && !valid_timezone(timezone.trim()) {
+        return Err(workflow("invalid_timezone", "timezone is not a known zone"));
+    }
+    if let Some(Some(email)) = patch.sender_email.as_ref() {
+        if !email.trim().is_empty() && !valid_email(email) {
+            return Err(workflow(
+                "invalid_sender_email",
+                "sender_email is not an email",
+            ));
+        }
+    }
+    if let Some(Some(email)) = patch.support_email.as_ref() {
+        if !email.trim().is_empty() && !valid_email(email) {
+            return Err(workflow(
+                "invalid_support_email",
+                "support_email is not an email",
+            ));
+        }
     }
     let mut settings = serde_json::json!({
         "timezone": timezone,

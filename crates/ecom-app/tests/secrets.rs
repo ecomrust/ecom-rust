@@ -65,6 +65,23 @@ fn development_secrets_persist_in_a_private_file() {
     assert_eq!(first.keys.pepper(), second.keys.pepper());
     assert_eq!(first.settings.secret_keys, second.settings.secret_keys);
     assert_eq!(first.settings.signing_key, second.settings.signing_key);
+    let sealed = first
+        .settings
+        .secrets
+        .seal(
+            Uuid::nil(),
+            "payments",
+            "token",
+            Uuid::nil(),
+            b"token-bytes",
+        )
+        .expect("seal with resolved keys");
+    let opened = second
+        .settings
+        .secrets
+        .open(Uuid::nil(), "payments", "token", Uuid::nil(), &sealed)
+        .expect("open with the same resolved keys");
+    assert_eq!(opened, b"token-bytes");
     let token = first
         .keys
         .issue_access("admin_api", Uuid::nil(), Uuid::nil(), 1, 300)

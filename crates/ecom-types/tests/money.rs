@@ -117,19 +117,51 @@ fn mul_decimal_and_round_half_up() {
     let rated = price
         .mul_decimal(Decimal::from_str("0.0825").unwrap())
         .unwrap();
-    assert_eq!(rated.round(), money("0.83", usd()));
+    assert_eq!(rated.round().unwrap(), money("0.83", usd()));
 
     let jpy_price = money("100", jpy());
     let jpy_rated = jpy_price
         .mul_decimal(Decimal::from_str("0.1").unwrap())
         .unwrap();
-    assert_eq!(jpy_rated.round(), money("10", jpy()));
+    assert_eq!(jpy_rated.round().unwrap(), money("10", jpy()));
 
     let kwd_price = money("1.000", kwd());
     let half = kwd_price
         .mul_decimal(Decimal::from_str("0.0005").unwrap())
         .unwrap();
-    assert_eq!(half.round(), money("0.001", kwd()));
+    assert_eq!(half.round().unwrap(), money("0.001", kwd()));
+}
+
+#[test]
+fn round_rejects_overflow_at_jpy_and_kwd_maximums() {
+    let max = Decimal::from_str("922337203685477.5807").unwrap();
+    let min = Decimal::from_str("-922337203685477.5807").unwrap();
+    for currency in [jpy(), kwd()] {
+        let high = Money::new(max, currency).unwrap();
+        assert_eq!(high.round().unwrap_err(), MoneyError::Overflow);
+        let low = Money::new(min, currency).unwrap();
+        assert_eq!(low.round().unwrap_err(), MoneyError::Overflow);
+    }
+    let usd_high = Money::new(max, usd()).unwrap();
+    assert_eq!(
+        usd_high.round().unwrap().amount,
+        Decimal::from_str("922337203685477.58").unwrap()
+    );
+}
+
+#[test]
+fn serialize_refuses_scale_above_four() {
+    let product = money("10.00", usd())
+        .mul_decimal(Decimal::from_str("0.3333").unwrap())
+        .unwrap();
+    assert!(product.amount.scale() > 4);
+    assert!(serde_json::to_value(&product).is_err());
+
+    let stored = money("12.50", usd());
+    let value = serde_json::to_value(&stored).unwrap();
+    assert_eq!(value["amount"], "12.50");
+    let padded = Money::new(Decimal::from_str("1.230").unwrap(), usd()).unwrap();
+    assert_eq!(serde_json::to_value(&padded).unwrap()["amount"], "1.230");
 }
 
 #[test]

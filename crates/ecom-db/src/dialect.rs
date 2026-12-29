@@ -50,9 +50,26 @@ pub const SQLITE_PRAGMAS: &[&str] = &[
 ];
 
 /// Bound a stored amount with [`Money`], not decimal scale alone.
+/// Price writes still own their binds; the pricing slice should call this before store.
 pub fn bound_money_amount(amount: Decimal, currency: &str) -> Result<Money, String> {
     let currency = CurrencyCode::parse(currency).map_err(|err| err.to_string())?;
     Money::new(amount, currency).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod money_bound_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn bound_money_amount_rejects_overflow_and_unknown_currency() {
+        let ok = bound_money_amount(Decimal::from_str("12.50").unwrap(), "USD").unwrap();
+        assert_eq!(ok.amount, Decimal::from_str("12.50").unwrap());
+        assert!(
+            bound_money_amount(Decimal::from_str("922337203685477.5808").unwrap(), "USD").is_err()
+        );
+        assert!(bound_money_amount(Decimal::from_str("1.00").unwrap(), "ZZZ").is_err());
+    }
 }
 
 /// Entity column type for scaled decimals. Scale 4 is money storage.

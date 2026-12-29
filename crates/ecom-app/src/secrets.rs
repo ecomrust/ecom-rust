@@ -104,14 +104,18 @@ pub fn resolve_secrets(config: &Config, dir: &Path) -> Result<ResolvedSecrets, S
         decode_list("auth.jwt_keys", jwt_keys)?,
         decode_key("auth.token_pepper", pepper)?,
     )?;
+    let secret_keys: Vec<[u8; 32]> = decode_list("secrets.keys", secret_keys)?
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
+    let secrets = ecom_kernel::SecretBox::new(secret_keys.clone())
+        .map_err(|_| "secrets.keys must contain at least one key".to_string())?;
     let settings = ServerSettings {
         public_url,
         development,
-        secret_keys: decode_list("secrets.keys", secret_keys)?
-            .into_iter()
-            .map(|(_, key)| key)
-            .collect(),
+        secret_keys,
         signing_key: decode_key("secrets.signing_key", signing_key)?,
+        secrets,
     };
     Ok(ResolvedSecrets { keys, settings })
 }
@@ -121,16 +125,23 @@ fn normalize_public_url(raw: &str) -> Result<String, String> {
     let uri: axum::http::Uri = url
         .parse()
         .map_err(|_| "server.public_url must be an http or https URL")?;
-    let (Some(scheme @ ("http" | "https")), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+    let (Some(scheme @ ("http" | "https")), Some(authority)) = (uri.scheme_str(), uri.authority())
+    else {
         return Err("server.public_url must be an http or https URL".into());
     };
     // Browsers omit default ports from Origin, which is compared with this URL.
-    let default_port = matches!((scheme, authority.port_u16()), ("https", Some(443)) | ("http", Some(80)));
+    let default_port = matches!(
+        (scheme, authority.port_u16()),
+        ("https", Some(443)) | ("http", Some(80))
+    );
     let Some((head, rest)) = url.split_once("://").filter(|_| default_port) else {
         return Ok(url.to_string());
     };
     let tail = &rest[authority.as_str().len()..];
-    let host = authority.as_str().rsplit_once(':').map_or(authority.as_str(), |(host, _)| host);
+    let host = authority
+        .as_str()
+        .rsplit_once(':')
+        .map_or(authority.as_str(), |(host, _)| host);
     Ok(format!("{head}://{host}{tail}"))
 }
 
