@@ -48,6 +48,7 @@ impl AppState {
     pub fn new(db: Db, keys: AuthKeys, kernel: Kernel) -> Self {
         let settings = Arc::new(ServerSettings::derived(&keys));
         kernel.ports.provider_binding.use_secrets(&settings.secrets);
+        kernel.ports.webhooks.use_secrets(&settings.secrets);
         Self {
             db,
             keys,
@@ -59,6 +60,7 @@ impl AppState {
 
     pub fn with_settings(mut self, settings: ServerSettings) -> Self {
         self.kernel.ports.provider_binding.use_secrets(&settings.secrets);
+        self.kernel.ports.webhooks.use_secrets(&settings.secrets);
         self.settings = Arc::new(settings);
         self
     }

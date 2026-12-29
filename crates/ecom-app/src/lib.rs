@@ -81,6 +81,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
+        kernel.ports.webhooks.set_policy(config::webhook_policy(&config)?);
         if let Some(from) = &config.mail.from {
             kernel.ports.email.use_sender(from);
         }
@@ -244,6 +245,25 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             }
         });
     }
+    let runtime = kernel.ports.webhooks.clone();
+    jobs.subscribe("webhooks.fan_out", &["*"], move |ctx| {
+        let runtime = runtime.clone();
+        async move {
+            ecom_platform::webhooks::fan_out(&ctx.db, &runtime, ctx.tenant()?, ctx.id, &ctx.name, &ctx.payload)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let runtime = kernel.ports.webhooks.clone();
+    jobs.handle(ecom_platform::webhooks::DELIVER, move |ctx| {
+        let runtime = runtime.clone();
+        async move {
+            let delivery = id(&ctx.payload["delivery_id"])?;
+            ecom_platform::webhooks::deliver(&ctx.db, &runtime, ctx.tenant()?, delivery)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
     jobs
 }
 

@@ -349,3 +349,213 @@ async fn stores_can_turn_customer_email_off() {
     };
     assert_eq!(s.kernel.ports.email.send(&s.ctx, gone).await.unwrap(), EmailOutcome::Skipped(SkipReason::SubjectGone));
 }
+
+mod webhooks {
+    use super::*;
+    use ecom_kernel::network::WebhookPolicy;
+    use ecom_kernel::permissions::admin_role_permissions;
+    use ecom_platform::webhooks::{self, NewEndpoint};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    type Seen = Arc<Mutex<Vec<(axum::http::HeaderMap, Vec<u8>)>>>;
+
+    struct Receiver {
+        url: String,
+        seen: Seen,
+        status: Arc<AtomicU16>,
+    }
+
+    async fn receiver() -> Receiver {
+        let seen: Seen = Arc::default();
+        let status = Arc::new(AtomicU16::new(200));
+        let (s, c) = (seen.clone(), status.clone());
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let (s, c) = (s.clone(), c.clone());
+                async move {
+                    s.lock().unwrap().push((headers, body.to_vec()));
+                    let code = axum::http::StatusCode::from_u16(c.load(Ordering::SeqCst)).unwrap();
+                    (code, [("location", "http://127.0.0.1:1/")], "ok")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Receiver { url, seen, status }
+    }
+
+    struct Hooks {
+        _db: TestDb,
+        kernel: Kernel,
+        ctx: TenantContext,
+        other: TenantContext,
+        receiver: Receiver,
+        endpoint: Uuid,
+        secret: String,
+    }
+
+    async fn hooks() -> Hooks {
+        let test = TestDb::new().await;
+        let stores = ecom_test_support::seed_two_stores(test.db()).await.unwrap();
+        let db = Db::new(test.db().clone());
+        let plugins = Arc::new(Plugins::new(Arc::new(ecom_kernel::EmptyPluginHost)));
+        let ports = ecom_app::commerce_ports(db.clone(), plugins.clone());
+        let kernel = Kernel::with_ports(db, plugins, ports);
+        let runtime = kernel.ports.webhooks.clone();
+        runtime.use_secrets(&ecom_kernel::SecretBox::new(vec![[3; 32]]).unwrap());
+        runtime.set_policy(WebhookPolicy { allowed_internal_hosts: vec!["127.0.0.1".into()], ..Default::default() });
+        let ctx = TenantContext::new(stores.store_a, "test");
+        let receiver = receiver().await;
+        let url = webhooks::check_url(&runtime, &receiver.url).await.unwrap();
+        let mut tx = kernel.db.begin(&ctx).await.unwrap();
+        let input = NewEndpoint { name: Some(" ERP ".into()), url, subscriptions: vec!["order.*".into()], active: true };
+        let (endpoint, secret) = webhooks::create(&mut tx, &runtime, &admin_role_permissions(), input).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(endpoint.name.as_deref(), Some("ERP"));
+        Hooks {
+            _db: test,
+            kernel,
+            ctx,
+            other: TenantContext::new(stores.store_b, "test"),
+            receiver,
+            endpoint: endpoint.id,
+            secret,
+        }
+    }
+
+    impl Hooks {
+        async fn emit(&self, name: &str) -> Uuid {
+            let mut tx = self.kernel.db.begin(&self.ctx).await.unwrap();
+            let id = tx.emit(name, &json!({"order_id": self.endpoint}).to_string()).await.unwrap();
+            tx.commit().await.unwrap();
+            id
+        }
+
+        async fn run(&self) -> Result<usize, ecom_db::DbError> {
+            let tx = self.kernel.db.begin(&self.ctx).await.unwrap();
+            tx.conn().execute_raw(stmt(&tx, "UPDATE outbox_events SET available_at = now() WHERE store_id = $1", None)).await.unwrap();
+            tx.commit().await.unwrap();
+            ecom_app::job_handlers(&self.kernel, &ecom_app::JobsConfig::default()).run_once().await
+        }
+
+        async fn deliveries(&self) -> Vec<webhooks::Delivery> {
+            let tx = self.kernel.db.begin_read(&self.ctx).await.unwrap();
+            let page = webhooks::list_deliveries(&tx, self.endpoint, None, None, 50).await.unwrap();
+            tx.commit().await.unwrap();
+            page.data
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_signature_and_retry() {
+        let h = hooks().await;
+        h.emit("product.created").await;
+        h.emit("session.created").await;
+        let event = h.emit("order.placed").await;
+        h.receiver.status.store(500, Ordering::SeqCst);
+        assert!(h.run().await.is_err());
+        let d = h.deliveries().await;
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].status.as_str(), d[0].attempts, d[0].response_code), ("retrying", 1, Some(500)));
+        assert_eq!(d[0].error_type.as_deref(), Some("http_status"));
+
+        h.receiver.status.store(204, Ordering::SeqCst);
+        h.run().await.unwrap();
+        let d = h.deliveries().await;
+        assert_eq!((d[0].status.as_str(), d[0].attempts), ("succeeded", 2));
+
+        let seen = h.receiver.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let (headers, body) = &seen[1];
+        let header = |k: &str| headers[k].to_str().unwrap().to_string();
+        let ts: i64 = header("x-ecom-webhook-timestamp").parse().unwrap();
+        assert_eq!(header("x-ecom-webhook-signature"), webhooks::signature(h.secret.as_bytes(), ts, body));
+        assert_eq!(header("x-ecom-webhook-id"), event.to_string());
+        assert_eq!(header("x-ecom-webhook-event"), "order.placed");
+        let payload: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(payload["data"]["order_id"], h.endpoint.to_string());
+        assert_eq!(payload["store_id"], h.ctx.store_id().to_string());
+
+        let tx = h.kernel.db.begin_read(&h.other).await.unwrap();
+        assert!(webhooks::get_endpoint(&tx, h.endpoint).await.is_err());
+        assert!(webhooks::get_delivery(&tx, h.endpoint, d[0].id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn webhook_replay_does_not_duplicate_success() {
+        let h = hooks().await;
+        let event = h.emit("order.updated").await;
+        h.run().await.unwrap();
+        let runtime = &h.kernel.ports.webhooks;
+        webhooks::fan_out(&h.kernel.db, runtime, &h.ctx, event, "order.updated", &json!({})).await.unwrap();
+        let d = h.deliveries().await;
+        assert_eq!(d.len(), 1);
+        webhooks::deliver(&h.kernel.db, runtime, &h.ctx, d[0].id).await.unwrap();
+        assert_eq!(h.receiver.seen.lock().unwrap().len(), 1);
+
+        let mut tx = h.kernel.db.begin(&h.ctx).await.unwrap();
+        let test = webhooks::send_test(&mut tx, h.endpoint).await.unwrap();
+        tx.commit().await.unwrap();
+        let (a, b) = tokio::join!(
+            webhooks::deliver(&h.kernel.db, runtime, &h.ctx, test.id),
+            webhooks::deliver(&h.kernel.db, runtime, &h.ctx, test.id)
+        );
+        assert!(a.is_ok() || b.is_ok());
+        assert_eq!(h.receiver.seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn webhook_failures_end_and_blocked_targets_are_refused() {
+        let h = hooks().await;
+        let runtime = &h.kernel.ports.webhooks;
+        h.receiver.status.store(302, Ordering::SeqCst);
+        h.emit("order.updated").await;
+        for _ in 0..4 {
+            assert!(h.run().await.is_err());
+        }
+        h.run().await.unwrap();
+        let d = h.deliveries().await;
+        assert_eq!((d[0].status.as_str(), d[0].attempts), ("failed", 5));
+        assert_eq!(h.receiver.seen.lock().unwrap().len(), 5);
+
+        // A stored internal target is refused once the policy no longer allows it.
+        let mut tx = h.kernel.db.begin(&h.ctx).await.unwrap();
+        let again = webhooks::redeliver(&mut tx, &admin_role_permissions(), h.endpoint, d[0].id).await.unwrap();
+        tx.commit().await.unwrap();
+        runtime.set_policy(WebhookPolicy::default());
+        assert!(webhooks::deliver(&h.kernel.db, runtime, &h.ctx, again.id).await.is_err());
+        let d = h.deliveries().await;
+        assert_eq!(d[0].error_type.as_deref(), Some("blocked_address"));
+        assert_eq!(h.receiver.seen.lock().unwrap().len(), 5);
+
+        let mut tx = h.kernel.db.begin(&h.ctx).await.unwrap();
+        webhooks::disable(&mut tx, h.endpoint, None).await.unwrap();
+        tx.commit().await.unwrap();
+        webhooks::deliver(&h.kernel.db, runtime, &h.ctx, again.id).await.unwrap();
+        assert_eq!(h.deliveries().await[0].status, "canceled");
+    }
+
+    #[tokio::test]
+    async fn repeated_webhook_failures_disable_the_endpoint() {
+        let h = hooks().await;
+        let runtime = &h.kernel.ports.webhooks;
+        h.receiver.status.store(500, Ordering::SeqCst);
+        let tx = h.kernel.db.begin(&h.ctx).await.unwrap();
+        tx.conn().execute_raw(stmt(&tx, "UPDATE webhook_endpoints SET consecutive_failures = 14 WHERE store_id = $1", None)).await.unwrap();
+        tx.commit().await.unwrap();
+        h.emit("order.updated").await;
+        assert!(h.run().await.is_err());
+        let id = h.deliveries().await[0].id;
+        for _ in 0..3 {
+            assert!(webhooks::deliver(&h.kernel.db, runtime, &h.ctx, id).await.is_err());
+        }
+        webhooks::deliver(&h.kernel.db, runtime, &h.ctx, id).await.unwrap();
+        let tx = h.kernel.db.begin_read(&h.ctx).await.unwrap();
+        let e = webhooks::get_endpoint(&tx, h.endpoint).await.unwrap();
+        assert_eq!((e.status.as_str(), e.consecutive_failures, e.recent_failure_count), ("disabled", 15, 1));
+        assert!(e.last_delivery_at.is_some());
+    }
+}

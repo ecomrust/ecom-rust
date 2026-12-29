@@ -2,6 +2,7 @@
 
 pub mod email;
 mod sql;
+pub mod webhooks;
 
 use ecom_db::Dialect;
 use ecom_kernel::ports::dto::WorkflowError;

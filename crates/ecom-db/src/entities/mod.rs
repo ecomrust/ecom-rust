@@ -77,3 +77,5 @@ pub mod users;
 pub mod variant_media_items;
 pub mod variant_option_values;
 pub mod variants;
+pub mod webhook_deliveries;
+pub mod webhook_endpoints;

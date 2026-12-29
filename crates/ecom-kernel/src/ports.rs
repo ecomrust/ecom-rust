@@ -1270,6 +1270,7 @@ pub struct Ports {
     pub file: Arc<dyn FilePort>,
     pub provider_binding: Arc<dyn ProviderBindingPort>,
     pub email: Arc<dyn EmailPort>,
+    pub webhooks: Arc<crate::network::WebhookRuntime>,
 }
 
 impl Ports {
@@ -1292,6 +1293,7 @@ impl Ports {
             file: Arc::new(Unimplemented),
             provider_binding: Arc::new(Unimplemented),
             email: Arc::new(Unimplemented),
+            webhooks: Arc::default(),
         }
     }
 }

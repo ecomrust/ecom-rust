@@ -92,6 +92,10 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Statement {
     Statement::from_sql_and_values(crate::backend(dialect), text, values)
 }
 
+pub async fn all(tx: &Tx, sql: &str, args: Vec<Arg>) -> Res<Vec<QueryResult>> {
+    tx.conn().query_all_raw(statement(tx, sql, args)).await.map_err(internal)
+}
+
 pub async fn one(tx: &Tx, sql: &str, args: Vec<Arg>) -> Res<Option<QueryResult>> {
     tx.conn().query_one_raw(statement(tx, sql, args)).await.map_err(internal)
 }
@@ -120,6 +124,10 @@ pub fn id(tx: &Tx, row: &QueryResult, col: &str) -> Res<Uuid> {
 /// Reads a JSON column selected as `col::text AS col`.
 pub fn json(row: &QueryResult, col: &str) -> Res<serde_json::Value> {
     serde_json::from_str(&get::<String>(row, col)?).map_err(internal)
+}
+
+pub fn stamp(tx: &Tx, col: &str) -> String {
+    format!("{} AS {col}", ecom_db::dialect::rfc3339_expr(tx.dialect(), col))
 }
 
 pub fn unix_now() -> i64 {

@@ -355,10 +355,53 @@ pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfi
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhooksConfig {
-    #[serde(default)]
+    #[serde(default = "default_jobs_enabled")]
     pub enabled: bool,
+    /// Development-only hosts that may be internal and receive webhooks over HTTP.
+    #[serde(default, deserialize_with = "string_list")]
+    pub allowed_internal_hosts: Vec<String>,
+    /// How long one delivery may take, such as `30s`.
+    #[serde(default = "webhook_timeout")]
+    pub timeout: String,
+}
+
+fn webhook_timeout() -> String {
+    "30s".into()
+}
+
+impl Default for WebhooksConfig {
+    fn default() -> Self {
+        Self { enabled: true, allowed_internal_hosts: Vec::new(), timeout: webhook_timeout() }
+    }
+}
+
+/// The outbound webhook policy for this configuration.
+pub(crate) fn webhook_policy(config: &Config) -> Result<ecom_kernel::network::WebhookPolicy, figment::Error> {
+    let webhooks = &config.webhooks;
+    let hosts: Vec<String> = webhooks
+        .allowed_internal_hosts
+        .iter()
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    if config.mode != "development" && !hosts.is_empty() {
+        return Err(figment::Error::from(
+            "invalid configuration at webhooks.allowed_internal_hosts: refused in production",
+        ));
+    }
+    if hosts.iter().any(|h| h.is_empty() || h.contains(['/', '*', ' '])) {
+        return Err(figment::Error::from("invalid configuration at webhooks.allowed_internal_hosts: expected host names"));
+    }
+    let raw = webhooks.timeout.trim();
+    let timeout = match (raw.strip_suffix("ms"), raw.strip_suffix('s')) {
+        (Some(ms), _) => ms.parse().ok().map(std::time::Duration::from_millis),
+        (None, Some(s)) => s.parse().ok().map(std::time::Duration::from_secs),
+        _ => raw.parse().ok().map(std::time::Duration::from_secs),
+    }
+    .filter(|t| !t.is_zero() && *t <= std::time::Duration::from_secs(120))
+    .ok_or_else(|| figment::Error::from("invalid configuration at webhooks.timeout: expected a duration up to 120s"))?;
+    Ok(ecom_kernel::network::WebhookPolicy { enabled: webhooks.enabled, allowed_internal_hosts: hosts, timeout })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -411,6 +454,7 @@ pub fn load_config() -> Result<Config, figment::Error> {
         ));
     }
     host_config(&config)?;
+    webhook_policy(&config)?;
     Ok(config)
 }
 
@@ -540,5 +584,18 @@ mod tests {
             "api.stripe.com=http://127.0.0.1:12111",
         )));
         assert_eq!(env.plugins.dev_http_overrides.len(), 1);
+    }
+
+    #[test]
+    fn webhook_settings_guard_production() {
+        let policy = webhook_policy(&Config::default()).unwrap();
+        assert!(policy.enabled && policy.timeout.as_secs() == 30);
+        let mut config = extract(Figment::from(Serialized::default("webhooks.allowed_internal_hosts", "LocalHost, 127.0.0.1")));
+        assert_eq!(webhook_policy(&config).unwrap().allowed_internal_hosts, ["localhost", "127.0.0.1"]);
+        config.mode = "production".into();
+        assert!(webhook_policy(&config).is_err());
+        config.webhooks.allowed_internal_hosts.clear();
+        config.webhooks.timeout = "0s".into();
+        assert!(webhook_policy(&config).is_err());
     }
 }
