@@ -488,7 +488,7 @@ async fn quoted_cart(
             .await
             .map_err(ApiError::from_workflow)?;
         if attempts < 3
-            && ecom_checkout::delivery_stale(&tx, ports, cart_id)
+            && ecom_checkout::body_stale(&tx, ports, &cart)
                 .await
                 .map_err(ApiError::from_workflow)?
         {
@@ -508,7 +508,7 @@ async fn edited_cart(
     completing: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ports = &state.kernel.ports;
-    if !ecom_checkout::delivery_stale(&tx, ports, cart.id)
+    if !ecom_checkout::body_stale(&tx, ports, &cart)
         .await
         .map_err(ApiError::from_workflow)?
     {
@@ -587,6 +587,64 @@ pub async fn cart_update_fulfillment(
     .await
     .map_err(ApiError::from_workflow)?;
     edited_cart(&state, &ctx, tx, cart, true).await
+}
+
+#[derive(serde::Deserialize, ToSchema)]
+pub struct DiscountCodeInput {
+    pub code: String,
+}
+
+#[utoipa::path(post, path = "/api/v1/store/carts/{id}/discount_codes", request_body = DiscountCodeInput, responses((status = 200, description = "Discount code applied")), tag = "store")]
+pub async fn cart_apply_code(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let input: DiscountCodeInput = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    change_code(&state, &auth, claim, cart_id, &input.code, true).await
+}
+
+#[utoipa::path(delete, path = "/api/v1/store/carts/{id}/discount_codes/{code}", responses((status = 200, description = "Discount code removed")), tag = "store")]
+pub async fn cart_remove_code(
+    State(state): State<crate::state::AppState>,
+    Path((id, code)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    change_code(&state, &auth, claim, cart_id, &code, false).await
+}
+
+async fn change_code(
+    state: &crate::state::AppState,
+    auth: &RequestAuth,
+    claim: Option<IdempotencyClaim>,
+    cart_id: Uuid,
+    code: &str,
+    apply: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let ports = &state.kernel.ports;
+    let cart = if apply {
+        ecom_checkout::apply_code(&mut tx, ports, cart_id, code).await
+    } else {
+        ecom_checkout::remove_code(&mut tx, ports, cart_id, code).await
+    }
+    .map_err(ApiError::from_workflow)?;
+    edited_cart(state, &ctx, tx, cart, false).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/items", responses((status = 200, description = "Item added")), tag = "store")]
@@ -788,7 +846,7 @@ pub async fn auth_login(
     })))
 }
 
-/// Brings an authorized cart's delivery quote up to date.
+/// Recomputes an authorized cart's totals and brings its delivery quote up to date.
 async fn refresh_for(
     state: &crate::state::AppState,
     ctx: &TenantContext,
@@ -799,15 +857,10 @@ async fn refresh_for(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let ports = &state.kernel.ports;
-    let stale = ports.fulfillment.is_stale(&tx, cart_id).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    if stale {
-        ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)
-            .await
-            .map_err(ApiError::from_workflow)?;
-    }
-    Ok(())
+    ecom_checkout::refresh_totals(&state.db, &state.kernel.ports, ctx, cart_id)
+        .await
+        .map_err(ApiError::from_workflow)
 }
 
 fn cart_context(

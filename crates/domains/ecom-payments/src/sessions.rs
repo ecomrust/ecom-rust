@@ -512,7 +512,8 @@ pub(crate) async fn settle(tx: &mut Tx, ports: &Ports, s: &Session, settlement: 
     }
     let cart = sql::one(
         tx,
-        "SELECT total, currency, CASE WHEN completed_at IS NULL THEN 0 ELSE 1 END AS done FROM carts \
+        "SELECT total, currency, CASE WHEN completed_at IS NULL THEN 0 ELSE 1 END AS done, \
+         CASE WHEN totals_stale THEN 1 ELSE 0 END AS owed FROM carts \
          WHERE store_id = $1 AND id = $2",
         args![s.cart],
     )
@@ -533,6 +534,9 @@ pub(crate) async fn settle(tx: &mut Tx, ports: &Ports, s: &Session, settlement: 
         Some(Err(())) => (s.amount, false),
     };
     let live = s.open() || s.status == "failed";
+    if live && held.is_none() && sql::get::<i32>(&cart, "done")? == 0 && sql::get::<i32>(&cart, "owed")? == 1 {
+        return Err(err(TOTALS_OWED, "cart totals are being recalculated"));
+    }
     let applied = live
         && readable
         && settlement.reference.is_some()
@@ -640,6 +644,28 @@ fn provider_err(e: &PluginInvokeError) -> WorkflowError {
         _ => err("provider_unavailable", "payment provider is unavailable"),
     }
 }
+
+/// Return the session payment held on `cart`. The caller holds the cart lock.
+pub(crate) async fn release(tx: &mut Tx, cart: Uuid) -> Res<bool> {
+    let Some(row) = sql::one(
+        tx,
+        "SELECT id, payment_session_id FROM payments WHERE store_id = $1 AND cart_id = $2 \
+         AND payment_session_id IS NOT NULL AND unapplied_at IS NULL AND status IN ('pending', 'completed')",
+        args![cart],
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    unapply(tx, sql::id(tx, &row, "id")?, sql::id(tx, &row, "payment_session_id")?).await?;
+    Ok(true)
+}
+
+/// Completion refusals after which a session payment was returned.
+pub(crate) const REFUSED: [&str; 3] = ["promotion_limit_reached", "coupon_code_unavailable", "validation_error"];
+
+/// Settlement waits for the cart's owed totals.
+pub(crate) const TOTALS_OWED: &str = "totals_owed";
 
 /// Expire every open session of the store whose expiry has passed.
 pub async fn expire_sessions(db: &Db, ctx: &TenantContext) -> Res<u64> {
@@ -845,14 +871,13 @@ impl Payments {
         let payload = json!({ "session": s.wire(), "client_data": client_data.to_string() });
         let answer = self.plugins.invoke_provider(ctx, s.call("complete-session", payload)).await;
 
-        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
-        let s = locked(&tx, claimed.id).await?;
         match answer {
             Ok(body) => {
-                settle(&mut tx, ports, &s, &Settlement::parse(&body)).await?;
-                tx.commit().await.map_err(internal)?;
+                self.settle_session(ctx, ports, &s, &Settlement::parse(&body)).await?;
             }
             Err(e) => {
+                let tx = self.db.begin(ctx).await.map_err(internal)?;
+                let s = locked(&tx, claimed.id).await?;
                 let failure = provider_err(&e);
                 if s.status == "completed" {
                     tx.commit().await.map_err(internal)?;
@@ -892,11 +917,32 @@ impl Payments {
         if settlement.status != "completed" {
             return Err(not_open());
         }
-        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
-        let s = locked(&tx, s.id).await?;
-        settle(&mut tx, ports, &s, &settlement).await?;
-        tx.commit().await.map_err(internal)?;
+        self.settle_session(ctx, ports, s, &settlement).await?;
         self.read_session(ctx, s.id).await
+    }
+
+    /// Recalculate totals a cart owes before a session settles on it.
+    pub(crate) async fn settle_totals(&self, ctx: &TenantContext, ports: &Ports, cart: Uuid) -> Res<()> {
+        ports.cart.settle_totals(&self.db, ports, ctx, cart).await.map_err(|e| {
+            tracing::warn!(code = e.code, "session settlement waits for cart totals");
+            err("provider_unavailable", "cart totals could not be calculated now")
+        })
+    }
+
+    async fn settle_session(&self, ctx: &TenantContext, ports: &Ports, s: &Session, settlement: &Settlement) -> Res<()> {
+        for _ in 0..3 {
+            if settlement.status == "completed" {
+                self.settle_totals(ctx, ports, s.cart).await?;
+            }
+            let mut tx = self.db.begin(ctx).await.map_err(internal)?;
+            let s = locked(&tx, s.id).await?;
+            match settle(&mut tx, ports, &s, settlement).await {
+                Err(e) if e.code == TOTALS_OWED => continue,
+                done => done?,
+            };
+            return tx.commit().await.map_err(internal);
+        }
+        Err(err("provider_unavailable", "cart totals could not be calculated now"))
     }
 
     /// Return the session payment of a cart that definitely cannot check out.

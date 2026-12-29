@@ -39,3 +39,5 @@ sea-orm = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tower = { workspace = true }
 uuid = { workspace = true }
+ecom-pricing = { path = "../domains/ecom-pricing" }
+ecom-types = { path = "../ecom-types" }

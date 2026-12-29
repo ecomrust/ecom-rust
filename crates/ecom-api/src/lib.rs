@@ -79,6 +79,16 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::cart_update_fulfillment,
         )
         .post(
+            "/carts/{id}/discount_codes",
+            Access::Purchase,
+            surfaces::store::cart_apply_code,
+        )
+        .delete(
+            "/carts/{id}/discount_codes/{code}",
+            Access::Purchase,
+            surfaces::store::cart_remove_code,
+        )
+        .post(
             "/carts/{id}/associate",
             Access::Customer,
             surfaces::store::cart_associate,
@@ -580,6 +590,81 @@ pub fn build_router(state: AppState) -> Router {
             "/promotions/{id}",
             Access::Permission(PermissionKey::from_static("write_promotions")),
             surfaces::admin::pricing::promotions_destroy,
+        )
+        .get(
+            "/tax_rates",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::pricing::tax_rates_index,
+        )
+        .post(
+            "/tax_rates",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::pricing::tax_rates_create,
+        )
+        .get(
+            "/tax_rates/{id}",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::pricing::tax_rates_show,
+        )
+        .patch(
+            "/tax_rates/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::pricing::tax_rates_update,
+        )
+        .delete(
+            "/tax_rates/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::pricing::tax_rates_destroy,
+        )
+        .get(
+            "/tax_categories",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::pricing::tax_categories_index,
+        )
+        .post(
+            "/tax_categories",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::pricing::tax_categories_create,
+        )
+        .get(
+            "/tax_categories/{id}",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::pricing::tax_categories_show,
+        )
+        .patch(
+            "/tax_categories/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::pricing::tax_categories_update,
+        )
+        .delete(
+            "/tax_categories/{id}",
+            Access::Permission(PermissionKey::from_static("write_settings")),
+            surfaces::admin::pricing::tax_categories_destroy,
+        )
+        .get(
+            "/orders/{id}/fees",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::pricing::fees_index,
+        )
+        .post(
+            "/orders/{id}/fees",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::pricing::fees_create,
+        )
+        .get(
+            "/orders/{id}/fees/{fee_id}",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::pricing::fees_show,
+        )
+        .patch(
+            "/orders/{id}/fees/{fee_id}",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::pricing::fees_update,
+        )
+        .delete(
+            "/orders/{id}/fees/{fee_id}",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::pricing::fees_destroy,
         )
         .finish();
     Router::new()

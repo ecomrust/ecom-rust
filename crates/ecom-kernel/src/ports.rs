@@ -410,6 +410,116 @@ pub mod dto {
         pub value_type: Option<String>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TaxTarget {
+        Line(Uuid),
+        Fulfillment(Uuid),
+        Fee(Uuid),
+    }
+
+    /// One amount a tax provider is asked to tax.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TaxableItem {
+        pub target: TaxTarget,
+        pub product_id: Option<Uuid>,
+        pub sku: Option<String>,
+        pub quantity: i32,
+        pub amount: String,
+        /// A non-negative magnitude taken off `amount`.
+        pub discount: String,
+        /// `None` uses the store's default category.
+        pub tax_category_id: Option<Uuid>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TaxRequest {
+        pub owner: PurchaseRef,
+        pub currency: String,
+        /// `None` uses the store's country.
+        pub destination: Option<TaxDestination>,
+        pub items: Vec<TaxableItem>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TaxQuote {
+        pub target: TaxTarget,
+        pub amount: String,
+        pub rate: String,
+        pub label: String,
+        pub included: bool,
+        pub pre_tax_amount: String,
+        pub taxability_reason: String,
+        pub country_code: Option<String>,
+        pub state_code: Option<String>,
+        pub tax_rate_id: Option<Uuid>,
+        pub provider: String,
+    }
+
+    /// A stored discount. `amount` is a non-negative magnitude.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DiscountLine {
+        pub id: Uuid,
+        pub promotion_id: Option<Uuid>,
+        pub target: AdjustmentTarget,
+        pub label: String,
+        pub code: Option<String>,
+        pub amount: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FeeLine {
+        pub id: Uuid,
+        pub label: String,
+        pub amount: String,
+        pub taxable: bool,
+        pub tax_category_id: Option<Uuid>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TaxLine {
+        pub id: Uuid,
+        pub target: TaxTarget,
+        pub name: String,
+        pub rate: String,
+        pub amount: String,
+        pub included: bool,
+    }
+
+    /// The discount, fee, and sale tax rows of a purchase.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Adjustments {
+        pub discounts: Vec<DiscountLine>,
+        pub fees: Vec<FeeLine>,
+        pub taxes: Vec<TaxLine>,
+    }
+
+    /// A coupon code attached to a purchase, `applied` or `pending`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AttachedCode {
+        pub promotion_id: Uuid,
+        pub code: String,
+        pub status: String,
+    }
+
+    /// What copying a purchase needs from its caller.
+    #[derive(Clone, Debug, Default)]
+    pub struct CopyMaps {
+        /// Source line id to copied line id.
+        pub lines: std::collections::HashMap<Uuid, Uuid>,
+        /// Promotions that produced the source's discounts.
+        pub promotions: Vec<Uuid>,
+    }
+
+    /// The components of one line's or fulfillment's total, as non-negative magnitudes.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct TargetTotals {
+        pub discount_total: String,
+        pub fee_total: String,
+        pub included_tax_total: String,
+        pub additional_tax_total: String,
+        pub pre_tax_amount: String,
+    }
+
     /// Marketplace company surface. Left unset until that phase.
     pub trait CompanyPort: Send + Sync {}
 
@@ -471,6 +581,16 @@ pub trait CatalogDomainPort: Send + Sync {
     async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
         let _ = (tx, ids);
         Err(missing("CatalogDomainPort"))
+    }
+    /// The tax category of each variant that has one, its own or else its product's.
+    async fn tax_categories(&self, tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, Uuid>, WorkflowError> {
+        let _ = (tx, variants);
+        Ok(HashMap::new())
+    }
+    /// Drop references to a tax category being deleted.
+    async fn clear_tax_category(&self, tx: &mut Tx, category: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, category);
+        Ok(())
     }
 }
 
@@ -581,6 +701,21 @@ pub trait PricingPort: Send + Sync {
         let _ = (tenant, dest, categories);
         Err(missing("PricingPort"))
     }
+    /// Quote tax through the tax provider. Callers hold no transaction.
+    async fn taxes(&self, tenant: &TenantContext, request: &TaxRequest) -> Result<Vec<TaxQuote>, WorkflowError> {
+        let _ = (tenant, request);
+        Err(missing("PricingPort"))
+    }
+    /// Replace the owner's sale tax lines. The caller has locked the purchase.
+    async fn store_taxes(&self, tx: &mut Tx, owner: PurchaseRef, currency: &str, quotes: &[TaxQuote]) -> Result<(), WorkflowError> {
+        let _ = (tx, owner, currency, quotes);
+        Err(missing("PricingPort"))
+    }
+    /// Refuse an id that names no live tax category and hold the category until commit.
+    async fn require_tax_category(&self, tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("PricingPort"))
+    }
     /// Evaluate the purchase's promotions and record which apply. The caller has locked the purchase.
     /// Takes shared locks on the candidate promotions in ascending id order.
     async fn promotions(
@@ -612,17 +747,48 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, owner, code);
         Err(missing("PricingPort"))
     }
-    /// Copy the cart's attached promotions onto the order and reserve a redemption for each
-    /// applied one, refusing an exhausted usage limit. Run it before payment, in a transaction
-    /// that has not called `promotions`, `apply_code`, or `remove_code`.
+    /// Copy the cart's attached promotions, discounts, fees, and tax lines onto the order and
+    /// reserve a redemption for each applied promotion and each of `maps.promotions`. Refuses an
+    /// exhausted usage limit or a promotion that no longer exists. Run it before payment, in a
+    /// transaction that has not called `promotions`, `apply_code`, or `remove_code`.
     async fn copy_purchase(
         &self,
         tx: &mut Tx,
         from: PurchaseRef,
         to: PurchaseRef,
+        maps: &CopyMaps,
     ) -> Result<(), WorkflowError> {
-        let _ = (tx, from, to);
+        let _ = (tx, from, to, maps);
         Err(missing("PricingPort"))
+    }
+    /// Replace the owner's promotion discounts. The caller has locked the purchase.
+    async fn store_discounts(&self, tx: &mut Tx, owner: PurchaseRef, currency: &str, discounts: &[PromotionDiscount]) -> Result<(), WorkflowError> {
+        let _ = (tx, owner, currency, discounts);
+        Err(missing("PricingPort"))
+    }
+    /// Bring the cart's store surcharge in line with the store setting and return its fees.
+    async fn fees(&self, tx: &mut Tx, purchase: &PromotionPurchase) -> Result<Vec<FeeLine>, WorkflowError> {
+        let _ = (tx, purchase);
+        Err(missing("PricingPort"))
+    }
+    async fn adjustments(&self, tx: &Tx, owner: PurchaseRef) -> Result<Adjustments, WorkflowError> {
+        let _ = (tx, owner);
+        Ok(Adjustments::default())
+    }
+    /// The coupon codes attached to the purchase, pending ones included.
+    async fn codes(&self, tx: &Tx, owner: PurchaseRef) -> Result<Vec<AttachedCode>, WorkflowError> {
+        let _ = (tx, owner);
+        Ok(Vec::new())
+    }
+    /// Whether `promotion` is eligible for `purchase`, whether or not it produced a discount.
+    async fn eligible(&self, tx: &Tx, purchase: &PromotionPurchase, promotion: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, purchase, promotion);
+        Err(missing("PricingPort"))
+    }
+    /// Delete the owner's discounts, fees, and tax lines before the owner itself is deleted.
+    async fn clear_adjustments(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<(), WorkflowError> {
+        let _ = (tx, owner);
+        Ok(())
     }
     /// Mark the order's redemptions of `promotions` consumed and drop its other reservations.
     /// A promotion without a reservation is checked against its usage limit first.
@@ -638,7 +804,7 @@ pub trait PricingPort: Send + Sync {
     /// Drop the owner's attached promotions and free its redemptions, reserved ones included.
     async fn release_purchase(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<(), WorkflowError> {
         let _ = (tx, owner);
-        Err(missing("PricingPort"))
+        Ok(())
     }
 }
 
@@ -675,6 +841,11 @@ pub trait CartPort: Send + Sync {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
     }
+    /// Recalculate totals the cart owes after an edit. Callers hold no transaction.
+    async fn settle_totals(&self, db: &crate::Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (db, ports, ctx, id);
+        Ok(())
+    }
     /// Requirements other than a missing payment that would stop the cart from checking out
     /// once a payment is applied to it.
     async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
@@ -701,6 +872,11 @@ pub trait OrderPort: Send + Sync {
     /// Lock the order row, which every fulfillment write takes before stock levels.
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
         let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
+    /// Re-sum a placed order's totals from its stored rows. The caller has locked the order.
+    async fn resum(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, ports, id);
         Err(missing("OrderPort"))
     }
     /// Recompute the order's fulfillment status.
@@ -780,6 +956,12 @@ pub trait PaymentPort: Send + Sync {
     async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
         let _ = (ctx, payment);
         Err(missing("PaymentPort"))
+    }
+    /// Return the cart's session payment after completion refused the cart for good.
+    /// The caller holds the cart lock. Returns whether a payment was released.
+    async fn release_refused(&self, tx: &mut Tx, cart: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(false)
     }
     /// Complete the carts a recorded inbound webhook paid for. Safe to repeat.
     async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {
@@ -873,6 +1055,11 @@ pub trait FulfillmentPort: Send + Sync {
     /// Cancel the order's unfulfilled fulfillments. The caller releases the order's stock.
     async fn cancel_for_order(&self, tx: &mut Tx, order: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, order);
+        Ok(())
+    }
+    /// Store the discount, fee, and tax components of an order's fulfillment.
+    async fn write_totals(&self, tx: &mut Tx, order: Uuid, fulfillment: Uuid, totals: &TargetTotals) -> Result<(), WorkflowError> {
+        let _ = (tx, order, fulfillment, totals);
         Ok(())
     }
     /// The order's fulfillment statuses and whether a live item is backordered.

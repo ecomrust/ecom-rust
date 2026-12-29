@@ -94,6 +94,10 @@ impl FulfillmentPort for Fulfillment {
         fulfill::cancel_for_order(tx, order).await
     }
 
+    async fn write_totals(&self, tx: &mut Tx, order: Uuid, fulfillment: Uuid, totals: &ecom_kernel::ports::dto::TargetTotals) -> Result<()> {
+        fulfill::write_totals(tx, order, fulfillment, totals).await
+    }
+
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<FulfillmentSummary> {
         fulfill::status_summary(tx, order).await
     }

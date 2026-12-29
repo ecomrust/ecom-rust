@@ -238,3 +238,31 @@ fn payment_routes_declare_their_access() {
         assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
     }
 }
+
+#[test]
+fn tax_and_fee_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    for (list, item, key) in [
+        ("/tax_categories", "/tax_categories/{id}", "settings"),
+        ("/tax_rates", "/tax_rates/{id}", "settings"),
+        ("/orders/{id}/fees", "/orders/{id}/fees/{fee_id}", "orders"),
+    ] {
+        for (method, path, mode) in [
+            (".get(", list, "read"),
+            (".post(", list, "write"),
+            (".get(", item, "read"),
+            (".patch(", item, "write"),
+            (".delete(", item, "write"),
+        ] {
+            let registration = format!("{method}\n            \"{path}\"");
+            let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);
+            assert!(chunk.contains(&format!("\"{mode}_{key}\"")), "{registration}");
+        }
+    }
+    let store = &LIB[..LIB.find("Surface::Admin").unwrap()];
+    for (method, path) in [(".post(", "/carts/{id}/discount_codes"), (".delete(", "/carts/{id}/discount_codes/{code}")] {
+        let registration = format!("{method}\n            \"{path}\"");
+        let chunk = registration_chunk(&store[store.find(&registration).expect(&registration)..]);
+        assert!(chunk.contains("Access::Purchase"), "{registration}");
+    }
+}

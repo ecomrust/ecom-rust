@@ -66,6 +66,19 @@ pub fn bytes(row: &sea_orm::QueryResult, col: &str) -> Result<Vec<u8>, String> {
 pub enum Arg {
     Id(Uuid),
     Int(i32),
+    OptId(Option<Uuid>),
+    Money(rust_decimal::Decimal),
+}
+
+impl From<Option<Uuid>> for Arg {
+    fn from(v: Option<Uuid>) -> Self {
+        Arg::OptId(v)
+    }
+}
+impl From<ecom_types::Money> for Arg {
+    fn from(v: ecom_types::Money) -> Self {
+        Arg::Money(v.amount.normalize())
+    }
 }
 
 impl From<Uuid> for Arg {
@@ -94,7 +107,8 @@ pub fn query(tx: &ecom_kernel::Tx, sql: &str, args: Vec<Arg>) -> sea_orm::Statem
         let n: usize = part[..digits].parse().expect("numbered placeholder");
         match (dialect, &params[n - 1]) {
             (Dialect::Sqlite, _) => text.push_str(&format!("?{n}")),
-            (Dialect::Postgres, Arg::Id(_)) => text.push_str(&format!("${n}::uuid")),
+            (Dialect::Postgres, Arg::Id(_) | Arg::OptId(_)) => text.push_str(&format!("${n}::uuid")),
+            (Dialect::Postgres, Arg::Money(_)) => text.push_str(&format!("CAST(${n} AS numeric)")),
             (Dialect::Postgres, _) => text.push_str(&format!("${n}")),
         }
         text.push_str(&part[digits..]);
@@ -104,6 +118,11 @@ pub fn query(tx: &ecom_kernel::Tx, sql: &str, args: Vec<Arg>) -> sea_orm::Statem
         .map(|arg| match arg {
             Arg::Id(id) => uuid_val(dialect, id),
             Arg::Int(n) => n.into(),
+            Arg::OptId(id) => match dialect {
+                Dialect::Postgres => id.map(|id| id.to_string()).into(),
+                Dialect::Sqlite => id.map(|id| id.as_bytes().to_vec()).into(),
+            },
+            Arg::Money(v) => crate::money_bind(dialect, v).expect("bounded money"),
         })
         .collect();
     sea_orm::Statement::from_sql_and_values(backend(dialect), text, values)

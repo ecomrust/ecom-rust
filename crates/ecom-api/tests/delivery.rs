@@ -680,8 +680,8 @@ async fn currencies_without_decimals_offer_configured_rates() {
         )
         .await;
     assert_eq!(status, 200, "{out}");
-    assert_eq!(out["delivery_total"], "500.00");
-    assert_eq!(out["total"], "520.00");
+    assert_eq!(out["delivery_total"], "500");
+    assert_eq!(out["total"], "520");
 }
 
 #[tokio::test]

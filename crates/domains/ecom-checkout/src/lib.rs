@@ -4,6 +4,7 @@ mod delivery;
 mod purchase;
 mod sql;
 mod token;
+mod totals;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
-use ecom_kernel::ports::{CartPort, FulfillmentPort, Ports};
+use ecom_kernel::ports::{CartPort, FulfillmentPort, Ports, PricingPort};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
 use rust_decimal::Decimal;
@@ -21,8 +22,11 @@ use uuid::Uuid;
 
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
-pub use delivery::{delivery_stale, refresh_delivery, select_delivery_rate};
+pub use delivery::{
+    body_stale, delivery_stale, refresh_delivery, refresh_totals, select_delivery_rate,
+};
 pub use purchase::{remove_item, update_item};
+pub use totals::{Totals, apply_code, purchase_totals, recalculate as recalculate_totals, remove_code};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
 pub fn name() -> &'static str {
@@ -57,6 +61,7 @@ pub struct CartBody {
     pub completed_at: Option<String>,
     pub order_id: Option<Uuid>,
     pub fulfillments: Vec<ecom_kernel::ports::dto::FulfillmentView>,
+    pub totals: Totals,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +95,7 @@ pub struct AddressInput {
 #[derive(Clone)]
 pub struct Checkout {
     pub fulfillment: std::sync::Arc<dyn FulfillmentPort>,
+    pub pricing: std::sync::Arc<dyn PricingPort>,
 }
 
 fn db_err(err: sea_orm::DbErr) -> WorkflowError {
@@ -190,7 +196,7 @@ pub async fn add_item(
             "quantity is invalid",
         ));
     }
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -294,7 +300,7 @@ pub async fn update(
     cart_id: Uuid,
     patch: UpdateCart,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     if let Some(email) = patch.email.as_deref() {
         let email = email.trim().to_ascii_lowercase();
         if email.is_empty() || email.len() > 254 || !email.contains('@') {
@@ -386,7 +392,7 @@ pub async fn associate(
     customer_id: Uuid,
     email: &str,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -424,6 +430,7 @@ pub async fn associate(
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    totals::mark_stale(tx, cart_id).await?;
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
@@ -533,7 +540,7 @@ async fn exists(tx: &Tx, statement: Statement) -> Result<bool, WorkflowError> {
 }
 
 /// Lock the cart and refuse edits while it is completed or being completed.
-async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, cart_id: Uuid) -> Result<(), WorkflowError> {
+async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dyn PricingPort, cart_id: Uuid) -> Result<(), WorkflowError> {
     lock_cart(tx, cart_id).await?;
     let completed = stmt(
         tx,
@@ -571,7 +578,7 @@ async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, cart_id: Uui
             if draft_is_live(tx, cart_id, order_id).await? {
                 return Err(in_progress());
             }
-            rollback_draft(tx, fulfillment, cart_id, order_id).await?;
+            rollback_draft(tx, fulfillment, pricing, cart_id, order_id).await?;
             let still = stmt(
                 tx,
                 "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
@@ -646,6 +653,7 @@ async fn draft_is_live(tx: &Tx, cart_id: Uuid, order_id: Uuid) -> Result<bool, W
 async fn rollback_draft(
     tx: &mut Tx,
     fulfillment: &dyn FulfillmentPort,
+    pricing: &dyn PricingPort,
     cart_id: Uuid,
     order_id: Uuid,
 ) -> Result<(), WorkflowError> {
@@ -675,6 +683,9 @@ async fn rollback_draft(
     if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
         return Ok(());
     }
+    let draft = ecom_kernel::ports::dto::PurchaseRef::Order(order_id);
+    pricing.release_purchase(tx, draft).await?;
+    pricing.clear_adjustments(tx, draft).await?;
     fulfillment.return_to_cart(tx, order_id, cart_id).await?;
     let values = [
         uuid_val(dialect, cart_id),
@@ -927,11 +938,11 @@ async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
     }
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), total = CAST($3 AS numeric) + delivery_total, totals_stale = FALSE, delivery_quote_fingerprint = NULL, updated_at = now() \
+            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), total = CAST($3 AS numeric) + delivery_total, totals_stale = TRUE, lock_version = lock_version + 1, delivery_quote_fingerprint = NULL, updated_at = now() \
              WHERE store_id = $4::uuid AND id = $5::uuid"
         }
         Dialect::Sqlite => {
-            "UPDATE carts SET total_quantity = ?, item_total = ?, total = ? + delivery_total, totals_stale = 0, delivery_quote_fingerprint = NULL, updated_at = datetime('now') \
+            "UPDATE carts SET total_quantity = ?, item_total = ?, total = ? + delivery_total, totals_stale = 1, lock_version = lock_version + 1, delivery_quote_fingerprint = NULL, updated_at = datetime('now') \
              WHERE store_id = ? AND id = ?"
         }
     };
@@ -952,8 +963,12 @@ async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
     Ok(())
 }
 
+fn is_country(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, WorkflowError> {
-    if input.city.trim().is_empty() || input.country_code.trim().len() != 2 {
+    if input.city.trim().is_empty() || !is_country(input.country_code.trim()) {
         return Err(WorkflowError::new("validation_error", "address is invalid"));
     }
     let id = Uuid::now_v7();
@@ -1029,11 +1044,25 @@ async fn load_body(
     cart_id: Uuid,
     completing: bool,
 ) -> Result<CartBody, WorkflowError> {
+    let (body, version) = read_body(tx, ports, cart_id, completing).await?;
+    // Each statement of an unlocked read can see a newer cart.
+    if totals::version(tx, cart_id).await? != version {
+        return Ok(read_body(tx, ports, cart_id, completing).await?.0);
+    }
+    Ok(body)
+}
+
+async fn read_body(
+    tx: &Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    completing: bool,
+) -> Result<(CartBody, i32), WorkflowError> {
     let dialect = tx.dialect();
     let completed_at = ecom_db::dialect::rfc3339_expr(dialect, "c.completed_at");
     let sql = format!(
         "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.total, c.total_quantity, \
-         c.delivery_method_id, c.ship_address_id, c.customer_id, c.totals_stale, {completed_at} AS completed_at, \
+         c.delivery_method_id, c.ship_address_id, c.customer_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
          (SELECT o.id FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id AND c.completed_at IS NOT NULL) AS order_id \
          FROM carts c WHERE c.store_id = $1 AND c.id = $2"
     );
@@ -1077,7 +1106,8 @@ async fn load_body(
         Some(id) => load_address(tx, id).await?,
         None => None,
     };
-    Ok(CartBody {
+    let version = row.try_get("", "lock_version").map_err(db_err)?;
+    let body = CartBody {
         id: cart_id,
         email,
         currency,
@@ -1096,8 +1126,10 @@ async fn load_body(
         totals_stale: sql::flag(&row, "totals_stale").map_err(parse_err)?,
         order_id,
         fulfillments,
+        totals: purchase_totals(tx, &*ports.pricing, ecom_kernel::ports::dto::PurchaseRef::Cart(cart_id)).await?,
         completed_at,
-    })
+    };
+    Ok((body, version))
 }
 
 /// The order's shipping address and its id.
@@ -1402,7 +1434,7 @@ impl CartPort for Checkout {
     }
 
     async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        guard_edit(tx, &*self.fulfillment, id).await?;
+        guard_edit(tx, &*self.fulfillment, &*self.pricing, id).await?;
         self.cart(tx, id).await
     }
 
@@ -1442,11 +1474,22 @@ impl CartPort for Checkout {
         complete_as(db, ports, ctx, id, None, None, Some(payment)).await.map(|_| ())
     }
 
+    async fn settle_totals(&self, db: &Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
+        let tx = db.begin_read(ctx).await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let owed = totals::is_stale(&tx, id).await?;
+        tx.commit().await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        if owed {
+            refresh_delivery(db, ports, ctx, id).await?;
+        }
+        Ok(())
+    }
+
     async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
         let body = load_body(tx, ports, id, true).await?;
         // A paid cart keeps the delivery it was priced with when its quote went stale.
         let requoted = body.requirements.iter().any(|r| r.code == "delivery_unavailable")
-            && delivery::delivery_stale(tx, ports, id).await?;
+            && ports.fulfillment.is_stale(tx, id).await?
+            && delivery::editable(tx, ports, id).await?;
         let mut out: Vec<Requirement> = body
             .requirements
             .into_iter()
@@ -1455,6 +1498,10 @@ impl CartPort for Checkout {
             .collect();
         if requoted && body.delivery_method_id.is_none() {
             out.push(Requirement { code: "delivery_method_required".into() });
+        }
+        // A cart holding a payment cannot be recalculated.
+        if body.totals_stale && body.completed_at.is_none() && !delivery::editable(tx, ports, id).await? {
+            out.push(Requirement { code: "totals_stale".into() });
         }
         Ok(out)
     }
@@ -1521,8 +1568,38 @@ async fn complete_as(
     payment: Option<Uuid>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let changed = || WorkflowError::new("cart_changed", "cart delivery keeps changing");
+    let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
+    let tx = db.begin(ctx).await.map_err(internal)?;
+    authorize_shopper(&tx, cart_id, shopper).await?;
+    // Read before the refresh, so a sibling's decline during it is still noticed.
+    let seen = cart_payment(&tx, cart_id).await?;
+    let open = exists(
+        &tx,
+        sql::query(
+            &tx,
+            "SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND completed_at IS NULL",
+            vec![cart_id.into()],
+        ),
+    )
+    .await?;
+    tx.commit().await.map_err(internal)?;
+    // A session payment pays the total its session was opened with.
+    if open && payment.is_none() && let Err(err) = refresh_totals(db, ports, ctx, cart_id).await {
+        let tx = db.begin(ctx).await.map_err(internal)?;
+        let settled = !matches!(replay_complete(&tx, ports, cart_id).await, Ok(Replay::None));
+        tx.commit().await.map_err(internal)?;
+        // An overlapping complete that settled this cart is replayed below.
+        if !settled {
+            return Err(if err.code == "concurrent_update" {
+                changed()
+            } else {
+                err
+            });
+        }
+    }
+    let mut seen = Some(seen);
     for _ in 0..4 {
-        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected_total, payment).await;
+        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected_total, payment, seen.take()).await;
         match attempt {
             Err(err) if err.code == delivery::STALE => {
                 match refresh_delivery(db, ports, ctx, cart_id).await {
@@ -1544,6 +1621,7 @@ async fn complete_once(
     shopper: Shopper<'_>,
     expected_total: Option<&str>,
     payment: Option<Uuid>,
+    seen: Option<Option<PaymentAttempt>>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let tx = db
         .begin(ctx)
@@ -1553,7 +1631,10 @@ async fn complete_once(
         let _ = tx.rollback().await;
         return Err(err);
     }
-    let seen = cart_payment(&tx, cart_id).await?;
+    let seen = match seen {
+        Some(seen) => seen,
+        None => cart_payment(&tx, cart_id).await?,
+    };
     let mut tx = tx;
     if let Some(payment) = payment {
         // Decide under the cart lock whether this payment still pays the cart.
@@ -1657,9 +1738,10 @@ async fn complete_once(
         if draft_is_live(&tx, cart_id, existing.order_id).await? {
             live = Some(existing);
         } else {
-            rollback_draft(&mut tx, &*ports.fulfillment, cart_id, existing.order_id).await?;
+            rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, existing.order_id).await?;
         }
     }
+    let fresh = live.is_none();
     let draft = match live {
         Some(existing) => {
             // Resuming a draft whose payment never started would take that payment now.
@@ -1708,6 +1790,10 @@ async fn complete_once(
                     "checkout requirements are unmet",
                 ));
             }
+            if locked.totals_stale {
+                let err = WorkflowError::new("cart_changed", "cart totals are owed");
+                return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+            }
             let view = ports.cart.cart(&tx, cart_id).await?;
             mark_completing(&mut tx, cart_id).await?;
             let draft = ports.order.create_from_cart(&mut tx, &view).await?;
@@ -1715,7 +1801,19 @@ async fn complete_once(
             draft
         }
     };
-    ports.payment.sync_owner(&mut tx, draft.order_id).await?;
+    if let Err(err) = ports.payment.sync_owner(&mut tx, draft.order_id).await {
+        if fresh && matches!(err.code, "cart_changed" | "payment_failed" | "checkout_incomplete") {
+            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+        }
+        return Err(err);
+    }
+    if fresh && let Err(err) = totals::copy_to_draft(&mut tx, ports, cart_id, draft.order_id).await {
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable" | "validation_error") {
+            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+        }
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
@@ -1761,6 +1859,42 @@ async fn complete_once(
     finish_order(db, ports, ctx, cart_id, draft.order_id).await
 }
 
+/// Abandon a draft the cart can never become. A session payment on the cart goes back to the shopper.
+async fn refuse_draft(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    tx: Tx,
+    cart_id: Uuid,
+    err: WorkflowError,
+) -> WorkflowError {
+    let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
+    let held = cart_payment(&tx, cart_id).await;
+    let _ = tx.rollback().await;
+    let release = async {
+        let mut tx = db.begin(ctx).await.map_err(internal)?;
+        lock_cart(&mut tx, cart_id).await?;
+        let now = cart_payment(&tx, cart_id).await?;
+        let same = held?.zip(now).is_some_and(|(a, b)| a.id == b.id);
+        if same && ports.order.for_cart(&tx, cart_id).await?.is_none() {
+            ports.payment.release_refused(&mut tx, cart_id).await?;
+        }
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable")
+            && delivery::editable(&tx, ports, cart_id).await?
+        {
+            // Show the shopper the total without the lost discount.
+            totals::mark_stale(&tx, cart_id).await?;
+        }
+        tx.commit().await.map_err(internal)
+    };
+    if let Err(failed) = release.await {
+        return failed;
+    }
+    // The next read of the cart retries a recalculation that fails here.
+    let _ = refresh_delivery(db, ports, ctx, cart_id).await;
+    err
+}
+
 /// Roll back a failed draft. Returns whether the draft still existed.
 async fn abandon_draft(
     db: &Db,
@@ -1784,7 +1918,7 @@ async fn abandon_draft(
         ),
     )
     .await?;
-    rollback_draft(&mut tx, &*ports.fulfillment, cart_id, order_id).await?;
+    rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, order_id).await?;
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
@@ -1817,6 +1951,13 @@ async fn finish_order(
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
         return Ok(placed);
+    }
+    if let Err(err) = totals::consume(&mut tx, ports, order_id).await {
+        let _ = tx.rollback().await;
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable") {
+            release_unfillable_draft(db, ports, ctx, cart_id, order_id).await?;
+        }
+        return Err(err);
     }
     let items = stock_items(&tx, order_id).await?;
     if let Err(err) = ports.inventory.allocate(&mut tx, order_id, &items).await {
@@ -1861,7 +2002,7 @@ async fn release_unfillable_draft(
         Err(err) => return Err(err),
     }
     if ports.payment.unapply_session_payment(&mut tx, order_id).await? {
-        rollback_draft(&mut tx, &*ports.fulfillment, cart_id, order_id).await?;
+        rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, order_id).await?;
     }
     tx.commit()
         .await

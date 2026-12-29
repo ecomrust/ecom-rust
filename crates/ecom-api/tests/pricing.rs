@@ -12,6 +12,7 @@ struct Shop {
     state: AppState,
     store_id: Uuid,
     token: String,
+    publishable: String,
     app: axum::Router,
     files: std::path::PathBuf,
 }
@@ -50,6 +51,7 @@ async fn shop() -> Shop {
         state,
         store_id: setup.store_id,
         token: setup.access_token,
+        publishable: setup.publishable_key,
         files,
     }
 }
@@ -498,4 +500,142 @@ async fn deleting_a_variant_removes_its_price() {
     assert!(left[&v].is_empty());
     tx.commit().await.unwrap();
     assert_eq!(rows(&shop.get("/prices").await).len(), 1);
+}
+
+impl Shop {
+    async fn store(&self, method: &str, path: &str, token: &str, key: Option<&str>, body: Value) -> (u16, Value) {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/store{path}"))
+            .header("x-ecom-api-key", &self.publishable)
+            .header("content-type", "application/json");
+        if !token.is_empty() {
+            builder = builder.header("x-ecom-cart-token", token);
+        }
+        if let Some(key) = key {
+            builder = builder.header("idempotency-key", key);
+        }
+        let payload = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
+        let response = self.app.clone().oneshot(builder.body(axum::body::Body::from(payload)).unwrap()).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn cart(&self) -> (String, String) {
+        let product = self.ok("POST", "/products", json!({"name": "Tote", "price": {"amount": "20.00"}, "stock": 5})).await;
+        self.ok("POST", &format!("/products/{}/activate", id(&product)), json!({})).await;
+        let (_, cart) = self.store("POST", "/carts", "", None, json!({})).await;
+        let path = format!("/carts/{}", id(&cart));
+        let token = cart["token"].as_str().unwrap().to_string();
+        let (status, out) = self
+            .store("POST", &format!("{path}/items"), &token, None, json!({"variant_id": variant(&product), "quantity": 1}))
+            .await;
+        assert_eq!(status, 200, "{out}");
+        (path, token)
+    }
+}
+
+fn off(percent: &str) -> Value {
+    json!([{"kind": "order_discount", "calculator": {"kind": "flat_percent_item_total", "config": {"percent": percent}}}])
+}
+
+#[tokio::test]
+async fn apply_coupon_replay() {
+    let shop = shop().await;
+    shop.ok("POST", "/promotions", json!({"name": "Save", "code": "SAVE10", "actions": off("10")})).await;
+    shop.ok("POST", "/promotions", json!({"name": "Small", "code": "SMALL", "actions": off("5")})).await;
+    shop.ok(
+        "POST",
+        "/promotions",
+        json!({"name": "Big", "code": "BIG", "rules": [{"kind": "item_total", "config": {"amount_min": "100"}}], "actions": off("50")}),
+    )
+    .await;
+    let (cart, token) = shop.cart().await;
+    let codes = format!("{cart}/discount_codes");
+    let body = json!({"code": " save10 "});
+
+    let (status, _) = shop.store("POST", &codes, "", None, body.clone()).await;
+    assert!(status == 401 || status == 404, "{status}");
+    let (status, out) = shop.store("POST", &codes, &token, None, json!({"code": "nope"})).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("coupon_code_not_found")));
+
+    let (status, applied) = shop.store("POST", &codes, &token, Some("apply-1"), body.clone()).await;
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["total"], "18.00");
+    assert_eq!(applied["discount_codes"], json!([{"code": "save10", "status": "applied"}]));
+    let (status, replay) = shop.store("POST", &codes, &token, Some("apply-1"), body.clone()).await;
+    assert_eq!((status, &replay), (200, &applied));
+
+    let (status, out) = shop.store("POST", &codes, &token, None, body.clone()).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("coupon_code_already_applied")));
+    let (status, out) = shop.store("POST", &codes, &token, None, json!({"code": "small"})).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("coupon_code_better_exists")));
+    let (status, out) = shop.store("POST", &codes, &token, None, json!({"code": "big"})).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["discount_codes"][1], json!({"code": "big", "status": "pending"}));
+
+    let (status, out) = shop.store("DELETE", &format!("{codes}/SAVE10"), &token, Some("remove-1"), Value::Null).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["total"], "20.00");
+    assert_eq!(out["discount_codes"], json!([{"code": "big", "status": "pending"}]));
+
+    let mut limited = false;
+    for _ in 0..25 {
+        let (status, _) = shop.store("POST", &codes, &token, None, json!({"code": "guess"})).await;
+        if status == 429 {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited);
+}
+
+#[tokio::test]
+async fn tax_rate_crud() {
+    let shop = shop().await;
+    let listed = shop.get("/tax_categories").await;
+    assert_eq!(rows(&listed).len(), 1);
+    let default = id(&rows(&listed)[0]);
+    assert_eq!(rows(&listed)[0]["is_default"], true);
+    let (status, out) = shop.call("DELETE", &format!("/tax_categories/{default}"), Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("cannot_delete_default_tax_category")));
+
+    let (status, reduced) = shop.call("POST", "/tax_categories", json!({"name": "Reduced", "is_default": false})).await;
+    assert_eq!(status, 201, "{reduced}");
+    let category = format!("/tax_categories/{}", id(&reduced));
+    assert_eq!(shop.get(&category).await["name"], "Reduced");
+    assert_eq!(shop.ok("PATCH", &category, json!({"name": "Low"})).await["name"], "Low");
+
+    let input = json!({"name": "State", "rate": "0.0825", "tax_category_id": id(&reduced), "country_code": "US", "state_code": "ca"});
+    let (status, rate) = send(&shop.app, &shop.token, shop.store_id, "POST", "/tax_rates", Some("rate-1"), input.clone()).await;
+    assert_eq!(status, 201, "{rate}");
+    let (_, again) = send(&shop.app, &shop.token, shop.store_id, "POST", "/tax_rates", Some("rate-1"), input).await;
+    assert_eq!(again, rate);
+    assert_eq!((&rate["rate"], &rate["state_code"]), (&json!("0.0825"), &json!("CA")));
+    let path = format!("/tax_rates/{}", id(&rate));
+    assert_eq!(shop.get(&path).await, rate);
+    assert_eq!(rows(&shop.get(&format!("/tax_rates?filter[tax_category_id][eq]={}", id(&reduced))).await).len(), 1);
+    let patched = shop.ok("PATCH", &path, json!({"rate": "0.05", "state_code": null})).await;
+    assert_eq!((&patched["rate"], &patched["state_code"]), (&json!("0.05"), &Value::Null));
+    for bad in [json!({"name": "X", "rate": "-0.1"}), json!({"name": "X", "rate": "0.123456"}), json!({"name": "X", "rate": "0.1", "state_code": "CA"})] {
+        assert_eq!(shop.call("POST", "/tax_rates", bad).await.0, 422);
+    }
+    assert_eq!(shop.call("POST", "/tax_rates", json!({"name": "state", "rate": "0.1"})).await.1["error"]["code"], "name_taken");
+
+    let product = shop.ok("POST", "/products", json!({"name": "Tea", "price": {"amount": "5"}, "tax_category_id": id(&reduced)})).await;
+    assert_eq!(product["tax_category_id"], id(&reduced));
+    let product_path = format!("/products/{}", id(&product));
+    let variant_path = format!("{product_path}/variants/{}", variant(&product));
+    assert_eq!(shop.ok("PATCH", &variant_path, json!({"tax_category_id": default})).await["tax_category_id"], default);
+    assert_eq!(shop.ok("PATCH", &variant_path, json!({"tax_category_id": null})).await["tax_category_id"], Value::Null);
+    assert_eq!(shop.call("PATCH", &product_path, json!({"tax_category_id": Uuid::now_v7()})).await.0, 422);
+
+    let reader = shop.key(&["read_settings"]).await;
+    assert_eq!(send(&shop.app, &reader, shop.store_id, "POST", "/tax_rates", None, json!({"name": "Y", "rate": "0.1"})).await.0, 403);
+
+    assert_eq!(shop.call("DELETE", &path, Value::Null).await.0, 204);
+    assert_eq!(shop.call("GET", &path, Value::Null).await.0, 404);
+    assert_eq!(shop.call("DELETE", &category, Value::Null).await.0, 204);
+    assert_eq!(shop.get(&product_path).await["tax_category_id"], Value::Null);
 }

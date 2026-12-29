@@ -245,6 +245,28 @@ pub(crate) async fn finalize(tx: &mut Tx, order: Uuid) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn write_totals(tx: &Tx, order: Uuid, fulfillment: Uuid, t: &ecom_kernel::ports::dto::TargetTotals) -> Result<()> {
+    let parse = |raw: &str| raw.parse::<Decimal>().map_err(sql::db_err);
+    // Fulfillments store discounts as a negative amount.
+    exec(
+        tx,
+        "UPDATE fulfillments SET discount_total = $4, fee_total = $5, included_tax_total = $6, \
+         additional_tax_total = $7, pre_tax_amount = $8, updated_at = now() \
+         WHERE store_id = $1 AND order_id = $2 AND id = $3",
+        vec![
+            order.into(),
+            fulfillment.into(),
+            (-parse(&t.discount_total)?).into(),
+            parse(&t.fee_total)?.into(),
+            parse(&t.included_tax_total)?.into(),
+            parse(&t.additional_tax_total)?.into(),
+            parse(&t.pre_tax_amount)?.into(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn status_summary(tx: &Tx, order: Uuid) -> Result<FulfillmentSummary> {
     let statuses = all(
         tx,
