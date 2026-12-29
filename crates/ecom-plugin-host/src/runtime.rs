@@ -231,6 +231,7 @@ impl Runtime {
             deadline: Instant::now() + limit,
             services: self.services.clone(),
             http_requests: 0,
+            smtp_sends: 0,
             secrets_seen: Vec::new(),
         });
 

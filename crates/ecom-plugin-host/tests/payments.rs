@@ -58,6 +58,12 @@ async fn install_bundled_ecom_payments() {
     host.install("bundled:ecom.payments")
         .await
         .expect("install bundled ecom.payments");
+    let info = host
+        .provider_info("payment", "offline")
+        .await
+        .expect("provider info");
+    assert_eq!(info.storefront_adapter.as_deref(), Some("offline"));
+    assert_eq!(info.features, ["source_optional"]);
 
     let tenant = TenantContext::new(Uuid::now_v7(), "test");
     let input = serde_json::json!({

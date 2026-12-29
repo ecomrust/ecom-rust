@@ -13,3 +13,5 @@ default_enabled = true
 contract = "payment"
 key = "offline"
 label = "Offline"
+features = ["source_optional"]
+storefront_adapter = "offline"

@@ -10,7 +10,7 @@ mod runtime;
 use ecom_db::Pool;
 use ecom_kernel::{
     CoreServices, PluginHost, PluginInvokeError, PluginSnapshot, Plugins, ProviderCall,
-    TenantContext,
+    ProviderInfo, TenantContext,
 };
 use std::sync::Arc;
 
@@ -150,6 +150,27 @@ impl PluginHost for Host {
             })
     }
 
+    async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
+        let contract = runtime::contract_name(contract)?;
+        let mut found = self.inner.provider(contract, provider);
+        if found.is_none() {
+            self.inner.reload_installed().await.ok()?;
+            found = self.inner.provider(contract, provider);
+        }
+        let (plugin, key) = found?;
+        let declared = plugin.manifest.providers.iter().find(|offered| {
+            offered.key == key && runtime::contract_name(&offered.contract) == Some(contract)
+        })?;
+        Some(ProviderInfo {
+            plugin_id: plugin.manifest.id.clone(),
+            key,
+            label: declared.label.clone(),
+            features: declared.features.clone(),
+            storefront_adapter: declared.storefront_adapter.clone(),
+            secrets: declared.secrets.clone(),
+        })
+    }
+
     fn attach_core_services(&self, services: Arc<dyn CoreServices>) {
         self.inner.runtime.services.set_core(services);
     }
@@ -264,5 +285,33 @@ mod tests {
         let replaced = charge(&host, "pay_4", none).await;
         assert_eq!(replaced["reference"], "fixture-charge-pay_4");
         assert_eq!(compiles(), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_bare_provider_keys_resolve_to_nothing() {
+        let pool = ecom_db::connect("sqlite::memory:").await.expect("pool");
+        let host = Host::new(pool).expect("host");
+        let mut package = bundled_package("ecom.tax").expect("bundled tax");
+        host.inner
+            .cache_package(&package, None)
+            .await
+            .expect("cache");
+        let info = host
+            .provider_info("tax", "internal")
+            .await
+            .expect("tax info");
+        assert_eq!(info.plugin_id, "ecom.tax");
+
+        let pre = host
+            .inner
+            .provider("tax", "internal")
+            .and_then(|(plugin, _)| plugin.instance);
+        package.manifest.id = "ecom.other".into();
+        host.inner
+            .cache_package(&package, pre)
+            .await
+            .expect("cache");
+        assert!(host.inner.provider("tax", "internal").is_none());
+        assert!(host.inner.provider("tax", "ecom.other:internal").is_some());
     }
 }

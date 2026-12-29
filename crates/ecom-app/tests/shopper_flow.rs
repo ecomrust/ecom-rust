@@ -44,11 +44,8 @@ async fn shopper_browses_buys_and_cancels_through_the_store_api() {
     let secrets = ecom_app::secrets::resolve_secrets(&config, &home).unwrap();
     std::fs::remove_dir_all(&home).unwrap();
 
-    let host = ecom_plugin_host::Host::new(pool.clone()).unwrap();
-    host.ensure_bundled("ecom.payments").await.unwrap();
-    host.reload_installed().await.unwrap();
     let db = Db::new(pool);
-    let plugins: Arc<Plugins> = Arc::new(host.plugins());
+    let plugins: Arc<Plugins> = ecom_test_support::fixture_plugins(&db).await;
     let kernel = Kernel::with_ports(db.clone(), plugins.clone(), ecom_app::commerce_ports(db.clone(), plugins));
     let api = ecom_api::AppState::new(db.clone(), secrets.keys.clone(), kernel).with_settings(secrets.settings.clone());
     let setup = consume_setup(

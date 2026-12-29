@@ -79,9 +79,6 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let db = ecom_kernel::Db::new(pool.clone());
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
-        plugins.attach_core_services(std::sync::Arc::new(ecom_kernel::plugins::PortServices::new(
-            &ports,
-        )));
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
         let _ = kernel.plugins.snapshot();
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)

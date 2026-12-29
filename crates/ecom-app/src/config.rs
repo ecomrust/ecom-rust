@@ -358,11 +358,19 @@ impl Default for Config {
 }
 
 pub fn load_config() -> Result<Config, figment::Error> {
-    let config = extract_config(
-        Figment::from(Serialized::defaults(Config::default()))
-            .merge(Toml::file("ecom.toml"))
-            .merge(Env::prefixed("ECOM_").split("__")),
-    )?;
+    let mut figment = Figment::from(Serialized::defaults(Config::default()))
+        .merge(Toml::file("ecom.toml"))
+        .merge(Env::prefixed("ECOM_").split("__"));
+    // Figment parses numeric-looking values, which would reject or alter credentials.
+    for (var, key) in [
+        ("ECOM_MAIL__SMTP__USERNAME", "mail.smtp.username"),
+        ("ECOM_MAIL__SMTP__PASSWORD", "mail.smtp.password"),
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            figment = figment.merge(Serialized::default(key, raw));
+        }
+    }
+    let config = extract_config(figment)?;
     validate_mode(&config.mode)?;
     trusted_proxies(&config.server)?;
     host_config(&config)?;

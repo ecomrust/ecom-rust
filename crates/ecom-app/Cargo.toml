@@ -33,7 +33,7 @@ ecom-orders = { path = "../domains/ecom-orders" }
 ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-checkout = { path = "../domains/ecom-checkout" }
 async-trait = { workspace = true }
-ecom-test-support = { path = "../ecom-test-support" }
+ecom-test-support = { path = "../ecom-test-support", features = ["plugin-host"] }
 http-body-util = { workspace = true }
 sea-orm = { workspace = true }
 tokio = { workspace = true, features = ["time"] }

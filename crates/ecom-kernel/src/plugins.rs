@@ -63,6 +63,17 @@ pub struct ProviderCall {
     pub payload: Value,
 }
 
+/// What a provider's manifest declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderInfo {
+    pub plugin_id: String,
+    pub key: String,
+    pub label: Option<String>,
+    pub features: Vec<String>,
+    pub storefront_adapter: Option<String>,
+    pub secrets: Vec<String>,
+}
+
 /// Core data the plugin host serves to guests through its host imports.
 #[async_trait::async_trait]
 pub trait CoreServices: Send + Sync {
@@ -145,6 +156,11 @@ pub trait PluginHost: Send + Sync {
         })
     }
 
+    async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
+        let _ = (contract, provider);
+        None
+    }
+
     fn attach_core_services(&self, services: Arc<dyn CoreServices>) {
         let _ = services;
     }
@@ -182,6 +198,10 @@ impl Plugins {
         call: ProviderCall,
     ) -> Result<Value, PluginInvokeError> {
         self.inner.invoke_provider(tenant, call).await
+    }
+
+    pub async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
+        self.inner.provider_info(contract, provider).await
     }
 
     pub fn attach_core_services(&self, services: Arc<dyn CoreServices>) {

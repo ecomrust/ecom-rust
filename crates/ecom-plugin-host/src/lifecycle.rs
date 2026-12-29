@@ -123,11 +123,16 @@ impl HostInner {
                 .filter(|plugin| offers(plugin, key))
                 .map(|plugin| (plugin.clone(), key.to_string()));
         }
-        plugins
+        let matches: Vec<&CachedPlugin> = plugins
             .values()
             .filter(|plugin| offers(plugin, provider))
-            .max_by_key(|plugin| plugin.bundled)
-            .map(|plugin| (plugin.clone(), provider.to_string()))
+            .collect();
+        let bundled: Vec<&CachedPlugin> = matches.iter().copied().filter(|p| p.bundled).collect();
+        let candidates = if bundled.is_empty() { matches } else { bundled };
+        match candidates.as_slice() {
+            [only] => Some(((*only).clone(), provider.to_string())),
+            _ => None,
+        }
     }
 }
 
@@ -193,7 +198,8 @@ async fn persist_install(
     let dialect = host.pool.dialect();
     let tx = host.pool.begin_global().await?;
     let plugin_id = Uuid::now_v7();
-    let version_id = Uuid::now_v7();
+    let mut version_id = Uuid::now_v7();
+    let mut reused = false;
     let change_id = Uuid::now_v7();
     let digest = digest_hex(&package.component);
     let publisher = package
@@ -273,7 +279,40 @@ async fn persist_install(
                 tx.rollback().await?;
                 return Ok(());
             }
-            tx.conn()
+            if replacing.is_some() {
+                let reactivated = tx
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "UPDATE plugin_versions SET version = $1, host_api = $2, status = 'active', \
+                         storage_key = $3, source_kind = $4, source_ref = $5, manifest = $6::jsonb, \
+                         installed_by = $7, approved_by = $7, approved_at = now(), activated_at = now(), \
+                         updated_at = now() WHERE plugin_id = $8::uuid AND digest = $9 RETURNING id::text AS id",
+                        [
+                            package.manifest.version.clone().into(),
+                            package.manifest.host_api.clone().into(),
+                            storage_key.clone().into(),
+                            package.source_kind.to_string().into(),
+                            package.source_ref.clone().into(),
+                            manifest_json.clone().into(),
+                            installed_by.to_string().into(),
+                            stored_id.clone().into(),
+                            digest.clone().into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                if let Some(row) = reactivated {
+                    let id: String = row
+                        .try_get("", "id")
+                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                    version_id = Uuid::parse_str(&id)
+                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                    reused = true;
+                }
+            }
+            if !reused {
+                tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     "INSERT INTO plugin_versions \
@@ -295,6 +334,7 @@ async fn persist_install(
                 ))
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            }
             tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
@@ -381,7 +421,42 @@ async fn persist_install(
                 tx.rollback().await?;
                 return Ok(());
             }
-            tx.conn()
+            if replacing.is_some() {
+                let reactivated = tx
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE plugin_versions SET version = ?, host_api = ?, status = 'active', \
+                         storage_key = ?, source_kind = ?, source_ref = ?, manifest = ?, \
+                         installed_by = ?, approved_by = ?, approved_at = datetime('now'), \
+                         activated_at = datetime('now'), updated_at = datetime('now') \
+                         WHERE plugin_id = ? AND digest = ? RETURNING id",
+                        [
+                            package.manifest.version.clone().into(),
+                            package.manifest.host_api.clone().into(),
+                            storage_key.clone().into(),
+                            package.source_kind.to_string().into(),
+                            package.source_ref.clone().into(),
+                            manifest_json.clone().into(),
+                            installed_by.to_string().into(),
+                            installed_by.to_string().into(),
+                            stored_id.clone().into(),
+                            digest.clone().into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                if let Some(row) = reactivated {
+                    let id: Vec<u8> = row
+                        .try_get("", "id")
+                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                    version_id = Uuid::from_slice(&id)
+                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                    reused = true;
+                }
+            }
+            if !reused {
+                tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
                     "INSERT INTO plugin_versions \
@@ -404,6 +479,7 @@ async fn persist_install(
                 ))
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            }
             tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,

@@ -12,12 +12,17 @@ fn main() {
     build_fixture_guest(
         &fixtures.join("payment-charge"),
         "ecom_fixture_payment.wasm",
-        "--cfg\u{1f}ecom_plugin_payment",
+        &["--cfg", "ecom_plugin_payment"],
     );
-    build_fixture_guest(&fixtures.join("email-send"), "ecom_fixture_email.wasm", "");
+    build_fixture_guest(&fixtures.join("email-send"), "ecom_fixture_email.wasm", &[]);
+    build_fixture_guest(
+        &fixtures.join("delivery-rate"),
+        "ecom_fixture_delivery.wasm",
+        &[],
+    );
 }
 
-fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &str) {
+fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &[&str]) {
     println!(
         "cargo:rerun-if-changed={}",
         dir.join("Cargo.toml").display()
@@ -28,18 +33,8 @@ fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &str) 
     );
     println!("cargo:rerun-if-changed={}", dir.join("src").display());
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut command = Command::new(cargo);
-    command.args([
-        "build",
-        "--release",
-        "--manifest-path",
-        dir.join("Cargo.toml").to_str().unwrap(),
-        "--target",
-        "wasm32-wasip2",
-    ]);
-    command.env_remove("RUSTFLAGS");
-    command.env("CARGO_ENCODED_RUSTFLAGS", rustflags);
+    let repo = dir.join("../../../../..");
+    let mut command = guest_build(&repo, dir, rustflags);
     let status = command
         .status()
         .unwrap_or_else(|_| panic!("build fixture guest"));
@@ -81,19 +76,7 @@ fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str) {
     );
     println!("cargo:rerun-if-changed={}", repo.join("wit/v1").display());
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut command = Command::new(cargo);
-    command.args([
-        "build",
-        "--release",
-        "--manifest-path",
-        guest.join("Cargo.toml").to_str().unwrap(),
-        "--target",
-        "wasm32-wasip2",
-    ]);
-    command.env_remove("RUSTFLAGS");
-    // An empty encoded value keeps the parent build's flags out of the guest.
-    command.env("CARGO_ENCODED_RUSTFLAGS", "");
+    let mut command = guest_build(repo, &guest, &[]);
     let status = command
         .status()
         .unwrap_or_else(|_| panic!("build bundled {id} guest"));
@@ -109,4 +92,39 @@ fn build_guest(repo: &std::path::Path, id: &str, wasm_name: &str) {
     fs::create_dir_all(&out).unwrap();
     fs::copy(&built, out.join("component.wasm")).expect("place guest wasm at component.wasm");
     fs::copy(guest.join("plugin.toml"), out.join("plugin.toml")).expect("copy plugin.toml");
+}
+
+/// Builds a guest whose component bytes do not depend on the checkout or Cargo home paths.
+fn guest_build(repo: &std::path::Path, dir: &std::path::Path, extra: &[&str]) -> Command {
+    let repo = repo.canonicalize().expect("repository root");
+    let cargo_home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
+    let mut flags = vec!["-C".to_string(), "strip=symbols".to_string()];
+    if let Some(home) = cargo_home {
+        let home = home.canonicalize().unwrap_or(home);
+        flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
+    }
+    flags.push(format!("--remap-path-prefix={}=/ecom", repo.display()));
+    flags.extend(extra.iter().map(|flag| flag.to_string()));
+
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.args([
+        "build",
+        "--release",
+        "--locked",
+        "--manifest-path",
+        dir.join("Cargo.toml").to_str().unwrap(),
+        "--target",
+        "wasm32-wasip2",
+    ]);
+    for (name, _) in env::vars_os() {
+        if name.to_string_lossy().starts_with("CARGO_PROFILE_RELEASE_") {
+            command.env_remove(name);
+        }
+    }
+    command.env_remove("RUSTFLAGS");
+    command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
+    command
 }

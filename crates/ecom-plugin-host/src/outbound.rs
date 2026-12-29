@@ -15,6 +15,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const MAX_BODY: usize = 5 * 1024 * 1024;
+const MAX_HEADERS: usize = 100;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RECIPIENTS: usize = 50;
 
 /// Installation settings for the host's outbound calls. The default is the production policy.
 #[derive(Clone, Default)]
@@ -87,13 +90,14 @@ fn normalize_host(host: &str) -> String {
 pub(crate) fn host_allowed(allowlist: &[String], config: &serde_json::Value, host: &str) -> bool {
     let host = normalize_host(host);
     allowlist.iter().any(|entry| {
-        let entry = match entry.strip_prefix("config:") {
-            Some(key) => match config.get(key).and_then(|value| value.as_str()) {
-                Some(value) => value,
-                None => return false,
-            },
-            None => entry.as_str(),
-        };
+        if let Some(key) = entry.strip_prefix("config:") {
+            // Stored config names one host and cannot widen to a wildcard.
+            return config
+                .get(key)
+                .and_then(|value| value.as_str())
+                .map(normalize_host)
+                .is_some_and(|value| !value.is_empty() && !value.contains('*') && value == host);
+        }
         let entry = normalize_host(entry);
         match entry.strip_prefix("*.") {
             Some(suffix) => host
@@ -141,7 +145,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         && !(s[0] == 0x3fff && s[1] < 0x1000)
 }
 
-async fn resolve(host: &str, port: u16, allow_internal: bool) -> Result<SocketAddr, HostError> {
+async fn resolve(
+    host: &str,
+    port: u16,
+    allow_internal: bool,
+) -> Result<Vec<SocketAddr>, HostError> {
     let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => tokio::net::lookup_host((host, port))
@@ -152,10 +160,10 @@ async fn resolve(host: &str, port: u16, allow_internal: bool) -> Result<SocketAd
     if !allow_internal && addrs.iter().any(|addr| !is_public(addr.ip())) {
         return Err(denied("address is not public"));
     }
-    addrs
-        .first()
-        .copied()
-        .ok_or_else(|| unavailable("host could not be resolved"))
+    if addrs.is_empty() {
+        return Err(unavailable("host could not be resolved"));
+    }
+    Ok(addrs)
 }
 
 fn url_host(url: &Url) -> Result<String, HostError> {
@@ -218,6 +226,14 @@ pub(crate) async fn send_http(
     ) {
         return Err(invalid("method", "method is not supported"));
     }
+    let header_bytes: usize = request
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum();
+    if request.headers.len() > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+        return Err(HostError::LimitExceeded("too many request headers".into()));
+    }
     let mut headers = HeaderMap::new();
     for (name, value) in request.headers {
         let name = HeaderName::from_bytes(name.as_bytes())
@@ -231,7 +247,9 @@ pub(crate) async fn send_http(
         let mut value = HeaderValue::from_str(&value)
             .map_err(|_| invalid("headers", "header value is invalid"))?;
         value.set_sensitive(true);
-        headers.append(name, value);
+        headers
+            .try_append(name, value)
+            .map_err(|_| HostError::LimitExceeded("too many request headers".into()))?;
     }
     if request
         .body
@@ -250,14 +268,14 @@ pub(crate) async fn send_http(
         let port = url
             .port_or_known_default()
             .ok_or_else(|| invalid("url", "url needs a port"))?;
-        let addr = resolve(&target, port, rewritten).await?;
+        let addrs = resolve(&target, port, rewritten).await?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
             .https_only(!rewritten)
             .dns_resolver(NoLookup)
-            .resolve(url.host_str().unwrap_or_default(), addr)
+            .resolve_to_addrs(url.host_str().unwrap_or_default(), &addrs)
             .timeout(timeout)
             .build()
             .map_err(|_| unavailable("http client could not start"))?;
@@ -367,6 +385,9 @@ pub(crate) async fn send_smtp(
     if message.mime.len() > MAX_BODY {
         return Err(HostError::LimitExceeded("message is too large".into()));
     }
+    if message.to.len() > MAX_RECIPIENTS {
+        return Err(HostError::LimitExceeded("too many recipients".into()));
+    }
     let from: Address = message
         .from
         .parse()
@@ -383,8 +404,7 @@ pub(crate) async fn send_smtp(
     let (relay, installation) = match relay {
         Relay::Sink(dir) => {
             let id = uuid::Uuid::now_v7().to_string();
-            std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(dir.join(format!("{id}.eml")), &message.mime))
+            write_sink(&dir, &format!("{id}.eml"), &message.mime)
                 .map_err(|_| unavailable("mail sink could not be written"))?;
             return Ok(id);
         }
@@ -426,7 +446,8 @@ pub(crate) async fn send_smtp(
     let delivery = async {
         let host = normalize_host(&relay.host);
         // The operator chose the installation relay; guest relays stay on public addresses.
-        let addr = resolve(&host, relay.port, installation).await?;
+        let addrs = resolve(&host, relay.port, installation).await?;
+        let addr = reachable(&addrs, remaining).await?;
         let mut builder =
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(addr.ip().to_string())
                 .port(relay.port)
@@ -445,6 +466,37 @@ pub(crate) async fn send_smtp(
     tokio::time::timeout(remaining, delivery)
         .await
         .map_err(|_| HostError::Timeout)?
+}
+
+/// Picks the first address that accepts a connection, before any mail is handed over.
+async fn reachable(addrs: &[SocketAddr], remaining: Duration) -> Result<SocketAddr, HostError> {
+    if let [only] = addrs {
+        return Ok(*only);
+    }
+    let each = remaining / addrs.len() as u32;
+    for addr in addrs {
+        if let Ok(Ok(_)) = tokio::time::timeout(each, tokio::net::TcpStream::connect(addr)).await {
+            return Ok(*addr);
+        }
+    }
+    Err(unavailable("smtp relay could not be reached"))
+}
+
+fn write_sink(dir: &std::path::Path, name: &str, mime: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    }
+    folder.create(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    file.open(dir.join(name))?.write_all(mime)
 }
 
 #[cfg(test)]
@@ -491,6 +543,8 @@ mod tests {
         assert!(host_allowed(&list, &config, "relay.test"));
         assert!(!host_allowed(&list, &config, "example.com"));
         assert!(!host_allowed(&list, &config, "badexample.com"));
+        let wide = serde_json::json!({"host": "*.com"});
+        assert!(!host_allowed(&list, &wide, "anything.com"));
     }
 
     #[test]
@@ -552,5 +606,55 @@ mod tests {
         .expect_err("production ignores overrides");
         assert!(matches!(err, HostError::Denied(_)), "{err:?}");
         reqwest::Client::builder().build().expect("tls client");
+    }
+
+    #[tokio::test]
+    async fn oversized_headers_and_recipients_are_limited() {
+        let config = HostConfig::default();
+        let request = Request {
+            method: "GET".into(),
+            url: "https://api.stripe.com/".into(),
+            headers: (0..30_000)
+                .map(|i| (format!("x-{i}"), "1".into()))
+                .collect(),
+            body: None,
+            timeout_ms: None,
+        };
+        let err = send_http(
+            &config,
+            &["api.stripe.com".into()],
+            &serde_json::Value::Null,
+            request,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("too many headers");
+        assert!(matches!(err, HostError::LimitExceeded(_)), "{err:?}");
+        let message = SmtpMessage {
+            host: String::new(),
+            port: 0,
+            username: None,
+            password_secret: None,
+            from: "a@example.com".into(),
+            to: vec!["b@example.com".into(); MAX_RECIPIENTS + 1],
+            mime: b"hi".to_vec(),
+        };
+        let err = send_smtp(&config, Relay::Guest, message, None, Duration::from_secs(1))
+            .await
+            .expect_err("too many recipients");
+        assert!(matches!(err, HostError::LimitExceeded(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn smtp_falls_back_to_a_later_address() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let open = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = open.local_addr().unwrap();
+        let found = reachable(&[dead, live], Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(found, live);
     }
 }

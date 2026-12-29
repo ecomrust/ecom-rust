@@ -1,0 +1,9 @@
+id = "ecom.fixture.delivery"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Fixture delivery"
+component = "component.wasm"
+
+[[providers]]
+contract = "delivery_rate"
+key = "internal"

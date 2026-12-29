@@ -28,7 +28,7 @@ fn int<T: TryFrom<i128>>(value: &Value) -> Result<T, HostError> {
     T::try_from(number).map_err(|_| mismatch("an integer in range"))
 }
 
-/// `binding` fills a missing nested `binding` field, as delivery rate requests carry one each.
+/// Nested `binding` fields, as delivery rate requests carry, are always the call's binding.
 pub(crate) fn to_val(ty: &Type, value: &Value, binding: &Val) -> Result<Val, HostError> {
     Ok(match ty {
         Type::Bool => Val::Bool(value.as_bool().ok_or_else(|| mismatch("a boolean"))?),
@@ -87,6 +87,15 @@ pub(crate) fn to_val(ty: &Type, value: &Value, binding: &Val) -> Result<Val, Hos
             let mut fields = Vec::new();
             for f in record.fields() {
                 let converted = match field(object, f.name) {
+                    Some(inner) if f.name == "binding" => {
+                        if to_val(&f.ty, inner, binding)? != *binding {
+                            return Err(HostError::new(
+                                "invalid",
+                                "nested binding differs from the call's binding",
+                            ));
+                        }
+                        binding.clone()
+                    }
                     Some(inner) => to_val(&f.ty, inner, binding).map_err(|err| {
                         HostError::new(err.code, format!("{}: {}", f.name, err.message))
                     })?,

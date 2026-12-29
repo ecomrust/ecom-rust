@@ -11,7 +11,8 @@ impl EmailDeliveryProvider for FixtureEmail {
         _binding: Binding,
         message: Message,
     ) -> Result<Receipt, PluginError> {
-        let message_id = smtp_send(&SmtpMessage {
+        let sends = message.attachments.len().max(1);
+        let smtp = SmtpMessage {
             host: message.text.unwrap_or_default(),
             port: 587,
             username: None,
@@ -19,11 +20,14 @@ impl EmailDeliveryProvider for FixtureEmail {
             from: message.from.address,
             to: message.to.into_iter().map(|to| to.address).collect(),
             mime: message.subject.into_bytes(),
-        })
-        .map_err(|err| match err {
-            HostError::Denied(reason) => PluginError::Internal(format!("denied {reason}")),
-            other => PluginError::Unavailable(format!("{other:?}")),
-        })?;
+        };
+        let mut message_id = String::new();
+        for _ in 0..sends {
+            message_id = smtp_send(&smtp).map_err(|err| match err {
+                HostError::Denied(reason) => PluginError::Internal(format!("denied {reason}")),
+                other => PluginError::Unavailable(format!("{other:?}")),
+            })?;
+        }
         Ok(Receipt { message_id })
     }
 }

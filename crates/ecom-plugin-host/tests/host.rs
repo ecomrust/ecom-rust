@@ -147,6 +147,53 @@ async fn bundled_upgrade_newer_version() {
 }
 
 #[tokio::test]
+async fn bundled_upgrade_reactivates_an_earlier_component() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.tax").await.expect("install");
+    exec(
+        &db,
+        "UPDATE plugin_versions SET version = '0.0.1', status = 'retired'",
+    )
+    .await;
+    let mut later = ecom_plugin_host::bundled_package("ecom.tax").unwrap();
+    later.manifest.version = "0.0.2".into();
+    later.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm")).to_vec();
+    host.install_package(later).await.expect("install later");
+
+    let fresh = Host::new(db.db().clone()).expect("host");
+    fresh.reload_installed().await.expect("reactivate");
+    let embedded = ecom_plugin_host::bundled_package("ecom.tax").unwrap();
+    let rows = versions(&db).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].1.as_str()),
+        ("0.0.2", "retired")
+    );
+    assert_eq!(
+        rows[1],
+        (
+            embedded.manifest.version,
+            "active".into(),
+            ecom_plugin_host::digest_hex(&embedded.component)
+        )
+    );
+    let backend = db.db().conn().get_database_backend();
+    let linked = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT v.version FROM plugin_installations i JOIN plugin_versions v ON v.id = i.active_version_id",
+        ))
+        .await
+        .unwrap()
+        .expect("active version link");
+    assert_eq!(linked.try_get::<String>("", "version").unwrap(), rows[1].0);
+}
+
+#[tokio::test]
 async fn same_version_digest_mismatch_fails() {
     let db = TestDb::new().await;
     let host = Host::new(db.db().clone()).expect("host");
@@ -313,7 +360,7 @@ async fn private_address_refused() {
         assert_eq!(run(format!("http {url}")).await, "denied", "{url}");
     }
 
-    let mock = http_server().await;
+    let mock = http_server().await.replace("127.0.0.1", "localhost");
     let overrides = [("api.stripe.com".to_string(), mock)].into_iter().collect();
     host.configure(HostConfig {
         development: true,
@@ -434,7 +481,36 @@ async fn smtp_send_uses_the_relay_or_the_development_sink() {
     });
     let receipt: Value = send("").await.expect("sink");
     let id = receipt["message_id"].as_str().unwrap();
-    assert!(sink.join(format!("{id}.eml")).is_file());
+    let file = sink.join(format!("{id}.eml"));
+    assert!(file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&sink), 0o700);
+        assert_eq!(mode(&file), 0o600);
+    }
+    let attachment = json!({"filename": "a", "content_type": "text/plain", "body": []});
+    let err = host
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "email_delivery".into(),
+                provider: "ecom.fixture.email:smtp".into(),
+                operation: "send".into(),
+                payload: json!({
+                    "from": {"address": "shop@example.com"},
+                    "to": [{"address": "buyer@example.com"}],
+                    "cc": [], "bcc": [], "headers": [],
+                    "attachments": vec![attachment; 4],
+                    "subject": "hi",
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("smtp send limit");
+    assert!(err.message.contains("too many smtp sends"), "{err}");
     let _ = fs::remove_dir_all(&sink);
 
     let (port, received) = smtp_server().await;
@@ -452,4 +528,58 @@ async fn smtp_send_uses_the_relay_or_the_development_sink() {
     let receipt = send("").await.expect("relay");
     assert_eq!(receipt["message_id"], "queued-1");
     assert!(received.await.unwrap().contains("hello"));
+}
+
+#[tokio::test]
+async fn nested_bindings_must_match_the_call() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = include_str!(concat!(env!("OUT_DIR"), "/delivery-rate/plugin.toml"));
+    host.install_package(Package {
+        manifest: parse_manifest(manifest).unwrap(),
+        manifest_toml: manifest.into(),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/delivery-rate/component.wasm"))
+            .to_vec(),
+        source_kind: "file",
+        source_ref: "delivery".into(),
+        bundled: false,
+    })
+    .await
+    .expect("install delivery probe");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let request = json!({
+        "parcel": {
+            "key": "p1",
+            "stock_location_id": "loc",
+            "origin": {"line1": "1 Main", "city": "Town", "country": "US"},
+            "items": [],
+            "currency": "USD",
+        },
+        "calculator_amount": {"amount": "5.00", "currency": "USD"},
+    });
+    let estimates = |request: Value| {
+        host.invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "delivery-rate".into(),
+                provider: "ecom.fixture.delivery:internal".into(),
+                owner_id: Some("dm_1".into()),
+                operation: "estimates".into(),
+                payload: json!([request]),
+                ..Default::default()
+            },
+        )
+    };
+    let out = estimates(request.clone()).await.expect("estimates");
+    assert_eq!(out[0][0]["name"], "dm_1");
+    assert_eq!(out[0][0]["cost"]["amount"], "5.00");
+
+    let mut same = request.clone();
+    same["binding"] = json!({"key": "internal", "owner_id": "dm_1", "config": {}});
+    estimates(same).await.expect("matching binding");
+
+    let mut other = request;
+    other["binding"] = json!({"key": "internal", "owner_id": "dm_2", "config": {}});
+    let err = estimates(other).await.expect_err("foreign binding");
+    assert_eq!(err.code, "invalid");
 }

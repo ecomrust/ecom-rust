@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HTTP_REQUESTS: u32 = 10;
+const MAX_SMTP_SENDS: u32 = 3;
 
 /// The provider call a store is running.
 pub(crate) struct Call {
@@ -51,6 +52,7 @@ pub(crate) struct Call {
     pub deadline: Instant,
     pub services: Services,
     pub http_requests: u32,
+    pub smtp_sends: u32,
     pub secrets_seen: Vec<String>,
 }
 
@@ -310,6 +312,10 @@ impl core_services::Host for CallState {
         if call.contract != "email-delivery" {
             return Err(denied("smtp-send"));
         }
+        if call.smtp_sends >= MAX_SMTP_SENDS {
+            return Err(HostError::LimitExceeded("too many smtp sends".into()));
+        }
+        call.smtp_sends += 1;
         let config = call.services.config();
         let relay = choose_relay(
             &config,

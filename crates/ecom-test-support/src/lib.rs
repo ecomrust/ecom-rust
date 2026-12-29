@@ -304,6 +304,11 @@ async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
 #[cfg(feature = "plugin-host")]
 pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
     let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
+    host.configure(ecom_plugin_host::HostConfig {
+        development: true,
+        mail_sink_dir: Some(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7()))),
+        ..Default::default()
+    });
     host.ensure_default_bundled()
         .await
         .expect("install bundled plugins");
