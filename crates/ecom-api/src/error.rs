@@ -195,6 +195,28 @@ impl ApiError {
                 "The default stock location must be active",
             )
             .with_field("active", "the default stock location must be active"),
+            "incoming_stock" => Self::new(
+                StatusCode::CONFLICT,
+                "incoming_stock",
+                "This stock level still has units in transit",
+            ),
+            "not_editable" => Self::new(
+                StatusCode::CONFLICT,
+                "not_editable",
+                "This record can no longer be edited",
+            ),
+            code @ ("same_location"
+            | "items_required"
+            | "duplicate_variant"
+            | "location_deleted"
+            | "in_transit_resolution_required"
+            | "no_items_received"
+            | "repeated_item"
+            | "item_not_on_document"
+            | "invalid_receipt_quantity"
+            | "rejection_reason_required") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The stock transfer request is invalid")
+            }
             "out_of_stock" | "insufficient_stock" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "out_of_stock",

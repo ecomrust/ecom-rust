@@ -17,6 +17,7 @@ toml = { workspace = true }
 ecom-api = { path = "../ecom-api" }
 ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
+ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-jobs = { path = "../ecom-jobs" }
 ecom-kernel = { path = "../ecom-kernel" }
 ecom-plugin-host = { path = "../ecom-plugin-host" }
@@ -30,7 +31,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 ecom-payments = { path = "../domains/ecom-payments" }
 ecom-orders = { path = "../domains/ecom-orders" }
-ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-checkout = { path = "../domains/ecom-checkout" }
 async-trait = { workspace = true }
 ecom-test-support = { path = "../ecom-test-support", features = ["plugin-host"] }

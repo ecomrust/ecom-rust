@@ -72,3 +72,119 @@ async fn server_handlers_run_schedules_without_feature_jobs() {
     let jobs = ecom_app::job_handlers(&kernel, &config);
     assert!(jobs.run_once().await.unwrap() >= 1);
 }
+
+#[tokio::test]
+async fn server_handlers_expire_cart_holds() {
+    let test = TestDb::new().await;
+    let seeded = seed_two_stores(test.db()).await.unwrap();
+    let db = Db::new(test.db().clone());
+    let ctx = TenantContext::new(seeded.store_a, "system:test");
+    let mut tx = db.begin(&ctx).await.unwrap();
+    let location = ecom_inventory::ensure_default_location(&mut tx)
+        .await
+        .unwrap();
+    let dialect = tx.dialect();
+    let lit = |id: uuid::Uuid| match dialect {
+        Dialect::Postgres => format!("'{id}'::uuid"),
+        Dialect::Sqlite => format!("x'{}'", id.simple()),
+    };
+    let now = match dialect {
+        Dialect::Postgres => "now()",
+        Dialect::Sqlite => "datetime('now')",
+    };
+    let (store, level) = (lit(seeded.store_a), lit(uuid::Uuid::now_v7()));
+    let any = || lit(uuid::Uuid::now_v7());
+    tx.conn()
+        .execute_unprepared(&format!(
+            "INSERT INTO stock_levels (id, store_id, stock_location_id, variant_id, count_on_hand, reserved_count, \
+             created_at, updated_at) VALUES ({level}, {store}, {}, {}, 5, 2, {now}, {now})",
+            lit(location),
+            any()
+        ))
+        .await
+        .unwrap();
+    tx.conn()
+        .execute_unprepared(&format!(
+            "INSERT INTO stock_reservations (id, store_id, stock_level_id, line_item_id, cart_id, quantity, \
+             expires_at, created_at, updated_at) VALUES ({}, {store}, {level}, {}, {}, 2, {now}, {now}, {now})",
+            any(),
+            any(),
+            any()
+        ))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let kernel = Kernel::new(
+        db.clone(),
+        Arc::new(Plugins::new(Arc::new(EmptyPluginHost))),
+    );
+    ecom_app::job_handlers(&kernel, &Config::default().jobs)
+        .run_once()
+        .await
+        .unwrap();
+    let tx = db.begin(&ctx).await.unwrap();
+    let left = tx
+        .conn()
+        .execute_unprepared(&format!(
+            "DELETE FROM stock_reservations WHERE store_id = {store}"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(left.rows_affected(), 0);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_handlers_recount_levels() {
+    let test = TestDb::new().await;
+    let seeded = seed_two_stores(test.db()).await.unwrap();
+    let db = Db::new(test.db().clone());
+    let ctx = TenantContext::new(seeded.store_a, "system:test");
+    let mut tx = db.begin(&ctx).await.unwrap();
+    let location = ecom_inventory::ensure_default_location(&mut tx)
+        .await
+        .unwrap();
+    let dialect = tx.dialect();
+    let lit = |id: uuid::Uuid| match dialect {
+        Dialect::Postgres => format!("'{id}'::uuid"),
+        Dialect::Sqlite => format!("x'{}'", id.simple()),
+    };
+    let now = match dialect {
+        Dialect::Postgres => "now()",
+        Dialect::Sqlite => "datetime('now')",
+    };
+    let store = lit(seeded.store_a);
+    tx.conn()
+        .execute_unprepared(&format!(
+            "INSERT INTO stock_levels (id, store_id, stock_location_id, variant_id, count_on_hand, \
+             reserved_count, incoming_count, created_at, updated_at) \
+             VALUES ({}, {store}, {}, {}, 5, 3, 4, {now}, {now})",
+            lit(uuid::Uuid::now_v7()),
+            lit(location),
+            lit(uuid::Uuid::now_v7())
+        ))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let kernel = Kernel::new(
+        db.clone(),
+        Arc::new(Plugins::new(Arc::new(EmptyPluginHost))),
+    );
+    ecom_app::job_handlers(&kernel, &Config::default().jobs)
+        .run_once()
+        .await
+        .unwrap();
+    let tx = db.begin(&ctx).await.unwrap();
+    let fixed = tx
+        .conn()
+        .execute_unprepared(&format!(
+            "UPDATE stock_levels SET updated_at = updated_at WHERE store_id = {store} \
+             AND count_on_hand = 5 AND reserved_count = 0 AND incoming_count = 0"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fixed.rows_affected(), 1);
+    tx.rollback().await.unwrap();
+}

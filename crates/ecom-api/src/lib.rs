@@ -401,6 +401,61 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("read_stock")),
             surfaces::admin::stock_reservations_index,
         )
+        .post(
+            "/stock_levels/recount",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_levels_recount,
+        )
+        .delete(
+            "/stock_reservations/{id}",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_reservations_destroy,
+        )
+        .get(
+            "/stock_transfers",
+            Access::Permission(PermissionKey::from_static("read_stock")),
+            surfaces::admin::stock_transfers_index,
+        )
+        .post(
+            "/stock_transfers",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_create,
+        )
+        .get(
+            "/stock_transfers/{id}",
+            Access::Permission(PermissionKey::from_static("read_stock")),
+            surfaces::admin::stock_transfers_show,
+        )
+        .patch(
+            "/stock_transfers/{id}",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_update,
+        )
+        .delete(
+            "/stock_transfers/{id}",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_destroy,
+        )
+        .post(
+            "/stock_transfers/{id}/mark_in_transit",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_mark_in_transit,
+        )
+        .post(
+            "/stock_transfers/{id}/stock_receipts",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_receive,
+        )
+        .post(
+            "/stock_transfers/{id}/close",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_close,
+        )
+        .post(
+            "/stock_transfers/{id}/cancel",
+            Access::Permission(PermissionKey::from_static("write_stock")),
+            surfaces::admin::stock_transfers_cancel,
+        )
         .finish();
     Router::new()
         .nest("/api/v1/store", store)

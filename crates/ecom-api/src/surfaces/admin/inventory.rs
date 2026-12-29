@@ -2,6 +2,7 @@ use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use ecom_inventory::admin::{self, BulkRow, Correction, Page, Paging};
+use ecom_inventory::transfers::{self, CancelInput, CloseInput, ReceiptInput};
 use ecom_kernel::Tx;
 use ecom_kernel::ports::dto::WorkflowError;
 use serde::Deserialize;
@@ -17,6 +18,14 @@ use crate::state::AppState;
 type Reply = Result<Json<Value>, ApiError>;
 
 fn fail(err: WorkflowError) -> ApiError {
+    // Checkout reports this as out_of_stock; staff screens expect the inventory code.
+    if err.code == "insufficient_stock" {
+        return ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "insufficient_stock",
+            "There is not enough stock at this location",
+        );
+    }
     ApiError::from_workflow(err)
 }
 
@@ -57,6 +66,23 @@ async fn write_with<T: DeserializeOwned>(
 ) -> Result<(Tx, T), ApiError> {
     let writer = Writer::of(&req)?;
     let body = input(req).await?;
+    Ok((writer.begin(state).await?, body))
+}
+
+/// Like `write_with`, treating an empty body as the default input.
+async fn write_optional<T: DeserializeOwned + Default>(
+    state: &AppState,
+    req: Request,
+) -> Result<(Tx, T), ApiError> {
+    let writer = Writer::of(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 512 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body = if bytes.iter().all(u8::is_ascii_whitespace) {
+        T::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?
+    };
     Ok((writer.begin(state).await?, body))
 }
 
@@ -307,4 +333,137 @@ pub async fn stock_reservations_index(State(state): State<AppState>, req: Reques
         .map_err(fail)?;
     commit(tx).await?;
     Ok(list(page))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/stock_levels/recount", responses((status = 200, description = "Stock counters rebuilt")), tag = "admin")]
+pub async fn stock_levels_recount(State(state): State<AppState>, req: Request) -> Reply {
+    let mut tx = write(&state, req).await?;
+    let count = admin::recount(&mut tx).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(json!({ "stock_level_count": count })))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/stock_reservations/{id}", responses((status = 204, description = "Cart hold released")), tag = "admin")]
+pub async fn stock_reservations_destroy(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = write(&state, req).await?;
+    admin::release_reservation(&mut tx, id)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/stock_transfers", params(("filter[search][contains]" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "Stock transfers, newest first")), tag = "admin")]
+pub async fn stock_transfers_index(State(state): State<AppState>, req: Request) -> Reply {
+    let params = Params::of(&req);
+    let paging = params.paging()?;
+    let tx = read(&state, req).await?;
+    let page = transfers::list(&tx, params.search(), paging)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(list(page))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/stock_transfers", responses((status = 201, description = "Stock transfer created")), tag = "admin")]
+pub async fn stock_transfers_create(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (mut tx, fields): (Tx, Map<String, Value>) = write_with(&state, req).await?;
+    let transfer = transfers::create(&mut tx, &fields).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok((StatusCode::CREATED, body(transfer)))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/stock_transfers/{id}", responses((status = 200, description = "Stock transfer")), tag = "admin")]
+pub async fn stock_transfers_show(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let tx = read(&state, req).await?;
+    let transfer = transfers::show(&tx, id).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(body(transfer))
+}
+
+#[utoipa::path(patch, path = "/api/v1/admin/stock_transfers/{id}", responses((status = 200, description = "Stock transfer updated")), tag = "admin")]
+pub async fn stock_transfers_update(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let (mut tx, fields): (Tx, Map<String, Value>) = write_with(&state, req).await?;
+    let transfer = transfers::update(&mut tx, id, &fields)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(body(transfer))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/stock_transfers/{id}", responses((status = 204, description = "Stock transfer removed")), tag = "admin")]
+pub async fn stock_transfers_destroy(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = write(&state, req).await?;
+    transfers::destroy(&mut tx, id).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/stock_transfers/{id}/mark_in_transit", responses((status = 200, description = "Stock transfer shipped")), tag = "admin")]
+pub async fn stock_transfers_mark_in_transit(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let mut tx = write(&state, req).await?;
+    let transfer = transfers::mark_in_transit(&mut tx, id)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(body(transfer))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/stock_transfers/{id}/stock_receipts", responses((status = 201, description = "Stock receipt created")), tag = "admin")]
+pub async fn stock_transfers_receive(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (mut tx, input): (Tx, ReceiptInput) = write_optional(&state, req).await?;
+    let receipt = transfers::receive(&mut tx, id, input).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok((StatusCode::CREATED, body(receipt)))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/stock_transfers/{id}/close", responses((status = 200, description = "Stock transfer closed short")), tag = "admin")]
+pub async fn stock_transfers_close(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let (mut tx, input): (Tx, CloseInput) = write_optional(&state, req).await?;
+    let transfer = transfers::close(&mut tx, id, input).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(body(transfer))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/stock_transfers/{id}/cancel", responses((status = 200, description = "Stock transfer canceled")), tag = "admin")]
+pub async fn stock_transfers_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let (mut tx, input): (Tx, CancelInput) = write_optional(&state, req).await?;
+    let transfer = transfers::cancel(&mut tx, id, input).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(body(transfer))
 }

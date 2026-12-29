@@ -20,5 +20,6 @@ uuid = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+ecom-jobs = { path = "../../ecom-jobs" }
 ecom-test-support = { path = "../../ecom-test-support" }
 tokio = { workspace = true, features = ["time"] }

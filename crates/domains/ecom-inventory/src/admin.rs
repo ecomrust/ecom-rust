@@ -14,11 +14,11 @@ use uuid::Uuid;
 use crate::sql::{
     Arg, Query, all, args, begin_write, contains, exec, flag, for_update, get, one, opt_uid, uid,
 };
-use crate::{bump_reserved, ledger, lock_level, lock_level_id, lock_or_create};
+use crate::{bump_reserved, ledger, lock_level_id, lock_or_create, relock};
 
-type Result<T> = std::result::Result<T, WorkflowError>;
+pub(crate) type Result<T> = std::result::Result<T, WorkflowError>;
 
-fn not_found(what: &str) -> WorkflowError {
+pub(crate) fn not_found(what: &str) -> WorkflowError {
     WorkflowError::new("not_found", format!("{what} was not found"))
 }
 
@@ -34,7 +34,7 @@ pub struct Page<T> {
 }
 
 /// Finish a filtered query with keyset paging on `id`.
-async fn page<T>(
+pub(crate) async fn page<T>(
     tx: &Tx,
     mut q: Query,
     id: &str,
@@ -64,11 +64,11 @@ async fn page<T>(
     })
 }
 
-fn ts(tx: &Tx, column: &str, alias: &str) -> String {
+pub(crate) fn ts(tx: &Tx, column: &str, alias: &str) -> String {
     format!("{} AS {alias}", rfc3339_expr(tx.dialect(), column))
 }
 
-fn text(field: &'static str, raw: Option<String>, max: usize) -> Result<Option<String>> {
+pub(crate) fn text(field: &'static str, raw: Option<String>, max: usize) -> Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
     let value = raw.trim();
     if value.is_empty() {
@@ -263,6 +263,18 @@ async fn lock_locations(tx: &Tx) -> Result<()> {
         exec(
             tx,
             "SELECT pg_advisory_xact_lock(hashtextextended('stock_locations:' || $1::text, 0))",
+            vec![],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn share_locations(tx: &Tx) -> Result<()> {
+    if tx.dialect() == Dialect::Postgres {
+        exec(
+            tx,
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('stock_locations:' || $1::text, 0))",
             vec![],
         )
         .await?;
@@ -620,7 +632,7 @@ pub async fn list_levels(
 }
 
 /// Each variant's options as `Type: Value` pairs, in the catalog's order.
-async fn options_texts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+pub(crate) async fn options_texts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, String>> {
     let mut out: HashMap<Uuid, String> = HashMap::new();
     if variants.is_empty() {
         return Ok(out);
@@ -742,7 +754,24 @@ pub async fn update_level(tx: &mut Tx, id: Uuid, correction: &Correction) -> Res
 }
 
 pub async fn delete_level(tx: &mut Tx, id: Uuid) -> Result<()> {
-    begin_write(tx).await?;
+    lock_live_level(tx, id).await?;
+    let awaited = one(
+        tx,
+        "SELECT i.id FROM stock_levels l \
+         JOIN stock_transfer_items i ON i.store_id = l.store_id AND i.variant_id = l.variant_id \
+         JOIN stock_transfers t ON t.store_id = i.store_id AND t.id = i.stock_transfer_id \
+         WHERE l.store_id = $1 AND l.id = $2 AND t.destination_location_id = l.stock_location_id \
+         AND t.status IN ('in_transit', 'partially_received') \
+         AND i.quantity_shipped > i.quantity_received + i.quantity_rejected LIMIT 1",
+        args![id],
+    )
+    .await?;
+    if awaited.is_some() {
+        return Err(WorkflowError::new(
+            "incoming_stock",
+            "this stock level still has units in transit",
+        ));
+    }
     retire_level(tx, id).await
 }
 
@@ -800,14 +829,7 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
     locations.dedup();
     // Shared with other upserts and exclusive with location writers, so no location
     // is deleted or switched under the new levels.
-    if tx.dialect() == Dialect::Postgres {
-        exec(
-            tx,
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended('stock_locations:' || $1::text, 0))",
-            vec![],
-        )
-        .await?;
-    }
+    share_locations(tx).await?;
     for location in locations {
         one(
             tx,
@@ -819,6 +841,37 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
     }
     let mut variants: Vec<Uuid> = latest.keys().map(|(v, _)| *v).collect();
     variants.dedup();
+    live_variants(tx, &variants).await?;
+    let pairs: Vec<_> = latest.keys().copied().collect();
+    let mut existing = std::collections::HashSet::new();
+    for &(variant, location) in &pairs {
+        let found = one(
+            tx,
+            "SELECT id FROM stock_levels WHERE store_id = $1 AND variant_id = $2 AND stock_location_id = $3 \
+             AND deleted_at IS NULL",
+            args![variant, location],
+        )
+        .await?;
+        if found.is_some() {
+            existing.insert((variant, location));
+        }
+    }
+    let locked = lock_or_create(tx, &pairs).await?;
+    let mut changed = 0;
+    for ((variant, location), correction) in latest {
+        let level = relock(tx, &locked, variant, location).await?;
+        let moved = correction
+            .apply(tx, level.id, level.count_on_hand, "inventory_feed")
+            .await?;
+        if moved || !existing.contains(&(variant, location)) {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Require every distinct variant in `variants` to be live in this store.
+pub(crate) async fn live_variants(tx: &Tx, variants: &[Uuid]) -> Result<()> {
     for chunk in variants.chunks(500) {
         let mut q = Query::new("");
         let list = q.ids(chunk);
@@ -835,32 +888,7 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
             return Err(not_found("variant"));
         }
     }
-    let pairs: Vec<_> = latest.keys().copied().collect();
-    let mut existing = std::collections::HashSet::new();
-    for &(variant, location) in &pairs {
-        let found = one(
-            tx,
-            "SELECT id FROM stock_levels WHERE store_id = $1 AND variant_id = $2 AND stock_location_id = $3 \
-             AND deleted_at IS NULL",
-            args![variant, location],
-        )
-        .await?;
-        if found.is_some() {
-            existing.insert((variant, location));
-        }
-    }
-    lock_or_create(tx, &pairs).await?;
-    let mut changed = 0;
-    for ((variant, location), correction) in latest {
-        let level = lock_level(tx, variant, location).await?;
-        let moved = correction
-            .apply(tx, level.id, level.count_on_hand, "inventory_feed")
-            .await?;
-        if moved || !existing.contains(&(variant, location)) {
-            changed += 1;
-        }
-    }
-    Ok(changed)
+    Ok(())
 }
 
 // Movements and reservations
@@ -980,6 +1008,124 @@ pub async fn list_reservations(
         ))
     })
     .await
+}
+
+/// Release one cart hold. A hold that is already gone is left alone.
+pub async fn release_reservation(tx: &mut Tx, id: Uuid) -> Result<()> {
+    begin_write(tx).await?;
+    let Some(row) = one(
+        tx,
+        "SELECT stock_level_id, order_id FROM stock_reservations WHERE store_id = $1 AND id = $2",
+        args![id],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let allocation =
+        || WorkflowError::new("not_editable", "order allocations cannot be released here");
+    if opt_uid(tx, &row, "order_id")?.is_some() {
+        return Err(allocation());
+    }
+    let level = uid(tx, &row, "stock_level_id")?;
+    lock_level_id(tx, level).await?;
+    let freed = one(
+        tx,
+        "DELETE FROM stock_reservations WHERE store_id = $1 AND id = $2 \
+         AND cart_id IS NOT NULL AND order_id IS NULL RETURNING quantity",
+        args![id],
+    )
+    .await?;
+    match freed {
+        Some(row) => {
+            let quantity: i32 = get(&row, "quantity")?;
+            bump_reserved(tx, level, -quantity).await?;
+            ledger::reserved(tx, level, -quantity, "staff_release", None).await
+        }
+        None => {
+            let still = one(
+                tx,
+                "SELECT id FROM stock_reservations WHERE store_id = $1 AND id = $2",
+                args![id],
+            )
+            .await?;
+            if still.is_some() {
+                Err(allocation())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Rebuild reserved and incoming counters from cart holds and transfers in flight.
+/// Returns how many levels changed.
+pub async fn recount(tx: &mut Tx) -> Result<u32> {
+    begin_write(tx).await?;
+    let rows = all(
+        tx,
+        "SELECT l.id, l.variant_id FROM stock_levels l WHERE l.store_id = $1 AND l.deleted_at IS NULL AND ( \
+         l.reserved_count <> 0 OR l.incoming_count <> 0 \
+         OR EXISTS (SELECT 1 FROM stock_reservations r WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+           AND r.cart_id IS NOT NULL AND r.order_id IS NULL) \
+         OR EXISTS (SELECT 1 FROM stock_transfer_items i JOIN stock_transfers t \
+           ON t.store_id = i.store_id AND t.id = i.stock_transfer_id \
+           WHERE i.store_id = l.store_id AND i.variant_id = l.variant_id \
+           AND t.destination_location_id = l.stock_location_id \
+           AND t.status IN ('in_transit', 'partially_received'))) \
+         ORDER BY l.variant_id, l.id",
+        vec![],
+    )
+    .await?;
+    let mut changed = 0;
+    for row in rows {
+        let id = uid(tx, &row, "id")?;
+        // Locking frees the level's expired cart holds.
+        lock_level_id(tx, id).await?;
+        let Some(now) = one(
+            tx,
+            "SELECT l.reserved_count, l.incoming_count, \
+             COALESCE((SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL), 0)::bigint AS held, \
+             COALESCE((SELECT SUM(i.quantity_shipped - i.quantity_received - i.quantity_rejected) \
+               FROM stock_transfer_items i JOIN stock_transfers t \
+               ON t.store_id = i.store_id AND t.id = i.stock_transfer_id \
+               WHERE i.store_id = l.store_id AND i.variant_id = l.variant_id \
+               AND t.destination_location_id = l.stock_location_id \
+               AND t.status IN ('in_transit', 'partially_received') \
+               AND i.quantity_shipped > i.quantity_received + i.quantity_rejected), 0)::bigint AS awaited \
+             FROM stock_levels l WHERE l.store_id = $1 AND l.id = $2 AND l.deleted_at IS NULL",
+            args![id],
+        )
+        .await?
+        else {
+            continue;
+        };
+        let reserved: i32 = get(&now, "reserved_count")?;
+        let incoming: i32 = get(&now, "incoming_count")?;
+        let count = |col| {
+            i32::try_from(get::<i64>(&now, col)?)
+                .map_err(|_| WorkflowError::new("quantity_overflow", "stock quantity is too large"))
+        };
+        let (held, awaited) = (count("held")?, count("awaited")?);
+        if (held, awaited) == (reserved, incoming) {
+            continue;
+        }
+        exec(
+            tx,
+            "UPDATE stock_levels SET reserved_count = $3, incoming_count = $4, updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            args![id, held, awaited],
+        )
+        .await?;
+        let delta = held.checked_sub(reserved).ok_or_else(|| {
+            WorkflowError::new("quantity_overflow", "stock quantity is too large")
+        })?;
+        ledger::reserved(tx, id, delta, "recount", None).await?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 #[derive(Clone, Debug, Serialize)]
