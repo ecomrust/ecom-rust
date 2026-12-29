@@ -754,7 +754,24 @@ pub async fn update_level(tx: &mut Tx, id: Uuid, correction: &Correction) -> Res
 }
 
 pub async fn delete_level(tx: &mut Tx, id: Uuid) -> Result<()> {
-    begin_write(tx).await?;
+    lock_live_level(tx, id).await?;
+    let awaited = one(
+        tx,
+        "SELECT i.id FROM stock_levels l \
+         JOIN stock_transfer_items i ON i.store_id = l.store_id AND i.variant_id = l.variant_id \
+         JOIN stock_transfers t ON t.store_id = i.store_id AND t.id = i.stock_transfer_id \
+         WHERE l.store_id = $1 AND l.id = $2 AND t.destination_location_id = l.stock_location_id \
+         AND t.status IN ('in_transit', 'partially_received') \
+         AND i.quantity_shipped > i.quantity_received + i.quantity_rejected LIMIT 1",
+        args![id],
+    )
+    .await?;
+    if awaited.is_some() {
+        return Err(WorkflowError::new(
+            "incoming_stock",
+            "this stock level still has units in transit",
+        ));
+    }
     retire_level(tx, id).await
 }
 

@@ -1617,3 +1617,61 @@ async fn expire_reservations_once() {
     assert_eq!((after.reserved_count, after.allocated_count), (0, 3));
     assert_eq!(shop.moves(level).await.len(), moves.len() + 1);
 }
+
+#[tokio::test]
+async fn oversized_receipt_is_refused() {
+    let shop = Shop::new().await;
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(5)).await;
+    let transfer = draft(&shop, other, &[(variant, 5)]).await;
+    ship(&shop, transfer.id).await.unwrap();
+    receive(&shop, transfer.id, accept(&transfer, 1))
+        .await
+        .unwrap();
+    let mut huge = accept(&transfer, i32::MAX - 1);
+    let entry = &mut huge.items.as_mut().unwrap()[0];
+    entry.quantity_rejected = 1;
+    entry.rejection_reason = Some("other".into());
+    assert_eq!(
+        receive(&shop, transfer.id, huge).await.unwrap_err(),
+        "quantity_overflow"
+    );
+    let mut tx = shop.tx().await;
+    assert_eq!(admin::recount(&mut tx).await.unwrap(), 0);
+    let shown = transfers::show(&tx, transfer.id).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!((shown.quantity_received, shown.quantity_rejected), (1, 0));
+    assert_eq!(counters(&shop, variant, other).await, (1, 4));
+}
+
+#[tokio::test]
+async fn level_with_incoming_stock_cannot_be_deleted() {
+    let shop = Shop::new().await;
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(20)).await;
+    let first = draft(&shop, other, &[(variant, 5)]).await;
+    ship(&shop, first.id).await.unwrap();
+    let destination = level_at(&shop, variant, other).await.id;
+    let mut tx = shop.tx().await;
+    assert_eq!(
+        admin::delete_level(&mut tx, destination)
+            .await
+            .unwrap_err()
+            .code,
+        "incoming_stock"
+    );
+    tx.rollback().await.unwrap();
+
+    let second = draft(&shop, other, &[(variant, 7)]).await;
+    ship(&shop, second.id).await.unwrap();
+    receive(&shop, first.id, ReceiptInput::default())
+        .await
+        .unwrap();
+    assert_eq!(counters(&shop, variant, other).await, (5, 7));
+    receive(&shop, second.id, ReceiptInput::default())
+        .await
+        .unwrap();
+    let mut tx = shop.tx().await;
+    admin::delete_level(&mut tx, destination).await.unwrap();
+    tx.commit().await.unwrap();
+}

@@ -1010,6 +1010,15 @@ async fn transfer_routes_round_trip() {
         (Some(2), Some(4))
     );
 
+    assert_eq!(
+        shop.refused(
+            "DELETE",
+            &format!("/stock_levels/{}", id(&dest)),
+            Value::Null
+        )
+        .await,
+        code(409, "incoming_stock")
+    );
     let shown = shop.get(&path).await;
     assert_eq!(shown["editable"], false);
     assert_eq!(shown["items"][0]["outstanding"], 4);

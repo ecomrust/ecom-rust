@@ -992,6 +992,7 @@ async fn hold_minutes(tx: &Tx) -> Result<i32, WorkflowError> {
 }
 
 pub const EXPIRE_RESERVATIONS: &str = "inventory.expire_reservations";
+pub const RECOUNT_LEVELS: &str = "inventory.recount_levels";
 
 /// Release the store's expired cart holds. Order allocations are never touched.
 pub async fn expire_reservations(db: &Db, tenant: &TenantContext) -> Result<(), WorkflowError> {

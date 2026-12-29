@@ -125,6 +125,14 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             .await
             .map_err(|err| ecom_jobs::JobError::retry(err.message))
     });
+    jobs.handle(ecom_inventory::RECOUNT_LEVELS, |ctx| async move {
+        let mut tx = ctx.db.begin(ctx.tenant()?).await?;
+        ecom_inventory::admin::recount(&mut tx)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+        tx.commit().await?;
+        Ok(())
+    });
     jobs
 }
 

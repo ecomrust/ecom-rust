@@ -195,6 +195,11 @@ impl ApiError {
                 "The default stock location must be active",
             )
             .with_field("active", "the default stock location must be active"),
+            "incoming_stock" => Self::new(
+                StatusCode::CONFLICT,
+                "incoming_stock",
+                "This stock level still has units in transit",
+            ),
             "not_editable" => Self::new(
                 StatusCode::CONFLICT,
                 "not_editable",

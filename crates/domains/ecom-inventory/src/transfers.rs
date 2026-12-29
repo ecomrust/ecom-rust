@@ -760,6 +760,10 @@ pub async fn receive(tx: &mut Tx, id: Uuid, input: ReceiptInput) -> Result<Recei
             .rejected
             .checked_add(entry.quantity_rejected)
             .ok_or_else(overflow)?;
+        // Recount adds both counters in SQL as one integer.
+        line.received
+            .checked_add(line.rejected)
+            .ok_or_else(overflow)?;
         exec(
             tx,
             "UPDATE stock_transfer_items SET quantity_received = $3, quantity_rejected = $4, updated_at = now() \
