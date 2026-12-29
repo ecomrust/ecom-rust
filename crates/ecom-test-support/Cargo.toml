@@ -10,6 +10,12 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+axum = { workspace = true }
+form_urlencoded = "=1.2.3"
+hmac = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 ecom-db = { path = "../ecom-db" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-kernel = { path = "../ecom-kernel" }
@@ -20,3 +26,7 @@ ecom-plugin-host = { path = "../ecom-plugin-host", optional = true }
 
 [features]
 plugin-host = ["dep:ecom-plugin-host"]
+
+[[bin]]
+name = "stripe-mock"
+path = "src/bin/stripe-mock.rs"

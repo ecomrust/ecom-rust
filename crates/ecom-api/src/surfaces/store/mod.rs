@@ -128,8 +128,12 @@ pub async fn cart_payment_methods(
     let mut data = Vec::with_capacity(methods.len());
     for method in &methods {
         let info = payments.provider_info(&method.provider).await;
+        // A method whose provider is gone cannot take payment. Offline stays listed on hosts without plugins.
+        if info.is_none() && method.storefront_adapter.is_none() {
+            continue;
+        }
         let session_required = info.as_ref().is_some_and(ecom_payments::sessions::requires_session);
-        let adapter = method.storefront_adapter.map(str::to_string).or(info.and_then(|i| i.storefront_adapter));
+        let adapter = info.and_then(|i| i.storefront_adapter).or(method.storefront_adapter.map(str::to_string));
         data.push(serde_json::json!({
             "id": method.id,
             "name": method.name,
@@ -938,14 +942,11 @@ pub async fn cart_payment(
         .map_err(|_| ApiError::validation())?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
-    refresh_for(&state, &ctx, &auth, cart_id).await?;
-    sessions::refuse_session_method(&state, &ctx, &auth, cart_id, method_id).await?;
+    let checked = sessions::check_method(&state, &ctx, &auth, cart_id, method_id).await?;
     let mut attempts = 0;
     let mut tx = loop {
         attempts += 1;
-        if attempts > 1 {
-            refresh_for(&state, &ctx, &auth, cart_id).await?;
-        }
+        refresh_for(&state, &ctx, &auth, cart_id).await?;
         let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
         if let Some(claim) = &claim {
             idempotency::mark_committed(&tx, claim.id).await?;
@@ -969,11 +970,27 @@ pub async fn cart_payment(
             )));
         }
     };
+    let chosen = match checked {
+        Some(mut checked) => {
+            checked.check(&tx, cart_id).await?;
+            Some(checked.method)
+        }
+        None => {
+            // A method enabled since the check was never looked at.
+            if !ecom_payments::sessions::owes_nothing(&tx, cart_id).await.map_err(ApiError::from_workflow)? {
+                return Err(ApiError::from_workflow(ecom_kernel::ports::dto::WorkflowError::new(
+                    "payment_method_unavailable",
+                    "payment method is unavailable",
+                )));
+            }
+            method_id
+        }
+    };
     let payment = ecom_payments::create_for_cart(
         &mut tx,
         &state.kernel.ports,
         cart_id,
-        method_id,
+        chosen,
         // Shoppers cannot reach the provider's test hooks.
         None,
     )

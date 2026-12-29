@@ -1,3 +1,5 @@
+pub mod stripe_mock;
+
 pub use ecom_db::Dialect;
 use ecom_db::Pool;
 use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
@@ -312,6 +314,22 @@ pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel
     host.ensure_default_bundled()
         .await
         .expect("install bundled plugins");
+    host.reload_installed().await.expect("reload plugins");
+    std::sync::Arc::new(host.plugins())
+}
+
+/// A real plugin host with the bundled Stripe plugin installed and its API sent to `mock`.
+#[cfg(feature = "plugin-host")]
+pub async fn stripe_plugins(db: &ecom_kernel::Db, mock: &stripe_mock::StripeMock) -> std::sync::Arc<ecom_kernel::Plugins> {
+    let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
+    host.configure(ecom_plugin_host::HostConfig {
+        development: true,
+        dev_http_overrides: [("api.stripe.com".into(), mock.url())].into(),
+        mail_sink_dir: Some(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7()))),
+        ..Default::default()
+    });
+    host.ensure_default_bundled().await.expect("install bundled plugins");
+    host.install("bundled:ecom.stripe").await.expect("install stripe");
     host.reload_installed().await.expect("reload plugins");
     std::sync::Arc::new(host.plugins())
 }

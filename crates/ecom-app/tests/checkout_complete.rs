@@ -3833,3 +3833,304 @@ async fn overlapping_recalculations_keep_tax_on_current_inputs() {
     assert_eq!(status, 200, "{placed}");
     assert_eq!(summed(&placed["order"]), "17.82");
 }
+
+mod stripe {
+    use super::*;
+    use ecom_kernel::ports::dto::ProviderRef;
+    use ecom_test_support::stripe_mock::{SECRET_KEY, StripeMock, WEBHOOK_SECRET, signature};
+    use serde_json::{Value, json};
+
+    const RETURN: &str = "https://shop.example/us/en/confirm-payment/cart";
+
+    struct Stripe {
+        shop: Shop,
+        mock: StripeMock,
+        method: Uuid,
+        endpoint: Uuid,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Stripe {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn stripe_shop(country: &str) -> Stripe {
+        let test_db = TestDb::new().await;
+        let db = Db::new(test_db.db().clone());
+        let keys = AuthKeys::generate().expect("keys");
+        let token = issue_setup_token(&db, &keys).await.expect("issue");
+        let setup = consume_setup(
+            &db,
+            &keys,
+            SetupInput {
+                setup_token: token,
+                email: "stripe@example.com".into(),
+                password: "correct-horse".into(),
+                first_name: "Pay".into(),
+                last_name: "Now".into(),
+                store_name: "Stripe Shop".into(),
+                country_code: country.into(),
+            },
+        )
+        .await
+        .expect("setup");
+        let mock = StripeMock::start().await;
+        let plugins = ecom_test_support::stripe_plugins(&db, &mock).await;
+        let files = std::env::temp_dir().join(format!("ecom-complete-{}", setup.store_id));
+        let state = AppState::commerce_with_plugins(db.clone(), keys, files, plugins);
+        let ports = state.kernel.ports.clone();
+        let shop = Shop {
+            _db: test_db,
+            kernel_db: db,
+            store_id: setup.store_id,
+            token: setup.access_token,
+            publishable: setup.publishable_key,
+            app: build_router(state),
+            ports,
+        };
+        let (_, settings) = as_admin(&shop, "GET", "/store", None).await;
+        let patch = json!({"storefront_url": "https://shop.example", "lock_version": settings["lock_version"]});
+        assert_eq!(as_admin(&shop, "PATCH", "/store", Some(patch)).await.0, 200);
+
+        let method = Uuid::now_v7();
+        update_payments(
+            &shop,
+            &format!("INSERT INTO payment_methods (id, store_id, name, provider, created_at, updated_at) VALUES ('{method}', $1::uuid, 'Card', 'ecom.stripe:checkout', now(), now())"),
+            &format!("INSERT INTO payment_methods (id, store_id, name, provider, created_at, updated_at) VALUES (x'{}', ?, 'Card', 'ecom.stripe:checkout', datetime('now'), datetime('now'))", method.simple()),
+        )
+        .await;
+        let provider = ProviderRef { plugin_id: "ecom.stripe".into(), provider: "checkout".into() };
+        let secrets = [("secret_key".to_string(), SECRET_KEY.to_string()), ("webhook_secret".to_string(), WEBHOOK_SECRET.to_string())].into();
+        let mut tx = begin(&shop).await;
+        shop.ports.provider_binding.set_secrets(&mut tx, &provider, &method.to_string(), &secrets).await.unwrap();
+        let endpoint = shop.ports.provider_binding.ensure_webhook(&mut tx, &provider, &method.to_string()).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        mock.set_webhook_url(Some(&format!("http://{}/api/v1/webhooks/{endpoint}", listener.local_addr().unwrap())));
+        let app = shop.app.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Stripe { shop, mock, method, endpoint, server }
+    }
+
+    impl Stripe {
+        async fn open(&self, cart: &str, token: &str) -> Value {
+            let body = json!({"payment_method_id": self.method, "return_url": RETURN});
+            let (status, session) = as_store(&self.shop, "POST", &format!("/carts/{cart}/payment_sessions"), token, Some(body)).await;
+            assert_eq!(status, 201, "{session}");
+            session
+        }
+
+        async fn confirm(&self, cart: &str, token: &str, session: &Value) -> Value {
+            let path = format!("/carts/{cart}/payment_sessions/{}/complete", session["id"].as_str().unwrap());
+            let (status, done) = as_store(&self.shop, "POST", &path, token, Some(json!({"client_data": {"session": "forged"}}))).await;
+            assert_eq!(status, 200, "{done}");
+            done
+        }
+
+        async fn press(&self, session: &Value, action: &str) -> String {
+            let page = session["client_data"]["redirect_url"].as_str().unwrap();
+            assert!(page.starts_with(&self.mock.url()));
+            self.mock.press(page, action).await
+        }
+
+        async fn deliver(&self, header: &str, body: Vec<u8>) -> (u16, Value) {
+            let req = axum::http::Request::post(format!("/api/v1/webhooks/{}", self.endpoint))
+                .header("stripe-signature", header)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let res = self.shop.app.clone().oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        }
+    }
+
+    #[tokio::test]
+    async fn stripe_mock_checkout_round_trip() {
+        let s = stripe_shop("US").await;
+        let variant = live_variant(&s.shop, "Stripe Tote", 5).await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+
+        let canceled = s.open(&cart, &token).await;
+        s.press(&canceled, "cancel").await;
+        let path = format!("/carts/{cart}/payment_sessions/{}", canceled["id"].as_str().unwrap());
+        assert_eq!(as_store(&s.shop, "GET", &path, &token, None).await.1["status"], "canceled");
+
+        let session = s.open(&cart, &token).await;
+        let back = s.press(&session, "pay").await;
+        assert_eq!(back, format!("{RETURN}?session={}", session["id"].as_str().unwrap()));
+        let done = s.confirm(&cart, &token, &session).await;
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["payment"]["status"], "completed");
+        let (status, order) = as_store(&s.shop, "POST", &format!("/carts/{cart}/complete"), &token, Some(json!({}))).await;
+        assert_eq!(status, 200, "{order}");
+        assert_eq!(order["order"]["id"], done["order_id"]);
+        let order = done["order_id"].as_str().unwrap();
+        assert_eq!(as_admin(&s.shop, "GET", &format!("/orders/{order}"), None).await.1["payment_status"], "paid");
+
+        refund(&s.shop, order, "5", true).await;
+        assert_eq!(count(&s.shop, "refunds", "status = 'completed'").await, 1);
+        assert_eq!(s.mock.refunds()[0]["amount"], 500);
+    }
+
+    #[tokio::test]
+    async fn stripe_duplicate_webhook_settles_once() {
+        let s = stripe_shop("US").await;
+        s.mock.set_webhook_url(None);
+        let variant = live_variant(&s.shop, "Twice Tote", 5).await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        let (header, body) = s.mock.signed(&s.mock.events()[0]);
+        let (a, b) = tokio::join!(s.deliver(&header, body.clone()), s.deliver(&header, body.clone()));
+        assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
+        assert_eq!(s.deliver(&header, body).await.0, 200);
+        assert_eq!(count(&s.shop, "plugin_inbound_webhooks", "status = 'processed'").await, 1);
+        assert_eq!(count(&s.shop, "payments", "id IS NOT NULL").await, 1);
+        assert_eq!(count(&s.shop, "payment_captures", "id IS NOT NULL").await, 1);
+        assert_eq!(count(&s.shop, "orders", "status = 'placed'").await, 1);
+    }
+
+    #[tokio::test]
+    async fn stripe_bad_signature_rejected() {
+        let s = stripe_shop("US").await;
+        s.mock.set_webhook_url(None);
+        let variant = live_variant(&s.shop, "Forged Tote", 5).await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        let (_, body) = s.mock.signed(&s.mock.events()[0]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        for header in [signature("whsec_forged", now, &body), signature(WEBHOOK_SECRET, now - 400, &body)] {
+            let (status, out) = s.deliver(&header, body.clone()).await;
+            assert_eq!(out["error"]["code"], "bad_signature", "{status} {out}");
+        }
+        assert_eq!(count(&s.shop, "plugin_inbound_webhooks", "id IS NOT NULL").await, 0);
+        assert_eq!(count(&s.shop, "payments", "id IS NOT NULL").await, 0);
+    }
+
+    #[tokio::test]
+    async fn stripe_mismatched_amounts_are_not_applied() {
+        let s = stripe_shop("US").await;
+        s.mock.set_webhook_url(None);
+        let variant = live_variant(&s.shop, "Mismatch Tote", 5).await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        s.mock.mismatch(100, None);
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        assert_eq!(s.confirm(&cart, &token, &session).await["status"], "canceled");
+        jobs_of(&s.shop).run_once().await.unwrap();
+        assert_eq!(s.mock.refunds()[0]["amount"], 1900);
+
+        s.mock.mismatch(0, Some("eur"));
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        assert_eq!(s.confirm(&cart, &token, &session).await["status"], "canceled");
+        assert_eq!(count(&s.shop, "payments", "needs_review AND currency = 'EUR'").await, 1);
+        assert_eq!(count(&s.shop, "orders", "id IS NOT NULL").await, 0);
+    }
+
+    #[tokio::test]
+    async fn stripe_delayed_and_authorized_payments() {
+        let s = stripe_shop("US").await;
+        let variant = live_variant(&s.shop, "Later Tote", 5).await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pending").await;
+        assert_eq!(count(&s.shop, "payment_sessions", "status = 'processing'").await, 1);
+        assert_eq!(count(&s.shop, "payments", "id IS NOT NULL").await, 0);
+
+        update_payments(
+            &s.shop,
+            "UPDATE payment_methods SET capture_method = 'manual' WHERE store_id = $1::uuid",
+            "UPDATE payment_methods SET capture_method = 'manual' WHERE store_id = ?",
+        )
+        .await;
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        let done = s.confirm(&cart, &token, &session).await;
+        assert_eq!(done["payment"]["status"], "pending");
+        let payment = Uuid::parse_str(done["payment"]["id"].as_str().unwrap()).unwrap();
+        let ctx = TenantContext::new(s.shop.store_id, "test");
+        s.mock.delay(Duration::from_millis(20));
+        let captured = s.shop.ports.payment.capture(&ctx, &s.shop.ports, payment, None).await.unwrap();
+        assert_eq!(captured.status, "completed");
+    }
+
+    #[tokio::test]
+    async fn stripe_charges_zero_decimal_currencies() {
+        let s = stripe_shop("JP").await;
+        let (_, created) = as_admin(&s.shop, "POST", "/products", Some(json!({"name": "Yen Tote", "stock": 3, "price": {"amount": "1500", "currency": "JPY"}}))).await;
+        as_admin(&s.shop, "POST", &format!("/products/{}/activate", created["id"].as_str().unwrap()), Some(json!({}))).await;
+        let (cart, token) = create_cart(&s.shop).await;
+        as_store(&s.shop, "POST", &format!("/carts/{cart}/items"), &token, Some(json!({"variant_id": created["default_variant_id"], "quantity": 1}))).await;
+        let method = default_method(&s.shop).await;
+        let patch = json!({"email": "buyer@example.com", "delivery_method_id": method,
+            "shipping_address": {"first_name": "Ada", "last_name": "Buyer", "address1": "1 Main", "city": "Tokyo", "postal_code": "100-0001", "country_code": "JP"}});
+        as_store(&s.shop, "PATCH", &format!("/carts/{cart}"), &token, Some(patch)).await;
+        let session = s.open(&cart, &token).await;
+        assert_eq!(s.mock.session(session["external_id"].as_str().unwrap()).unwrap()["amount_total"], 1500);
+        s.press(&session, "pay").await;
+        let done = s.confirm(&cart, &token, &session).await;
+        assert_eq!((&done["payment"]["amount"], &done["payment"]["currency"]), (&json!("1500"), &json!("JPY")));
+    }
+
+    #[tokio::test]
+    async fn stripe_lost_responses_settle_from_webhooks() {
+        let s = stripe_shop("US").await;
+        let variant = live_variant(&s.shop, "Lost Tote", 5).await;
+        let ctx = TenantContext::new(s.shop.store_id, "test");
+        let ports = &s.shop.ports;
+        let send = |kind: &'static str, object: Value| {
+            let (header, body) = s.mock.signed(&s.mock.event(kind, object));
+            let s = &s;
+            async move { assert_eq!(s.deliver(&header, body).await.0, 200) }
+        };
+
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        let done = s.confirm(&cart, &token, &session).await;
+        s.mock.lose_next();
+        refund(&s.shop, done["order_id"].as_str().unwrap(), "5", true).await;
+        assert_eq!(count(&s.shop, "refunds", "status = 'requested' AND outcome_unknown AND provider_reference IS NULL").await, 1);
+        send("refund.created", s.mock.refunds()[0].clone()).await;
+        assert_eq!(count(&s.shop, "refunds", "status = 'completed' AND NOT outcome_unknown").await, 1);
+
+        update_payments(
+            &s.shop,
+            "UPDATE payment_methods SET capture_method = 'manual' WHERE store_id = $1::uuid",
+            "UPDATE payment_methods SET capture_method = 'manual' WHERE store_id = ?",
+        )
+        .await;
+        for (operation, kind, settled) in [("capture", "payment_intent.succeeded", "completed"), ("void", "payment_intent.canceled", "void")] {
+            let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+            let session = s.open(&cart, &token).await;
+            s.press(&session, "pay").await;
+            let done = s.confirm(&cart, &token, &session).await;
+            let payment = Uuid::parse_str(done["payment"]["id"].as_str().unwrap()).unwrap();
+            s.mock.lose_next();
+            let lost = if operation == "capture" {
+                ports.payment.capture(&ctx, ports, payment, None).await
+            } else {
+                ports.payment.void(&ctx, ports, payment).await
+            };
+            assert_eq!(lost.unwrap_err().code, "provider_outcome_unknown");
+            assert_eq!(count(&s.shop, "payment_captures", "status = 'requested' AND provider_reference IS NOT NULL").await, 0);
+            let intent = s.mock.session(session["external_id"].as_str().unwrap()).unwrap()["payment_intent"].clone();
+            send(kind, s.mock.intent(intent.as_str().unwrap()).unwrap()).await;
+            let filter = format!("status = '{settled}' AND NOT outcome_unknown");
+            let found = update_payments(
+                &s.shop,
+                &format!("UPDATE payments SET status = status WHERE store_id = $1::uuid AND id = '{payment}' AND {filter}"),
+                &format!("UPDATE payments SET status = status WHERE store_id = ? AND id = x'{}' AND {filter}", payment.simple()),
+            )
+            .await;
+            assert_eq!(found, 1, "{operation}");
+        }
+    }
+}

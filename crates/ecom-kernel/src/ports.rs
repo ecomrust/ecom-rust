@@ -947,6 +947,11 @@ pub trait PaymentPort: Send + Sync {
         let _ = (ctx, session);
         Err(missing("PaymentPort"))
     }
+    /// Give up the session payment held by a draft order that cannot be placed. The caller holds the cart and order locks.
+    async fn unapply_session_payment(&self, tx: &mut Tx, order: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, order);
+        Ok(false)
+    }
     /// Return a session payment that could not be applied to its cart. Safe to repeat.
     async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
         let _ = (ctx, payment);

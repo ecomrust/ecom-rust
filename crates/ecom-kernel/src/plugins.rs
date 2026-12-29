@@ -161,6 +161,12 @@ pub trait PluginHost: Send + Sync {
         None
     }
 
+    /// Every installed provider of `contract`.
+    async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
+        let _ = contract;
+        Vec::new()
+    }
+
     fn attach_core_services(&self, services: Arc<dyn CoreServices>) {
         let _ = services;
     }
@@ -202,6 +208,10 @@ impl Plugins {
 
     pub async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
         self.inner.provider_info(contract, provider).await
+    }
+
+    pub async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
+        self.inner.providers(contract).await
     }
 
     pub fn attach_core_services(&self, services: Arc<dyn CoreServices>) {

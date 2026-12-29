@@ -1,13 +1,13 @@
 //! Inbound provider webhooks. The provider verifies the raw body; each event settles once.
 
-use ecom_kernel::ports::dto::WorkflowError;
+use ecom_kernel::ports::dto::{ProviderRef, WorkflowError};
 use ecom_kernel::ports::{HANDLE_WEBHOOK, Ports};
 use ecom_kernel::{Db, ProviderCall, TenantContext, Tx};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::bindings::WEBHOOK;
+use crate::bindings::{WEBHOOK, WEBHOOK_SECRET};
 use crate::operations::{clean, failure, without_nul};
 use crate::sessions::{self, Settlement};
 use crate::sql::{self, Res, args};
@@ -96,6 +96,17 @@ impl Payments {
         headers: Vec<(String, String)>,
         body: &[u8],
     ) -> Res<()> {
+        if let Some(info) = self.provider_info(&endpoint.provider).await
+            && info.secrets.iter().any(|key| key == WEBHOOK_SECRET)
+        {
+            let provider = ProviderRef { plugin_id: info.plugin_id, provider: info.key };
+            let tx = self.db.begin_read(&endpoint.ctx).await.map_err(internal)?;
+            let stored = ports.provider_binding.masked_secrets(&tx, &provider, &endpoint.method.to_string()).await?;
+            tx.commit().await.map_err(internal)?;
+            if !stored.contains_key(WEBHOOK_SECRET) {
+                return Err(WorkflowError::new("bad_signature", "webhook secret is not set"));
+            }
+        }
         let call = ProviderCall {
             contract: "payment".into(),
             provider: provider_key(&endpoint.provider).into(),
@@ -272,7 +283,8 @@ impl Payments {
                         return Err(e);
                     } else if self.on_draft(ctx, payment).await? {
                         return Err(e);
-                    } else if self.unapplied(ctx, payment).await? {
+                    } else if e.code == "insufficient_stock" || self.unapplied(ctx, payment).await? {
+                        // Checkout returned the payment.
                         status = "failed";
                     }
                 }
@@ -347,6 +359,10 @@ async fn session_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value, 
             settlement.status = "completed".into();
             settlement.captured = action == "captured";
             return Ok(sessions::settle(tx, ports, &s, &settlement).await?.map(|payment| (s.cart, payment)));
+        }
+        "processing" => {
+            settlement.status = "processing".into();
+            sessions::settle(tx, ports, &s, &settlement).await?;
         }
         "canceled" => {
             settlement.status = "canceled".into();

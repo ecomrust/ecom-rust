@@ -348,6 +348,13 @@ impl ApiError {
             code @ ("sessions_unsupported" | "session_required") => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The payment method cannot be used this way")
             }
+            "payment_method_in_use" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "payment_method_in_use",
+                "Payments are still open on this method",
+            ),
+            "unknown_provider" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "unknown_provider", "Payment provider is not installed")
+                .with_field("provider", "is not installed"),
             "bad_signature" => Self::new(StatusCode::UNAUTHORIZED, "bad_signature", "Webhook signature is invalid"),
             "invalid_webhook" => Self::new(StatusCode::BAD_REQUEST, "invalid_webhook", "Webhook was refused"),
             "session_not_open" => Self::new(StatusCode::CONFLICT, "session_not_open", "Payment session is not open"),
