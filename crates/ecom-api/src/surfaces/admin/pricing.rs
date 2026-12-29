@@ -137,3 +137,65 @@ pub async fn promotions_destroy(
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+async fn visible_order(state: &AppState, tx: &Tx, id: Uuid) -> Result<(), ApiError> {
+    ecom_orders::admin_order(tx, &state.kernel.ports, id).await.map_err(fail)?;
+    Ok(())
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/orders/{id}/fees", responses((status = 200, description = "Order fees")), tag = "admin")]
+pub async fn fees_index(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Reply {
+    let tx = read(&state, req).await?;
+    visible_order(&state, &tx, id).await?;
+    let fees = ecom_pricing::list_fees(&tx, id).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(crate::purchase::list(fees.into_iter().map(|f| json!(f)).collect())))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/orders/{id}/fees", responses((status = 201, description = "Fee added")), tag = "admin")]
+pub async fn fees_create(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (mut tx, input): (Tx, ecom_pricing::FeeInput) = write_with(&state, req).await?;
+    visible_order(&state, &tx, id).await?;
+    let fee = ecom_pricing::create_fee(&mut tx, &state.kernel.ports, id, input).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok((StatusCode::CREATED, Json(json!(fee))))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/orders/{id}/fees/{fee_id}", responses((status = 200, description = "Order fee")), tag = "admin")]
+pub async fn fees_show(State(state): State<AppState>, Path((id, fee)): Path<(Uuid, Uuid)>, req: Request) -> Reply {
+    let tx = read(&state, req).await?;
+    visible_order(&state, &tx, id).await?;
+    let fee = ecom_pricing::get_fee(&tx, id, fee).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(json!(fee)))
+}
+
+#[utoipa::path(patch, path = "/api/v1/admin/orders/{id}/fees/{fee_id}", responses((status = 200, description = "Fee updated")), tag = "admin")]
+pub async fn fees_update(
+    State(state): State<AppState>,
+    Path((id, fee)): Path<(Uuid, Uuid)>,
+    req: Request,
+) -> Reply {
+    let (mut tx, input): (Tx, ecom_pricing::FeeInput) = write_with(&state, req).await?;
+    visible_order(&state, &tx, id).await?;
+    let fee = ecom_pricing::update_fee(&mut tx, &state.kernel.ports, id, fee, input).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(json!(fee)))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/orders/{id}/fees/{fee_id}", responses((status = 204, description = "Fee removed")), tag = "admin")]
+pub async fn fees_destroy(
+    State(state): State<AppState>,
+    Path((id, fee)): Path<(Uuid, Uuid)>,
+    req: Request,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = write(&state, req).await?;
+    visible_order(&state, &tx, id).await?;
+    ecom_pricing::destroy_fee(&mut tx, &state.kernel.ports, id, fee).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

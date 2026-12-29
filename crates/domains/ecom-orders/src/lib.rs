@@ -5,7 +5,7 @@ mod sql;
 use std::str::FromStr;
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{FulfillmentSummary, OrderState, PlacedOrders, PurchaseView, WorkflowError};
+use ecom_kernel::ports::dto::{FulfillmentSummary, PurchaseRef, OrderState, PlacedOrders, PurchaseView, WorkflowError};
 use ecom_kernel::ports::{OrderPort, Ports};
 use ecom_kernel::Tx;
 use rust_decimal::Decimal;
@@ -280,63 +280,31 @@ fn money_copy(
 }
 
 async fn copy_lines(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key \
-             FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid ORDER BY id"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key \
-             FROM line_items WHERE store_id = ? AND cart_id = ? ORDER BY id"
-        }
-    };
+    let dialect = tx.dialect();
     let rows = tx
         .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), cart_id),
-            ],
+        .query_all_raw(ids_statement(
+            dialect,
+            "SELECT id FROM line_items WHERE store_id = $1 AND cart_id = $2 ORDER BY id",
+            &[tx.store_id(), cart_id],
         ))
         .await
         .map_err(db_err)?;
+    let copied = "variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key, \
+                  tax_category_id, discount_total, manual_discount_total, fee_total, included_tax_total, \
+                  additional_tax_total, adjustment_total, pre_tax_amount";
+    let sql = format!(
+        "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, {copied}, created_at, updated_at) \
+         SELECT $3, store_id, $4, id, {copied}, now(), now() FROM line_items WHERE store_id = $1 AND id = $2"
+    );
+    let sql = match dialect {
+        Dialect::Postgres => sql.replace("$3", "$3::uuid").replace("$4", "$4::uuid"),
+        Dialect::Sqlite => sql.replace("now()", "datetime('now')"),
+    };
     for row in rows {
-        let line_id = Uuid::now_v7();
-        let source = parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?;
-        let insert = match tx.dialect() {
-            Dialect::Postgres => {
-                "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key, created_at, updated_at) \
-                 VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6::uuid, $7, $8, CAST($9 AS numeric), $10, $11, $12, $13, now(), now())"
-            }
-            Dialect::Sqlite => {
-                "INSERT INTO line_items (id, store_id, order_id, source_line_item_id, variant_id, product_id, quantity, currency, price, name, sku, options_text, match_key, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
-            }
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                insert,
-                [
-                    uuid_val(tx.dialect(), line_id),
-                    uuid_val(tx.dialect(), tx.store_id()),
-                    uuid_val(tx.dialect(), order_id),
-                    uuid_val(tx.dialect(), source),
-                    uuid_val(tx.dialect(), parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?),
-                    uuid_val(tx.dialect(), parse_uuid(tx.dialect(), &row, "product_id").map_err(parse_err)?),
-                    row.try_get::<i32>("", "quantity").map_err(db_err)?.into(),
-                    row.try_get::<String>("", "currency").map_err(db_err)?.into(),
-                    money_copy(tx.dialect(), &row, "price")?,
-                    row.try_get::<String>("", "name").map_err(db_err)?.into(),
-                    row.try_get::<Option<String>>("", "sku").ok().flatten().into(),
-                    row.try_get::<Option<String>>("", "options_text").map_err(db_err)?.into(),
-                    bytes(&row, "match_key").map_err(parse_err)?.into(),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
+        let source = parse_uuid(dialect, &row, "id").map_err(parse_err)?;
+        let ids = [tx.store_id(), source, Uuid::now_v7(), order_id];
+        tx.conn().execute_raw(ids_statement(dialect, &sql, &ids)).await.map_err(db_err)?;
     }
     Ok(())
 }
@@ -606,6 +574,8 @@ pub async fn cancel_order(
     }
     // Checkout edits lock payments before stock levels, so cancel takes them in that order too.
     ports.payment.void_pending(tx, order_id).await?;
+    // The canceled order keeps its discount, fee, and tax rows as its record.
+    ports.pricing.release_purchase(tx, PurchaseRef::Order(order_id)).await?;
     ports.inventory.release(tx, order_id).await?;
     let sql = match tx.dialect() {
         Dialect::Postgres => {
@@ -723,6 +693,64 @@ impl OrderPort for Orders {
             status,
             number: body.number,
         })
+    }
+
+    async fn resum(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
+        let dialect = tx.dialect();
+        let body = read_orders(tx, Some(id), true).await?.pop().ok_or_else(missing)?;
+        let invalid = |e: ecom_types::MoneyError| WorkflowError::new("validation_error", e.to_string());
+        let currency = ecom_types::CurrencyCode::parse(&body.currency).map_err(invalid)?;
+        let money = |raw: &str| -> Result<ecom_types::Money, WorkflowError> {
+            let value = Decimal::from_str(raw).map_err(|e| parse_err(e.to_string()))?;
+            ecom_types::Money::new(value.normalize(), currency).map_err(invalid)
+        };
+        let rows = ports.pricing.adjustments(tx, PurchaseRef::Order(id)).await?;
+        let list = |values: Vec<&String>| values.into_iter().map(|v| money(v)).collect::<Result<Vec<_>, _>>();
+        let sum = |values: &[ecom_types::Money]| {
+            values.iter().try_fold(ecom_types::Money::zero(currency), |a, b| a.checked_add(*b)).map_err(invalid)
+        };
+        let discounts = list(rows.discounts.iter().map(|d| &d.amount).collect())?;
+        let fees = list(rows.fees.iter().map(|f| &f.amount).collect())?;
+        let exclusive = list(rows.taxes.iter().filter(|t| !t.included).map(|t| &t.amount).collect())?;
+        let included = sum(&list(rows.taxes.iter().filter(|t| t.included).map(|t| &t.amount).collect())?)?;
+        let folded = money(&body.item_total)?
+            .fold_totals(money(&body.delivery_total)?, &discounts, &fees, &exclusive, included)
+            .map_err(invalid)?;
+        let (discount, fee, tax) = (sum(&discounts)?, sum(&fees)?, sum(&exclusive)?);
+        let adjustment = fee.checked_add(tax).and_then(|a| a.checked_sub(discount)).map_err(invalid)?;
+        let columns = [
+            ("discount_total", discount),
+            ("fee_total", fee),
+            ("included_tax_total", included),
+            ("additional_tax_total", tax),
+            ("adjustment_total", adjustment),
+            ("total", folded.total),
+        ];
+        let mut values = vec![uuid_val(dialect, tx.store_id()), uuid_val(dialect, id)];
+        let mut sets = Vec::new();
+        for (n, (col, value)) in columns.iter().enumerate() {
+            let at = n + 3;
+            match dialect {
+                Dialect::Postgres => {
+                    sets.push(format!("{col} = CAST(${at} AS numeric)"));
+                    values.push(value.amount.to_string().into());
+                }
+                Dialect::Sqlite => {
+                    sets.push(format!("{col} = ?{at}"));
+                    let stored = DbDecimal::<4>::new(value.amount.normalize())
+                        .and_then(|d| d.sqlite_integer())
+                        .map_err(|e| WorkflowError::new("validation_error", e))?;
+                    values.push(stored.into());
+                }
+            }
+        }
+        let sets = sets.join(", ");
+        let sql = match dialect {
+            Dialect::Postgres => format!("UPDATE orders SET {sets}, lock_version = lock_version + 1, updated_at = now() WHERE store_id = $1::uuid AND id = $2::uuid"),
+            Dialect::Sqlite => format!("UPDATE orders SET {sets}, lock_version = lock_version + 1, updated_at = datetime('now') WHERE store_id = ?1 AND id = ?2"),
+        };
+        tx.conn().execute_raw(Statement::from_sql_and_values(backend(dialect), sql, values)).await.map_err(db_err)?;
+        self.refresh_status(tx, ports, id).await
     }
 
     async fn refresh_status(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {

@@ -353,3 +353,16 @@ pub async fn insert_all(tx: &Tx, table: &str, columns: &str, rows: Vec<Vec<Arg>>
     }
     Ok(())
 }
+pub fn opt_id(row: &QueryResult, col: &str) -> Result<Option<Uuid>> {
+    if let Ok(id) = row.try_get::<Option<Uuid>>("", col) {
+        return Ok(id);
+    }
+    if let Ok(raw) = row.try_get::<Option<Vec<u8>>>("", col) {
+        return raw
+            .map(|raw| Uuid::from_slice(&raw).map_err(db_err))
+            .transpose();
+    }
+    get::<Option<String>>(row, col)?
+        .map(|raw| Uuid::parse_str(&raw).map_err(db_err))
+        .transpose()
+}

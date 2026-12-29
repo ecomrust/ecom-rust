@@ -516,6 +516,31 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_promotions")),
             surfaces::admin::pricing::promotions_destroy,
         )
+        .get(
+            "/orders/{id}/fees",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::pricing::fees_index,
+        )
+        .post(
+            "/orders/{id}/fees",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::pricing::fees_create,
+        )
+        .get(
+            "/orders/{id}/fees/{fee_id}",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::pricing::fees_show,
+        )
+        .patch(
+            "/orders/{id}/fees/{fee_id}",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::pricing::fees_update,
+        )
+        .delete(
+            "/orders/{id}/fees/{fee_id}",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::pricing::fees_destroy,
+        )
         .finish();
     Router::new()
         .nest("/api/v1/store", store)

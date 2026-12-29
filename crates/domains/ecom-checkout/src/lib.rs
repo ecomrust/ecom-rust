@@ -4,6 +4,7 @@ mod delivery;
 mod purchase;
 mod sql;
 mod token;
+mod totals;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
-use ecom_kernel::ports::{CartPort, FulfillmentPort, Ports};
+use ecom_kernel::ports::{CartPort, FulfillmentPort, Ports, PricingPort};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
 use rust_decimal::Decimal;
@@ -23,6 +24,7 @@ use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
 pub use delivery::{delivery_stale, refresh_delivery, select_delivery_rate};
 pub use purchase::{remove_item, update_item};
+pub use totals::{Totals, apply_code, purchase_totals, recalculate as recalculate_totals, remove_code};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
 pub fn name() -> &'static str {
@@ -57,6 +59,7 @@ pub struct CartBody {
     pub completed_at: Option<String>,
     pub order_id: Option<Uuid>,
     pub fulfillments: Vec<ecom_kernel::ports::dto::FulfillmentView>,
+    pub totals: Totals,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +93,7 @@ pub struct AddressInput {
 #[derive(Clone)]
 pub struct Checkout {
     pub fulfillment: std::sync::Arc<dyn FulfillmentPort>,
+    pub pricing: std::sync::Arc<dyn PricingPort>,
 }
 
 fn db_err(err: sea_orm::DbErr) -> WorkflowError {
@@ -190,7 +194,7 @@ pub async fn add_item(
             "quantity is invalid",
         ));
     }
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -294,7 +298,7 @@ pub async fn update(
     cart_id: Uuid,
     patch: UpdateCart,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     if let Some(email) = patch.email.as_deref() {
         let email = email.trim().to_ascii_lowercase();
         if email.is_empty() || email.len() > 254 || !email.contains('@') {
@@ -386,7 +390,7 @@ pub async fn associate(
     customer_id: Uuid,
     email: &str,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -424,6 +428,7 @@ pub async fn associate(
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    totals::mark_stale(tx, cart_id).await?;
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
@@ -533,7 +538,7 @@ async fn exists(tx: &Tx, statement: Statement) -> Result<bool, WorkflowError> {
 }
 
 /// Lock the cart and refuse edits while it is completed or being completed.
-async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, cart_id: Uuid) -> Result<(), WorkflowError> {
+async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dyn PricingPort, cart_id: Uuid) -> Result<(), WorkflowError> {
     lock_cart(tx, cart_id).await?;
     let completed = stmt(
         tx,
@@ -571,7 +576,7 @@ async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, cart_id: Uui
             if draft_is_live(tx, cart_id, order_id).await? {
                 return Err(in_progress());
             }
-            rollback_draft(tx, fulfillment, cart_id, order_id).await?;
+            rollback_draft(tx, fulfillment, pricing, cart_id, order_id).await?;
             let still = stmt(
                 tx,
                 "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
@@ -646,6 +651,7 @@ async fn draft_is_live(tx: &Tx, cart_id: Uuid, order_id: Uuid) -> Result<bool, W
 async fn rollback_draft(
     tx: &mut Tx,
     fulfillment: &dyn FulfillmentPort,
+    pricing: &dyn PricingPort,
     cart_id: Uuid,
     order_id: Uuid,
 ) -> Result<(), WorkflowError> {
@@ -675,6 +681,9 @@ async fn rollback_draft(
     if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
         return Ok(());
     }
+    let draft = ecom_kernel::ports::dto::PurchaseRef::Order(order_id);
+    pricing.release_purchase(tx, draft).await?;
+    pricing.clear_adjustments(tx, draft).await?;
     fulfillment.return_to_cart(tx, order_id, cart_id).await?;
     let values = [
         uuid_val(dialect, cart_id),
@@ -927,11 +936,11 @@ async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
     }
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), total = CAST($3 AS numeric) + delivery_total, totals_stale = FALSE, delivery_quote_fingerprint = NULL, updated_at = now() \
+            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), total = CAST($3 AS numeric) + delivery_total, totals_stale = TRUE, lock_version = lock_version + 1, delivery_quote_fingerprint = NULL, updated_at = now() \
              WHERE store_id = $4::uuid AND id = $5::uuid"
         }
         Dialect::Sqlite => {
-            "UPDATE carts SET total_quantity = ?, item_total = ?, total = ? + delivery_total, totals_stale = 0, delivery_quote_fingerprint = NULL, updated_at = datetime('now') \
+            "UPDATE carts SET total_quantity = ?, item_total = ?, total = ? + delivery_total, totals_stale = 1, lock_version = lock_version + 1, delivery_quote_fingerprint = NULL, updated_at = datetime('now') \
              WHERE store_id = ? AND id = ?"
         }
     };
@@ -1096,6 +1105,7 @@ async fn load_body(
         totals_stale: sql::flag(&row, "totals_stale").map_err(parse_err)?,
         order_id,
         fulfillments,
+        totals: purchase_totals(tx, &*ports.pricing, ecom_kernel::ports::dto::PurchaseRef::Cart(cart_id)).await?,
         completed_at,
     })
 }
@@ -1417,7 +1427,7 @@ impl CartPort for Checkout {
     }
 
     async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        guard_edit(tx, &*self.fulfillment, id).await?;
+        guard_edit(tx, &*self.fulfillment, &*self.pricing, id).await?;
         self.cart(tx, id).await
     }
 
@@ -1588,9 +1598,10 @@ async fn complete_once(
         if draft_is_live(&tx, cart_id, existing.order_id).await? {
             live = Some(existing);
         } else {
-            rollback_draft(&mut tx, &*ports.fulfillment, cart_id, existing.order_id).await?;
+            rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, existing.order_id).await?;
         }
     }
+    let fresh = live.is_none();
     let draft = match live {
         Some(existing) => {
             // Resuming a draft whose payment never started would take that payment now.
@@ -1647,6 +1658,20 @@ async fn complete_once(
         }
     };
     ports.payment.sync_owner(&mut tx, draft.order_id).await?;
+    if fresh && let Err(err) = totals::copy_to_draft(&mut tx, ports, cart_id, draft.order_id).await {
+        let _ = tx.rollback().await;
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable") {
+            // Show the shopper the total without the lost discount.
+            let mut tx = db.begin(ctx).await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+            lock_cart(&mut tx, cart_id).await?;
+            if delivery::editable(&tx, ports, cart_id).await? {
+                totals::mark_stale(&tx, cart_id).await?;
+            }
+            tx.commit().await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+            refresh_delivery(db, ports, ctx, cart_id).await?;
+        }
+        return Err(err);
+    }
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
@@ -1714,7 +1739,7 @@ async fn abandon_draft(
         ),
     )
     .await?;
-    rollback_draft(&mut tx, &*ports.fulfillment, cart_id, order_id).await?;
+    rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, order_id).await?;
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
@@ -1748,6 +1773,7 @@ async fn finish_order(
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
         return Ok(placed);
     }
+    totals::consume(&mut tx, ports, order_id).await?;
     let items = stock_items(&tx, order_id).await?;
     ports.inventory.allocate(&mut tx, order_id, &items).await?;
     ports.fulfillment.finalize(&mut tx, order_id).await?;

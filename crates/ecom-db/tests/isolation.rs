@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 58] = [
+const TENANT_TABLES: [&str; 61] = [
     "channels",
     "markets",
     "outbox_events",
@@ -33,6 +33,9 @@ const TENANT_TABLES: [&str; 58] = [
     "calculators",
     "purchase_promotions",
     "promotion_redemptions",
+    "order_surcharges",
+    "fees",
+    "discounts",
     "tax_lines",
     "tax_rates",
     "tax_categories",
@@ -300,6 +303,15 @@ async fn seed_commerce_rows(
         ),
         format!(
             "INSERT INTO tax_lines (id, store_id, cart_id, target_type, line_item_id, currency, amount, rate, label, provider, created_at, updated_at) VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, 'line_item', '{variant_id}'::uuid, 'USD', 1, 0.1, 'Sales', 'ecom.tax:internal', now(), now())"
+        ),
+        format!(
+            "INSERT INTO discounts (id, store_id, cart_id, line_item_id, kind, scope, label, currency, amount, created_at, updated_at) VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{variant_id}'::uuid, 'manual', 'line_item', 'Off', 'USD', -1, now(), now())"
+        ),
+        format!(
+            "INSERT INTO fees (id, store_id, cart_id, label, currency, amount, created_at, updated_at) VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, 'Fee', 'USD', 1, now(), now())"
+        ),
+        format!(
+            "INSERT INTO order_surcharges (id, store_id, label, currency, amount, created_at, updated_at) VALUES ('{variant_id}'::uuid, '{store}'::uuid, 'Fee', 'USD', 1, now(), now())"
         ),
         format!(
             "INSERT INTO promotions (id, store_id, name, kind, starts_at, created_at, updated_at) \

@@ -445,11 +445,21 @@ async fn promotion_redeem_replay() {
     let order = Uuid::now_v7();
     let mut tx = shop.tx().await;
     Pricing::default()
-        .copy_purchase(&mut tx, purchase.owner, PurchaseRef::Order(order))
+        .copy_purchase(
+            &mut tx,
+            purchase.owner,
+            PurchaseRef::Order(order),
+            &Default::default(),
+        )
         .await
         .unwrap();
     Pricing::default()
-        .copy_purchase(&mut tx, purchase.owner, PurchaseRef::Order(order))
+        .copy_purchase(
+            &mut tx,
+            purchase.owner,
+            PurchaseRef::Order(order),
+            &Default::default(),
+        )
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -591,7 +601,12 @@ impl Shop {
     async fn copy(&self, from: PurchaseRef, order: Uuid) -> Result<(), &'static str> {
         let mut tx = self.tx().await;
         Pricing::default()
-            .copy_purchase(&mut tx, from, PurchaseRef::Order(order))
+            .copy_purchase(
+                &mut tx,
+                from,
+                PurchaseRef::Order(order),
+                &Default::default(),
+            )
             .await
             .map_err(|e| e.code)?;
         tx.commit().await.unwrap();

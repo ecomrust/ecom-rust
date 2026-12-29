@@ -345,9 +345,38 @@ impl ApiError {
             | "coupon_code_expired"
             | "coupon_code_max_usage"
             | "coupon_code_unavailable"
+            | "coupon_code_already_applied"
+            | "coupon_code_used"
+            | "coupon_code_better_exists"
             | "promotion_limit_reached") => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The promotion request is invalid")
             }
+            "cannot_delete_default_tax_category" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cannot_delete_default_tax_category",
+                "The default tax category cannot be deleted",
+            ),
+            "tax_category_default_required" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tax_category_default_required",
+                "A store keeps one default tax category",
+            )
+            .with_field("is_default", "cannot be unset"),
+            "tax_calculation_refused" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tax_calculation_refused",
+                "Tax could not be calculated",
+            ),
+            "currency_mismatch" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "currency_mismatch",
+                "Currency does not match",
+            ),
+            "plugin_fee_not_editable" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "plugin_fee_not_editable",
+                "This fee cannot be edited",
+            ),
             "invalid_timezone" => Self::validation().with_field("timezone", err.message),
             "invalid_sender_email" => Self::validation().with_field("sender_email", err.message),
             "invalid_support_email" => Self::validation().with_field("support_email", err.message),

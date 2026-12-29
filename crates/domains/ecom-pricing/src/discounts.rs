@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use ecom_kernel::Tx;
 use ecom_kernel::ports::dto::{
-    AdjustmentTarget, PromotionDiscount, PromotionPurchase, PurchaseRef, WorkflowError,
+    AdjustmentTarget, CopyMaps, PromotionDiscount, PromotionPurchase, PurchaseRef, WorkflowError,
 };
 use ecom_types::{CurrencyCode, Money, MoneyError, parse_canonical_amount};
 use rust_decimal::Decimal;
@@ -260,11 +260,23 @@ async fn lock_all(tx: &Tx, ids: &[Uuid], exclusive: bool) -> Result<HashMap<Uuid
 /// Share-lock every promotion an evaluation of `purchase` could touch, plus `extra`.
 /// Code changes take the same set, so evaluating after them in one transaction keeps the order.
 async fn share_candidates(
-    tx: &Tx,
+    tx: &mut Tx,
     purchase: PurchaseRef,
     extra: Option<Uuid>,
 ) -> Result<HashMap<Uuid, Option<i32>>> {
     let (col, owner_id) = owner(purchase);
+    // A later call in this transaction keeps the set already held, so a promotion that
+    // became automatic meanwhile cannot be locked out of order.
+    if let Some(held) = tx.shared_promotions(owner_id) {
+        let held = held.to_vec();
+        if extra.is_none_or(|id| held.contains(&id)) {
+            return lock_all(tx, &held, false).await;
+        }
+        return Err(WorkflowError::new(
+            "concurrent_update",
+            "apply one code per transaction",
+        ));
+    }
     let rows = all(
         tx,
         &format!(
@@ -279,7 +291,32 @@ async fn share_candidates(
         .map(|r| id(r, "id"))
         .collect::<Result<Vec<_>>>()?;
     ids.extend(extra);
-    lock_all(tx, &ids, false).await
+    let locked = lock_all(tx, &ids, false).await?;
+    tx.hold_shared_promotions(owner_id, locked.keys().copied().collect());
+    Ok(locked)
+}
+
+pub async fn is_eligible(tx: &Tx, purchase: &PromotionPurchase, promotion: Uuid) -> Result<bool> {
+    let currency = CurrencyCode::parse(&purchase.currency).map_err(money_err)?;
+    let mut found = select(tx, "id = $2", args![promotion]).await?;
+    load_children(tx, &mut found).await?;
+    let Some(p) = found.pop() else {
+        return Ok(false);
+    };
+    let lines = purchase
+        .lines
+        .iter()
+        .map(|line| {
+            let base = read_money(&line.amount, currency)?;
+            Ok(Line {
+                id: line.id,
+                product: line.product_id,
+                base,
+                remaining: base,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(p.state == "active" && eligible(&p, currency, &lines)?.is_some())
 }
 
 pub async fn promotions(
@@ -543,7 +580,12 @@ async fn redeem(
     Ok(())
 }
 
-pub async fn copy_purchase(tx: &mut Tx, from: PurchaseRef, to: PurchaseRef) -> Result<()> {
+pub async fn copy_purchase(
+    tx: &mut Tx,
+    from: PurchaseRef,
+    to: PurchaseRef,
+    maps: &CopyMaps,
+) -> Result<()> {
     begin_write(tx).await?;
     let (col, source) = owner(from);
     let rows = all(
@@ -562,7 +604,19 @@ pub async fn copy_purchase(tx: &mut Tx, from: PurchaseRef, to: PurchaseRef) -> R
         PurchaseRef::Order(order) => Some(order),
         PurchaseRef::Cart(_) => None,
     };
-    let locked = lock_all(tx, &ids, order.is_some()).await?;
+    let wanted: Vec<Uuid> = ids.iter().chain(&maps.promotions).copied().collect();
+    let locked = lock_all(tx, &wanted, order.is_some()).await?;
+    if let Some(order) = order {
+        let mut used = maps.promotions.clone();
+        used.sort();
+        used.dedup();
+        for promotion in used {
+            let limit = *locked.get(&promotion).ok_or_else(|| {
+                WorkflowError::new("coupon_code_unavailable", "promotion no longer exists")
+            })?;
+            redeem(tx, promotion, order, limit, "reserved").await?;
+        }
+    }
     for (row, promotion) in rows.iter().zip(ids) {
         let Some(&limit) = locked.get(&promotion) else {
             continue;
@@ -575,7 +629,7 @@ pub async fn copy_purchase(tx: &mut Tx, from: PurchaseRef, to: PurchaseRef) -> R
         }
         attach(tx, to, promotion, get(row, "code")?, &status).await?;
     }
-    Ok(())
+    crate::totals::copy(tx, from, to, &maps.lines).await
 }
 
 async fn redeemed(tx: &Tx, order: Uuid) -> Result<Vec<Uuid>> {
@@ -623,11 +677,7 @@ pub async fn consume(tx: &mut Tx, order: Uuid, promotions: &[Uuid]) -> Result<()
 pub async fn release_purchase(tx: &mut Tx, purchase: PurchaseRef) -> Result<()> {
     begin_write(tx).await?;
     let (col, owner) = owner(purchase);
-    let mut ids: Vec<Uuid> = attached(tx, purchase).await?.into_keys().collect();
-    if let PurchaseRef::Order(order) = purchase {
-        ids.extend(redeemed(tx, order).await?);
-    }
-    lock_all(tx, &ids, true).await?;
+    // Freeing usage cannot exceed a limit, and the caller already holds the purchase lock.
     exec(
         tx,
         &format!("DELETE FROM purchase_promotions WHERE store_id = $1 AND {col} = $2"),

@@ -10,7 +10,7 @@ fn tenant(req: &axum::extract::Request) -> Result<ecom_kernel::TenantContext, Ap
     super::admin_tenant(req)
 }
 
-fn store_json(store: ecom_stores::AdminStoreSettings) -> serde_json::Value {
+fn store_json(store: ecom_stores::AdminStoreSettings, surcharge: Option<ecom_pricing::OrderSurcharge>) -> serde_json::Value {
     serde_json::json!({
         "name": store.name,
         "timezone": store.timezone,
@@ -22,6 +22,7 @@ fn store_json(store: ecom_stores::AdminStoreSettings) -> serde_json::Value {
         "lock_version": store.lock_version,
         "tax_inclusive": store.tax_inclusive,
         "return_window_days": store.return_window_days,
+        "order_surcharge": surcharge,
     })
 }
 
@@ -51,8 +52,9 @@ pub async fn store_show(
     let store = load_admin_store(&tx)
         .await
         .map_err(ApiError::from_workflow)?;
+    let surcharge = ecom_pricing::order_surcharge(&tx).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(store_json(store)))
+    Ok(Json(store_json(store, surcharge)))
 }
 
 #[derive(Deserialize)]
@@ -66,6 +68,12 @@ struct StorePatchBody {
     reservation_hold_minutes: Option<i32>,
     return_window_days: Option<i32>,
     lock_version: Option<i32>,
+    #[serde(default, deserialize_with = "nullable")]
+    order_surcharge: Option<Option<ecom_pricing::OrderSurchargeInput>>,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 #[utoipa::path(patch, path = "/api/v1/admin/store", responses((status = 200, description = "Store settings saved")), tag = "admin")]
@@ -107,8 +115,13 @@ pub async fn store_update(
     )
     .await
     .map_err(ApiError::from_workflow)?;
+    let surcharge = match body.order_surcharge {
+        Some(input) => ecom_pricing::set_order_surcharge(&mut tx, input).await,
+        None => ecom_pricing::order_surcharge(&tx).await,
+    }
+    .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(store_json(store)))
+    Ok(Json(store_json(store, surcharge)))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/markets", responses((status = 200, description = "Markets")), tag = "admin")]

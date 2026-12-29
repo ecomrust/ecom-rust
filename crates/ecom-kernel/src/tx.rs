@@ -29,6 +29,7 @@ impl Db {
             ctx: ctx.clone(),
             read_only: false,
             emitted: false,
+            shared_promotions: None,
         })
     }
 
@@ -42,6 +43,7 @@ impl Db {
             ctx: ctx.clone(),
             read_only: true,
             emitted: false,
+            shared_promotions: None,
         })
     }
 
@@ -75,6 +77,7 @@ impl GlobalTx {
             ctx: ctx.clone(),
             read_only: false,
             emitted: self.emitted,
+            shared_promotions: None,
         })
     }
 
@@ -144,6 +147,7 @@ pub struct Tx {
     ctx: TenantContext,
     read_only: bool,
     emitted: bool,
+    shared_promotions: Option<(Uuid, Vec<Uuid>)>,
 }
 
 impl Tx {
@@ -165,6 +169,18 @@ impl Tx {
 
     pub fn conn(&self) -> &impl ConnectionTrait {
         self.inner.conn()
+    }
+
+    /// The promotions this transaction already share-locked for `owner`.
+    pub fn shared_promotions(&self, owner: Uuid) -> Option<&[Uuid]> {
+        match &self.shared_promotions {
+            Some((held, ids)) if *held == owner => Some(ids),
+            _ => None,
+        }
+    }
+
+    pub fn hold_shared_promotions(&mut self, owner: Uuid, ids: Vec<Uuid>) {
+        self.shared_promotions = Some((owner, ids));
     }
 
     pub async fn commit(self) -> Result<(), DbError> {

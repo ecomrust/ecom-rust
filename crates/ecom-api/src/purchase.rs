@@ -123,6 +123,72 @@ pub fn order_fulfillment_json(f: &ecom_fulfillment::OrderFulfillment) -> Value {
     })
 }
 
+fn money(raw: &str, currency: ecom_types::CurrencyCode) -> Result<ecom_types::Money, ApiError> {
+    ecom_types::parse_canonical_amount(raw)
+        .and_then(|v| ecom_types::Money::new(v.normalize(), currency))
+        .map_err(|_| ApiError::internal())
+}
+
+fn amount(money: ecom_types::Money) -> String {
+    let mut value = money.amount.normalize();
+    value.rescale(money.currency.exponent());
+    value.to_string()
+}
+
+/// Add the typed discount, fee, and tax lines and what is still owed to a cart or order body.
+fn add_totals(
+    body: &mut Value,
+    totals: &ecom_checkout::Totals,
+    currency: &str,
+    total: &str,
+    payments: &[PaymentBody],
+    settled: bool,
+) -> Result<(), ApiError> {
+    let c = ecom_types::CurrencyCode::parse(currency).map_err(|_| ApiError::internal())?;
+    let rows = &totals.adjustments;
+    // One promotion spread over several lines shows as one row.
+    let mut discounts: Vec<(&ecom_kernel::ports::dto::DiscountLine, ecom_types::Money)> = Vec::new();
+    for d in &rows.discounts {
+        let value = money(&d.amount, c)?;
+        match discounts.iter_mut().find(|(seen, _)| d.promotion_id.is_some() && seen.promotion_id == d.promotion_id) {
+            Some((_, sum)) => *sum = sum.checked_add(value).map_err(|_| ApiError::internal())?,
+            None => discounts.push((d, value)),
+        }
+    }
+    let mut taxes: Vec<(&ecom_kernel::ports::dto::TaxLine, ecom_types::Money)> = Vec::new();
+    for t in &rows.taxes {
+        let value = money(&t.amount, c)?;
+        match taxes.iter_mut().find(|(seen, _)| seen.name == t.name && seen.rate == t.rate && seen.included == t.included) {
+            Some((_, sum)) => *sum = sum.checked_add(value).map_err(|_| ApiError::internal())?,
+            None => taxes.push((t, value)),
+        }
+    }
+    let zero = ecom_types::Money::zero(c);
+    let mut due = if settled { zero } else { money(total, c)? };
+    for p in payments.iter().filter(|p| matches!(p.status.as_str(), "pending" | "completed")) {
+        due = due.checked_sub(money(&p.amount, c)?).map_err(|_| ApiError::internal())?;
+    }
+    if due.amount < zero.amount {
+        due = zero;
+    }
+    for key in ["item_total", "delivery_total", "total"] {
+        let raw = body[key].as_str().unwrap_or_default();
+        body[key] = json!(amount(money(raw, c)?));
+    }
+    body["discount_total"] = json!(totals.discount_total);
+    body["fee_total"] = json!(totals.fee_total);
+    body["included_tax_total"] = json!(totals.included_tax_total);
+    body["additional_tax_total"] = json!(totals.additional_tax_total);
+    body["amount_due"] = json!(amount(due));
+    body["discounts"] = discounts.iter().map(|(d, v)| json!({ "id": d.id, "label": d.label, "amount": amount(*v) })).collect();
+    body["fees"] = rows.fees.iter().map(|f| json!({ "id": f.id, "label": f.label, "amount": f.amount })).collect();
+    body["tax_lines"] = taxes
+        .iter()
+        .map(|(t, v)| json!({ "id": t.id, "name": t.name, "rate": t.rate, "amount": amount(*v), "included": t.included }))
+        .collect();
+    Ok(())
+}
+
 /// Commit `tx` and return the cart with its payments, read on that same transaction.
 pub async fn cart_response(
     tx: Tx,
@@ -134,7 +200,7 @@ pub async fn cart_response(
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     let address = cart.shipping_address.as_ref().map(|a| address_json(cart.ship_address_id, a));
-    Ok(axum::Json(json!({
+    let mut body = json!({
         "id": cart.id,
         "token": token,
         "email": cart.email,
@@ -155,7 +221,10 @@ pub async fn cart_response(
         "items": cart.items.iter().map(line_json).collect::<Vec<_>>(),
         "payments": payments.iter().map(payment_json).collect::<Vec<_>>(),
         "fulfillments": cart.fulfillments.iter().map(fulfillment_json).collect::<Vec<_>>(),
-    })))
+        "discount_codes": cart.totals.codes.iter().map(|c| json!({ "code": c.code, "status": c.status })).collect::<Vec<_>>(),
+    });
+    add_totals(&mut body, &cart.totals, &cart.currency, &cart.total, &payments, false)?;
+    Ok(axum::Json(body))
 }
 
 pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
@@ -192,10 +261,18 @@ pub async fn order_detail(
         .map_err(ApiError::from_workflow)?;
     let mut body = order_json(order);
     body["items"] = lines.iter().map(line_json).collect();
+    let totals = ecom_checkout::purchase_totals(
+        &tx,
+        &ecom_pricing::Pricing::default(),
+        ecom_kernel::ports::dto::PurchaseRef::Order(order.id),
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
+    let payments = ecom_payments::reads::for_order(&tx, order.id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    add_totals(&mut body, &totals, &order.currency, &order.total, &payments, order.status == "canceled")?;
     if with_payments {
-        let payments = ecom_payments::reads::for_order(&tx, order.id)
-            .await
-            .map_err(ApiError::from_workflow)?;
         body["payments"] = payments.iter().map(payment_json).collect();
         let address = ecom_checkout::order_shipping_address(&tx, order.id)
             .await

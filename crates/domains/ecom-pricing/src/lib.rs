@@ -4,6 +4,7 @@ mod discounts;
 mod promotions;
 mod sql;
 mod tax;
+mod totals;
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,10 +19,12 @@ use sea_orm::QueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use ecom_kernel::ports::dto::{Adjustments, AttachedCode, CopyMaps, FeeLine};
 pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
 pub use tax::*;
+pub use totals::*;
 
 pub fn name() -> &'static str {
     "ecom-pricing"
@@ -162,7 +165,7 @@ pub async fn list_prices(
             q,
             Paging {
                 cursor,
-                limit: paging.limit,
+                limit: paging.limit + 1,
             },
             |row| {
                 let price = read_price(tx, row)?;
@@ -401,8 +404,49 @@ impl PricingPort for Pricing {
         discounts::remove_code(tx, owner, code).await
     }
 
-    async fn copy_purchase(&self, tx: &mut Tx, from: PurchaseRef, to: PurchaseRef) -> Result<()> {
-        discounts::copy_purchase(tx, from, to).await
+    async fn copy_purchase(
+        &self,
+        tx: &mut Tx,
+        from: PurchaseRef,
+        to: PurchaseRef,
+        maps: &CopyMaps,
+    ) -> Result<()> {
+        discounts::copy_purchase(tx, from, to, maps).await
+    }
+
+    async fn store_discounts(
+        &self,
+        tx: &mut Tx,
+        owner: PurchaseRef,
+        currency: &str,
+        discounts: &[PromotionDiscount],
+    ) -> Result<()> {
+        totals::store_discounts(tx, owner, currency, discounts).await
+    }
+
+    async fn fees(&self, tx: &mut Tx, purchase: &PromotionPurchase) -> Result<Vec<FeeLine>> {
+        totals::fees(tx, purchase).await
+    }
+
+    async fn adjustments(&self, tx: &Tx, owner: PurchaseRef) -> Result<Adjustments> {
+        totals::adjustments(tx, owner).await
+    }
+
+    async fn codes(&self, tx: &Tx, owner: PurchaseRef) -> Result<Vec<AttachedCode>> {
+        totals::codes(tx, owner).await
+    }
+
+    async fn eligible(
+        &self,
+        tx: &Tx,
+        purchase: &PromotionPurchase,
+        promotion: Uuid,
+    ) -> Result<bool> {
+        discounts::is_eligible(tx, purchase, promotion).await
+    }
+
+    async fn clear_adjustments(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<()> {
+        totals::clear(tx, owner).await
     }
 
     async fn consume(&self, tx: &mut Tx, order: Uuid, promotions: &[Uuid]) -> Result<()> {

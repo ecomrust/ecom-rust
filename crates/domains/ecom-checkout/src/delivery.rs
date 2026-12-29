@@ -21,7 +21,7 @@ fn internal(err: ecom_db::DbError) -> WorkflowError {
 }
 
 /// Whether the cart is open and no completion holds it.
-async fn editable(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<bool, WorkflowError> {
+pub(crate) async fn editable(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<bool, WorkflowError> {
     let busy = query(
         tx,
         "SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND (completed_at IS NOT NULL \
@@ -44,8 +44,25 @@ async fn editable(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<bool, Workflo
     }
 }
 
-/// Quotes delivery when the stored quote is out of date. Callers hold no transaction.
+/// Quotes delivery when the stored quote is out of date, then recalculates stale totals.
+/// Callers hold no transaction.
 pub async fn refresh_delivery(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+) -> Result<(), WorkflowError> {
+    for _ in 0..3 {
+        quote_delivery(db, ports, ctx, cart_id).await?;
+        match crate::totals::recalculate(db, ports, ctx, cart_id).await {
+            Err(err) if err.code == STALE => continue,
+            done => return done,
+        }
+    }
+    Err(WorkflowError::new("concurrent_update", "cart keeps changing"))
+}
+
+async fn quote_delivery(
     db: &Db,
     ports: &Ports,
     ctx: &TenantContext,
@@ -72,7 +89,7 @@ pub async fn refresh_delivery(
         }
         // An abandoned draft was priced with the old quote.
         if let Some(draft) = ports.order.for_cart(&tx, cart_id).await? {
-            crate::rollback_draft(&mut tx, &*ports.fulfillment, cart_id, draft.order_id).await?;
+            crate::rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, draft.order_id).await?;
             if ports.order.for_cart(&tx, cart_id).await?.is_some() {
                 tx.rollback().await.map_err(internal)?;
                 return Ok(());
@@ -145,12 +162,12 @@ async fn set_delivery(
     let (sql, method): (&str, sea_orm::Value) = match d {
         Dialect::Postgres => (
             "UPDATE carts SET delivery_method_id = $1::uuid, delivery_total = CAST($2 AS numeric), \
-             total = CAST($3 AS numeric), totals_stale = FALSE, updated_at = now() \
+             total = CAST($3 AS numeric), totals_stale = TRUE, lock_version = lock_version + 1, updated_at = now() \
              WHERE store_id = $4::uuid AND id = $5::uuid",
             method.map(|id| id.to_string()).into(),
         ),
         Dialect::Sqlite => (
-            "UPDATE carts SET delivery_method_id = ?, delivery_total = ?, total = ?, totals_stale = 0, \
+            "UPDATE carts SET delivery_method_id = ?, delivery_total = ?, total = ?, totals_stale = 1, lock_version = lock_version + 1, \
              updated_at = datetime('now') WHERE store_id = ? AND id = ?",
             method.map(|id| id.as_bytes().to_vec()).into(),
         ),
@@ -179,7 +196,7 @@ pub async fn select_delivery_rate(
     fulfillment_id: Uuid,
     rate_id: Uuid,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     let rate = ports
         .fulfillment
         .select_rate(tx, cart_id, fulfillment_id, rate_id)
@@ -246,9 +263,10 @@ pub(crate) async fn delivery_requirements(
 /// Signals `complete` to release its transaction and requote.
 pub(crate) const STALE: &str = "delivery_quote_stale";
 
-/// Whether an editable cart is waiting for a new delivery quote.
+/// Whether an editable cart is waiting for a new delivery quote or totals.
 pub async fn delivery_stale(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<bool, WorkflowError> {
-    Ok(ports.fulfillment.is_stale(tx, cart_id).await? && editable(tx, ports, cart_id).await?)
+    Ok((crate::totals::is_stale(tx, cart_id).await? || ports.fulfillment.is_stale(tx, cart_id).await?)
+        && editable(tx, ports, cart_id).await?)
 }
 
 /// The cart as completion sees it, or `STALE` when its delivery quote is out of date.
@@ -262,6 +280,9 @@ pub(crate) async fn quoted_body(
         return Err(stale());
     }
     let body = load_body(tx, ports, cart_id, true).await?;
+    if body.totals_stale && editable(tx, ports, cart_id).await? {
+        return Err(stale());
+    }
     if body
         .requirements
         .iter()

@@ -789,7 +789,7 @@ async fn refresh_for(
         .await
         .map_err(ApiError::from_workflow)?;
     let ports = &state.kernel.ports;
-    let stale = ports.fulfillment.is_stale(&tx, cart_id).await.map_err(ApiError::from_workflow)?;
+    let stale = ecom_checkout::delivery_stale(&tx, ports, cart_id).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     if stale {
         ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)

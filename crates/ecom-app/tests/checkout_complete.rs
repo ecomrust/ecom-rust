@@ -32,12 +32,24 @@ struct FakeProvider {
     calls: std::sync::Mutex<Vec<serde_json::Value>>,
     claimed: std::sync::atomic::AtomicBool,
     blocked: std::sync::atomic::AtomicBool,
+    tax: std::sync::OnceLock<Arc<ecom_kernel::Plugins>>,
 }
 
 #[async_trait::async_trait]
 impl ecom_kernel::plugins::PluginHost for FakeProvider {
     fn snapshot(&self) -> ecom_kernel::PluginSnapshot {
         ecom_kernel::PluginSnapshot::default()
+    }
+
+    async fn invoke_provider(
+        &self,
+        tenant: &TenantContext,
+        call: ecom_kernel::ProviderCall,
+    ) -> Result<serde_json::Value, ecom_kernel::PluginInvokeError> {
+        match self.tax.get() {
+            Some(host) if call.contract == "tax" => host.invoke_provider(tenant, call).await,
+            _ => Err(ecom_kernel::PluginInvokeError::unavailable()),
+        }
     }
 
     async fn invoke_payment_provider(
@@ -116,6 +128,7 @@ async fn build_shop(
             calls: Default::default(),
             claimed: Default::default(),
             blocked: Default::default(),
+            tax: Default::default(),
         });
         let _ = slot.set(provider.clone());
         Arc::new(ecom_kernel::Plugins::new(provider))
@@ -2785,4 +2798,249 @@ async fn placed_order_has_fulfillment() {
     let views = shop.ports.fulfillment.fulfillments(&tx, order).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(serde_json::json!(views[0].id), before);
+}
+
+async fn tax_rate(shop: &Shop, name: &str, rate: &str) -> Uuid {
+    let mut tx = begin(shop).await;
+    let input = serde_json::from_value(serde_json::json!({"name": name, "rate": rate})).unwrap();
+    let created = ecom_pricing::create_tax_rate(&mut tx, input).await.unwrap();
+    tx.commit().await.unwrap();
+    created.tax_category_id
+}
+
+async fn surcharge(shop: &Shop, amount: &str) {
+    let (_, store) = as_admin(shop, "GET", "/store", None).await;
+    let (status, out) = as_admin(
+        shop,
+        "PATCH",
+        "/store",
+        Some(serde_json::json!({"lock_version": store["lock_version"], "order_surcharge": {"label": "Handling", "amount": {"amount": amount}}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["order_surcharge"]["label"], "Handling");
+}
+
+async fn promotion(shop: &Shop, body: serde_json::Value) -> String {
+    let (status, out) = as_admin(shop, "POST", "/promotions", Some(body)).await;
+    assert_eq!(status, 201, "{out}");
+    out["id"].as_str().unwrap().into()
+}
+
+fn percent_off(percent: &str) -> serde_json::Value {
+    serde_json::json!([{"kind": "order_discount", "calculator": {"kind": "flat_percent_item_total", "config": {"percent": percent}}}])
+}
+
+/// Checks that the displayed rows add up to the total and returns the total.
+fn summed(body: &serde_json::Value) -> String {
+    let currency = body["currency"].as_str().unwrap();
+    let code = ecom_types::CurrencyCode::parse(currency).unwrap();
+    let money = |v: &serde_json::Value| {
+        let raw = ecom_types::parse_canonical_amount(v.as_str().unwrap_or_else(|| panic!("{body}"))).unwrap();
+        ecom_types::Money::new(raw.normalize(), code).unwrap()
+    };
+    let rows = |key: &str| body[key].as_array().unwrap_or_else(|| panic!("{key}: {body}")).clone();
+    let mut total = money(&body["item_total"]).checked_add(money(&body["delivery_total"])).unwrap();
+    for d in rows("discounts") {
+        total = total.checked_sub(money(&d["amount"])).unwrap();
+    }
+    for f in rows("fees") {
+        total = total.checked_add(money(&f["amount"])).unwrap();
+    }
+    for t in rows("tax_lines").iter().filter(|t| t["included"] == false) {
+        total = total.checked_add(money(&t["amount"])).unwrap();
+    }
+    assert_eq!(total.amount, money(&body["total"]).amount, "{body}");
+    for key in ["fee_total", "included_tax_total", "amount_due", "discount_total", "additional_tax_total"] {
+        ecom_types::Money::parse(body[key].as_str().unwrap(), code).unwrap_or_else(|e| panic!("{key} {e}: {body}"));
+    }
+    body["total"].as_str().unwrap().into()
+}
+
+#[tokio::test]
+async fn typed_totals_usd_jpy_kwd() {
+    for (currency, price, fee, expected) in [
+        ("USD", "19.99", "1.25", "40.96"),
+        ("JPY", "1999", "125", "4096"),
+        ("KWD", "19.999", "1.255", "40.979"),
+    ] {
+        let shop = shop("totals@example.com", "Totals").await;
+        update_payments(
+            &shop,
+            &format!("UPDATE markets SET currency = '{currency}' WHERE store_id = $1::uuid"),
+            &format!("UPDATE markets SET currency = '{currency}' WHERE store_id = ?"),
+        )
+        .await;
+        let category = tax_rate(&shop, "Sales", "0.1").await;
+        surcharge(&shop, fee).await;
+        let promo = promotion(&shop, serde_json::json!({"name": "Ten", "kind": "automatic", "actions": percent_off("10")})).await;
+        let (status, product) = as_admin(
+            &shop,
+            "POST",
+            "/products",
+            Some(serde_json::json!({"name": "Tote", "price": {"amount": price, "currency": currency}, "stock": 10, "tax_category_id": category})),
+        )
+        .await;
+        assert_eq!(status, 201, "{product}");
+        let pid = product["id"].as_str().unwrap();
+        as_admin(&shop, "POST", &format!("/products/{pid}/activate"), Some(serde_json::json!({}))).await;
+        let variant = Uuid::parse_str(product["default_variant_id"].as_str().unwrap()).unwrap();
+        let (cart_id, token) = fill_cart(&shop, variant, 2).await;
+        let cart = cart_of(&shop, &cart_id, &token).await;
+        assert_eq!(cart["currency"], currency);
+        assert_eq!(cart["totals_stale"], false);
+        assert_eq!(cart["discounts"].as_array().unwrap().len(), 1, "{cart}");
+        assert_eq!(cart["fees"][0]["amount"], fee);
+        assert_eq!(cart["tax_lines"][0]["name"], "Sales");
+        assert_eq!(cart["tax_lines"][0]["rate"], "0.1");
+        assert_eq!(cart["amount_due"], expected);
+        let total = summed(&cart);
+        assert_eq!(ecom_types::parse_canonical_amount(&total).unwrap(), ecom_types::parse_canonical_amount(expected).unwrap());
+
+        pay(&shop, &cart_id, &token, false).await;
+        let (status, placed) = complete(&shop, &cart_id, &token).await;
+        assert_eq!(status, 200, "{placed}");
+        let order = &placed["order"];
+        assert_eq!(summed(order), total);
+        assert_eq!(order["tax_lines"][0]["amount"], cart["tax_lines"][0]["amount"]);
+        assert_eq!(count(&shop, "line_items", "order_id IS NOT NULL AND tax_category_id IS NOT NULL AND discount_total > 0 AND additional_tax_total > 0 AND pre_tax_amount > 0").await, 1);
+        assert_eq!(count(&shop, "promotion_redemptions", "status = 'consumed'").await, 1);
+
+        // Replacing the promotion's actions leaves the stored discount readable.
+        let (status, out) = as_admin(&shop, "PATCH", &format!("/promotions/{promo}"), Some(serde_json::json!({"actions": percent_off("20")}))).await;
+        assert_eq!(status, 200, "{out}");
+        let path = format!("/orders/{}", order["id"].as_str().unwrap());
+        let (_, detail) = as_admin(&shop, "GET", &path, None).await;
+        assert_eq!(detail["discounts"], order["discounts"]);
+        assert_eq!(summed(&detail), total);
+
+        let fees = format!("{path}/fees");
+        let (status, added) = as_admin(&shop, "POST", &fees, Some(serde_json::json!({"label": "Rush", "amount": {"amount": fee}}))).await;
+        assert_eq!(status, 201, "{added}");
+        let one = format!("{fees}/{}", added["id"].as_str().unwrap());
+        let (status, out) = as_admin(&shop, "PATCH", &one, Some(serde_json::json!({"label": "Express"}))).await;
+        assert_eq!((status, &out["label"]), (200, &serde_json::json!("Express")));
+        let (_, detail) = as_admin(&shop, "GET", &path, None).await;
+        assert_eq!(detail["fees"].as_array().unwrap().len(), 2);
+        summed(&detail);
+        assert_eq!(as_admin(&shop, "DELETE", &one, None).await.0, 204);
+        let (_, detail) = as_admin(&shop, "GET", &path, None).await;
+        assert_eq!(summed(&detail), total);
+
+        let (status, canceled) = as_admin(&shop, "POST", &format!("{path}/cancel"), None).await;
+        assert_eq!(status, 200, "{canceled}");
+        assert_eq!(summed(&canceled), total);
+        assert_eq!(count(&shop, "promotion_redemptions", "1 = 1").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn rollback_restores_total_children() {
+    use std::sync::atomic::Ordering;
+    let (shop, provider) = fake_shop("rollback@example.com", "Rollback").await;
+    let host = ecom_test_support::fixture_plugins(&shop.kernel_db).await;
+    ecom_kernel::Kernel::with_ports(shop.kernel_db.clone(), host.clone(), shop.ports.clone());
+    let _ = provider.tax.set(host);
+    tax_rate(&shop, "Sales", "0.1").await;
+    surcharge(&shop, "2.00").await;
+    promotion(&shop, serde_json::json!({"name": "Once", "kind": "automatic", "usage_limit": 1, "actions": percent_off("50")})).await;
+    let variant = live_variant(&shop, "Rollback Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let before = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(summed(&before), "12.10");
+    pay(&shop, &cart_id, &token, false).await;
+
+    provider.decline.store(true, Ordering::SeqCst);
+    provider.blocked.store(true, Ordering::SeqCst);
+    let running = spawn_complete(&shop, &cart_id, &token);
+    await_draft(&shop, &[]).await;
+    for table in ["discounts", "fees", "tax_lines"] {
+        assert!(count(&shop, table, "order_id IS NOT NULL").await > 0, "{table}");
+    }
+    assert_eq!(count(&shop, "promotion_redemptions", "status = 'reserved'").await, 1);
+    provider.blocked.store(false, Ordering::SeqCst);
+    let (status, declined) = running.await.unwrap();
+    assert_eq!(status, 422, "{declined}");
+    for table in ["discounts", "fees", "tax_lines", "promotion_redemptions"] {
+        assert_eq!(count(&shop, table, "order_id IS NOT NULL").await, 0, "{table}");
+    }
+    let after = cart_of(&shop, &cart_id, &token).await;
+    for key in ["discounts", "fees", "tax_lines", "total"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+
+    let (status, edited) = add_item(&shop, &cart_id, &token, variant, 1).await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(summed(&edited), "22.00");
+    provider.decline.store(false, Ordering::SeqCst);
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(summed(&placed["order"]), "22.00");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recalculate_replay_keeps_total() {
+    let shop = shop("replay@example.com", "Replay").await;
+    update_payments(
+        &shop,
+        "UPDATE markets SET tax_inclusive = TRUE WHERE store_id = $1::uuid",
+        "UPDATE markets SET tax_inclusive = 1 WHERE store_id = ?",
+    )
+    .await;
+    tax_rate(&shop, "VAT", "0.2").await;
+    surcharge(&shop, "3.00").await;
+    promotion(&shop, serde_json::json!({"name": "Ten", "kind": "automatic", "actions": percent_off("10")})).await;
+    let variant = live_variant(&shop, "Replay Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let id = Uuid::parse_str(&cart_id).unwrap();
+    let ctx = TenantContext::new(shop.store_id, "test");
+
+    let mut tx = begin(&shop).await;
+    let edited = ecom_checkout::update(&mut tx, &shop.ports, id, Default::default()).await.unwrap();
+    assert!(edited.totals_stale);
+    tx.commit().await.unwrap();
+    let read = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(read["totals_stale"], false);
+    assert_eq!(summed(&read), "19.20");
+    assert_eq!(read["included_tax_total"], "3.20");
+    assert_eq!(read["tax_lines"][0]["included"], true);
+
+    let stale = || update_payments(&shop, "UPDATE carts SET totals_stale = TRUE WHERE store_id = $1::uuid", "UPDATE carts SET totals_stale = 1 WHERE store_id = ?");
+    stale().await;
+    let (a, b) = tokio::join!(
+        ecom_checkout::recalculate_totals(&shop.kernel_db, &shop.ports, &ctx, id),
+        ecom_checkout::recalculate_totals(&shop.kernel_db, &shop.ports, &ctx, id),
+    );
+    a.unwrap();
+    b.unwrap();
+    let again = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(again["totals_stale"], false);
+    assert_eq!(summed(&again), "19.20");
+    assert_eq!(again["fees"], read["fees"]);
+    assert_eq!(count(&shop, "discounts", "1 = 1").await, 1);
+    assert_eq!(count(&shop, "tax_lines", "1 = 1").await, 2);
+
+    pay(&shop, &cart_id, &token, false).await;
+    stale().await;
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(summed(&placed["order"]), "19.20");
+}
+
+#[tokio::test]
+async fn lost_promotion_is_refused_before_payment() {
+    let (shop, provider) = fake_shop("lost@example.com", "Lost").await;
+    let promo = promotion(&shop, serde_json::json!({"name": "Gone", "kind": "automatic", "actions": percent_off("50")})).await;
+    let variant = live_variant(&shop, "Lost Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    assert_eq!(as_admin(&shop, "DELETE", &format!("/promotions/{promo}"), None).await.0, 204);
+    let (status, refused) = complete(&shop, &cart_id, &token).await;
+    assert_eq!((status, &refused["error"]["code"]), (422, &serde_json::json!("coupon_code_unavailable")), "{refused}");
+    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(count(&shop, "orders", "1 = 1").await, 0);
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(summed(&cart), "18.00");
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
 }

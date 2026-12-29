@@ -126,6 +126,11 @@ struct StoreApiDoc;
         crate::surfaces::admin::pricing::promotions_show,
         crate::surfaces::admin::pricing::promotions_update,
         crate::surfaces::admin::pricing::promotions_destroy,
+        crate::surfaces::admin::pricing::fees_index,
+        crate::surfaces::admin::pricing::fees_create,
+        crate::surfaces::admin::pricing::fees_show,
+        crate::surfaces::admin::pricing::fees_update,
+        crate::surfaces::admin::pricing::fees_destroy,
     )
 )]
 struct AdminApiDoc;
