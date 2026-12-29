@@ -344,6 +344,8 @@ pub trait PaymentPort: Send + Sync {
         purchase: &PurchaseView,
     ) -> Result<Vec<MethodOffer>, WorkflowError>;
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError>;
+    /// Bring the order's checkout payment in line with the order total and require full coverage.
+    async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
 }
 
 /// Thin delivery seam for first-slice checkout. Rates, pickup, and tracking wait.
@@ -663,6 +665,9 @@ impl PaymentPort for Unimplemented {
         _tx: &Tx,
         _owner: Uuid,
     ) -> Result<Vec<Requirement>, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+    async fn sync_owner(&self, _tx: &mut Tx, _owner: Uuid) -> Result<(), WorkflowError> {
         Err(missing("PaymentPort"))
     }
 }

@@ -343,6 +343,120 @@ async fn invalidate_checkout(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowE
     Ok(())
 }
 
+async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
+    let dialect = tx.dialect();
+    let ids = [
+        uuid_val(dialect, tx.store_id()),
+        uuid_val(dialect, order_id),
+    ];
+    let sql = match dialect {
+        Dialect::Postgres => {
+            "SELECT total, currency FROM orders WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => "SELECT total, currency FROM orders WHERE store_id = ? AND id = ?",
+    };
+    let order = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend(dialect), sql, ids))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_found", "order was not found"))?;
+    let total = amount(&order, dialect, "total")?;
+    let currency: String = order.try_get("", "currency").map_err(db_err)?;
+
+    if dialect == Dialect::Postgres {
+        tx.conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid FOR UPDATE",
+                [uuid_val(dialect, tx.store_id()), uuid_val(dialect, order_id)],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    let payments = load_owner_payments(tx, order_id).await?;
+    if payments.iter().any(|payment| payment.status == "failed") {
+        return Err(WorkflowError::new("payment_failed", "payment failed"));
+    }
+    let mut held = Decimal::ZERO;
+    for payment in &payments {
+        if payment.status != "checkout" && payment.status != "failed" {
+            if payment.currency.trim() != currency.trim() {
+                return Err(WorkflowError::new(
+                    "cart_changed",
+                    "payment currency changed",
+                ));
+            }
+            held += Decimal::from_str(&payment.amount).unwrap_or(Decimal::ZERO);
+        }
+    }
+    // The cart may have been edited after the payment was created.
+    let mut open = payments
+        .iter()
+        .filter(|payment| payment.status == "checkout");
+    let owed = total - held;
+    if let Some(payment) = open.next() {
+        if open.next().is_some() || owed <= Decimal::ZERO {
+            return Err(WorkflowError::new(
+                "cart_changed",
+                "payment does not match the order total",
+            ));
+        }
+        let update = match dialect {
+            Dialect::Postgres => {
+                "UPDATE payments SET amount = CAST($1 AS numeric), currency = $2, updated_at = now() \
+                 WHERE store_id = $3::uuid AND id = $4::uuid AND status = 'checkout'"
+            }
+            Dialect::Sqlite => {
+                "UPDATE payments SET amount = ?, currency = ?, updated_at = datetime('now') \
+                 WHERE store_id = ? AND id = ? AND status = 'checkout'"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                update,
+                [
+                    money_bind(dialect, owed)?,
+                    currency.clone().into(),
+                    uuid_val(dialect, tx.store_id()),
+                    uuid_val(dialect, payment.id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+
+    let mut covered = Decimal::ZERO;
+    for payment in load_owner_payments(tx, order_id).await? {
+        if payment.status == "failed" {
+            continue;
+        }
+        if payment.currency.trim() != currency.trim() {
+            return Err(WorkflowError::new(
+                "cart_changed",
+                "payment currency changed",
+            ));
+        }
+        covered += Decimal::from_str(&payment.amount).unwrap_or(Decimal::ZERO);
+    }
+    if covered != total {
+        return Err(WorkflowError::new(
+            "cart_changed",
+            "payment does not cover the order total",
+        ));
+    }
+    Ok(())
+}
+
+fn amount(
+    row: &sea_orm::QueryResult,
+    dialect: Dialect,
+    col: &str,
+) -> Result<Decimal, WorkflowError> {
+    Decimal::from_str(&money_text(dialect, row, col)?).map_err(|e| parse_err(e.to_string()))
+}
+
 struct Claim {
     id: Uuid,
     method_id: Uuid,
@@ -734,6 +848,10 @@ impl PaymentPort for Payments {
         Ok(vec![MethodOffer {
             method: "offline".into(),
         }])
+    }
+
+    async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
+        sync_owner(tx, owner).await
     }
 
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError> {

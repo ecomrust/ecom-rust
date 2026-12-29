@@ -1510,6 +1510,7 @@ pub async fn complete(
             ports.order.create_from_cart(&mut tx, &view).await?
         }
     };
+    ports.payment.sync_owner(&mut tx, draft.order_id).await?;
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;

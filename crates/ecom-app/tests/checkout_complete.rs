@@ -1276,3 +1276,38 @@ async fn declined_payment_reopens_the_cart_for_retry_or_edit() {
     assert_eq!(status, 200, "{edited}");
     assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
 }
+
+#[tokio::test]
+async fn completion_charges_the_current_order_total() {
+    let (shop, provider) = fake_shop("coverage@example.com", "Coverage Shop").await;
+    let variant = live_variant(&shop, "Coverage Tote", 10).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, edited) = add_item(&shop, &cart_id, &token, variant, 2).await;
+    assert_eq!(status, 200, "{edited}");
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert!(provider.claimed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(placed["order"]["total"], "54.00");
+    assert_eq!(provider.calls.lock().unwrap()[0]["amount"], "54.00");
+    let matched = update_payments(
+        &shop,
+        "UPDATE payments SET updated_at = updated_at WHERE store_id = $1::uuid AND amount = 54",
+        "UPDATE payments SET updated_at = updated_at WHERE store_id = ? AND amount = 540000",
+    )
+    .await;
+    assert_eq!(matched, 1);
+
+    // A payment already in flight cannot be resized, so a mismatch stops before the provider.
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, edited) = add_item(&shop, &cart_id, &token, variant, 1).await;
+    assert_eq!(status, 200, "{edited}");
+    hold_claim(&shop).await;
+    let (status, refused) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"], "cart_changed");
+    assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
+    assert_eq!(count(&shop, "carts", "completing_at IS NOT NULL").await, 0);
+    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+}
