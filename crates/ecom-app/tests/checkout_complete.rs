@@ -393,6 +393,116 @@ async fn complete_replay_returns_the_same_order() {
     assert_eq!(first["order"]["id"], second["order"]["id"]);
 }
 
+async fn free_cart(shop: &Shop) -> (String, String) {
+    let variant = live_variant(shop, "Free Tote", 3).await;
+    update_payments(
+        shop,
+        "UPDATE prices SET amount = 0 WHERE store_id = $1::uuid",
+        "UPDATE prices SET amount = 0 WHERE store_id = ?",
+    )
+    .await;
+    fill_cart(shop, variant, 1).await
+}
+
+#[tokio::test]
+async fn zero_total_cart_completes() {
+    let (shop, provider) = fake_shop("free@example.com", "Free Shop").await;
+    let (cart_id, token) = free_cart(&shop).await;
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(cart["total"], "0.00", "{cart}");
+    assert_eq!(cart["requirements"], serde_json::json!([]), "{cart}");
+    let (status, payment) = as_store(
+        &shop,
+        "POST",
+        &format!("/carts/{cart_id}/payments"),
+        &token,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{payment}");
+    assert_eq!(payment["status"], "not_required");
+    assert!(payment["id"].is_null());
+
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(placed["order"]["status"], "placed");
+    assert_eq!(placed["order"]["payments"], serde_json::json!([]));
+    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(count(&shop, "payments", "id IS NOT NULL").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_total_complete_replay() {
+    let (shop, _) = fake_shop("free-replay@example.com", "Free Replay").await;
+    let (cart_id, token) = free_cart(&shop).await;
+    let (a, b) = tokio::join!(complete(&shop, &cart_id, &token), complete(&shop, &cart_id, &token));
+    assert_eq!(a.0, 200, "{}", a.1);
+    assert_eq!(b.0, 200, "{}", b.1);
+    let (status, again) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(a.1["order"]["id"], b.1["order"]["id"]);
+    assert_eq!(a.1["order"]["id"], again["order"]["id"]);
+    assert_eq!(count(&shop, "orders", "id IS NOT NULL").await, 1);
+}
+
+#[tokio::test]
+async fn cart_that_became_free_drops_its_payment() {
+    let (shop, provider) = fake_shop("became-free@example.com", "Became Free").await;
+    let variant = live_variant(&shop, "Was Paid", 3).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    for table in ["prices", "line_items"] {
+        let col = if table == "prices" { "amount" } else { "price" };
+        update_payments(
+            &shop,
+            &format!("UPDATE {table} SET {col} = 0 WHERE store_id = $1::uuid"),
+            &format!("UPDATE {table} SET {col} = 0 WHERE store_id = ?"),
+        )
+        .await;
+    }
+    update_payments(
+        &shop,
+        "UPDATE carts SET item_total = 0, total = 0 WHERE store_id = $1::uuid",
+        "UPDATE carts SET item_total = 0, total = 0 WHERE store_id = ?",
+    )
+    .await;
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert!(provider.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn complete_after_payment_finishes_order() {
+    let (shop, provider) = fake_shop("after@example.com", "After Shop").await;
+    let variant = live_variant(&shop, "After Tote", 3).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let cart = Uuid::parse_str(&cart_id).unwrap();
+    let ctx = TenantContext::new(shop.store_id, "system:payments");
+    let settled = shop.ports.payment.process(&ctx, cart).await.unwrap();
+    assert_eq!(settled.status, "pending");
+
+    shop.ports
+        .cart
+        .complete_after_payment(&shop.kernel_db, &shop.ports, &ctx, cart)
+        .await
+        .unwrap();
+    let read = cart_of(&shop, &cart_id, &token).await;
+    let order = read["order_id"].as_str().expect("order id").to_string();
+    let (_, shown) = as_admin(&shop, "GET", &format!("/orders/{order}"), None).await;
+    assert_eq!(shown["status"], "placed", "{shown}");
+    assert_eq!(allocated_count(&shop, variant).await, 1);
+    assert_eq!(count(&shop, "payments", "order_id IS NOT NULL AND status = 'pending'").await, 1);
+
+    shop.ports
+        .cart
+        .complete_after_payment(&shop.kernel_db, &shop.ports, &ctx, cart)
+        .await
+        .unwrap();
+    assert_eq!(count(&shop, "orders", "id IS NOT NULL").await, 1);
+    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn unknown_payment_stays_processing() {
     let shop = shop("unknown@example.com", "Unknown Shop").await;

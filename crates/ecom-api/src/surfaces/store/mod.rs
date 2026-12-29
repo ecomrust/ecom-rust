@@ -916,6 +916,18 @@ pub async fn cart_payment(
     .await
     .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    if payment.status == ecom_payments::NOT_REQUIRED {
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "id": null,
+                "payment_method_id": method_id,
+                "status": payment.status,
+                "amount": payment.amount,
+                "currency": payment.currency,
+            })),
+        ));
+    }
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({

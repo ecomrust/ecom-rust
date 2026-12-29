@@ -1,7 +1,8 @@
 //! Offline checkout payments. Claims persist before the WASM provider call.
 
-pub mod reads;
 mod sql;
+mod operations;
+pub mod reads;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,7 +18,8 @@ use rust_decimal::Decimal;
 use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
 
-use sql::{backend, opt_uuid, parse_uuid, uuid_val};
+use operations::{Outcome, ProviderResult};
+use sql::{args, backend, opt_uuid, parse_uuid, uuid_val};
 
 pub fn name() -> &'static str {
     "ecom-payments"
@@ -108,6 +110,9 @@ fn provider_key(provider: &str) -> &str {
     }
 }
 
+/// Status of a payment outcome or request for an owner that owes nothing.
+pub const NOT_REQUIRED: &str = "not_required";
+
 /// Create a checkout payment on an open cart.
 pub async fn create_for_cart(
     tx: &mut Tx,
@@ -140,6 +145,19 @@ pub async fn create_for_cart(
     let total = money_text(tx.dialect(), &cart, "total")?;
     let amount = Decimal::from_str(&total).unwrap_or(Decimal::ZERO);
     if amount <= Decimal::ZERO {
+        if amount.is_zero() {
+            // A free cart needs no payment, so none is stored.
+            invalidate_checkout(tx, cart_id).await?;
+            if load_owner_payments(tx, cart_id).await?.is_empty() {
+                return Ok(StorePayment {
+                    id: Uuid::nil(),
+                    payment_method_id: method_id.unwrap_or(Uuid::nil()),
+                    status: NOT_REQUIRED.into(),
+                    amount: total,
+                    currency,
+                })
+            }
+        }
         return Err(WorkflowError::new("nothing_owed", "nothing is owed"));
     }
     // Only the methods the storefront lists can take a cart payment.
@@ -293,35 +311,45 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
         .filter(|payment| payment.status == "checkout");
     let owed = total - held;
     if let Some(payment) = open.next() {
-        if open.next().is_some() || owed <= Decimal::ZERO {
+        if total.is_zero() && held.is_zero() {
+            // The order became free after its payment was created.
+            sql::exec(
+                tx,
+                "UPDATE payments SET status = 'void', voided_at = now(), updated_at = now() \
+                 WHERE store_id = $1 AND order_id = $2 AND status = 'checkout'",
+                args![order_id],
+            )
+            .await?;
+        } else if open.next().is_some() || owed <= Decimal::ZERO {
             return Err(WorkflowError::new(
                 "cart_changed",
                 "payment does not match the order total",
             ));
+        } else {
+            let update = match dialect {
+                Dialect::Postgres => {
+                    "UPDATE payments SET amount = CAST($1 AS numeric), currency = $2, updated_at = now() \
+                     WHERE store_id = $3::uuid AND id = $4::uuid AND status = 'checkout'"
+                }
+                Dialect::Sqlite => {
+                    "UPDATE payments SET amount = ?, currency = ?, updated_at = datetime('now') \
+                     WHERE store_id = ? AND id = ? AND status = 'checkout'"
+                }
+            };
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend(dialect),
+                    update,
+                    [
+                        money_bind(dialect, owed)?,
+                        currency.clone().into(),
+                        uuid_val(dialect, tx.store_id()),
+                        uuid_val(dialect, payment.id),
+                    ],
+                ))
+                .await
+                .map_err(db_err)?;
         }
-        let update = match dialect {
-            Dialect::Postgres => {
-                "UPDATE payments SET amount = CAST($1 AS numeric), currency = $2, updated_at = now() \
-                 WHERE store_id = $3::uuid AND id = $4::uuid AND status = 'checkout'"
-            }
-            Dialect::Sqlite => {
-                "UPDATE payments SET amount = ?, currency = ?, updated_at = datetime('now') \
-                 WHERE store_id = ? AND id = ? AND status = 'checkout'"
-            }
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(dialect),
-                update,
-                [
-                    money_bind(dialect, owed)?,
-                    currency.clone().into(),
-                    uuid_val(dialect, tx.store_id()),
-                    uuid_val(dialect, payment.id),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
     }
 
     let mut covered = Decimal::ZERO;
@@ -524,6 +552,21 @@ async fn expire_claim(tx: &Tx, payment_id: Uuid) -> Result<bool, WorkflowError> 
     Ok(expired.rows_affected() > 0)
 }
 
+/// Whether the order or cart exists and its total is zero.
+async fn owes_nothing(tx: &Tx, owner: Uuid) -> Result<bool, WorkflowError> {
+    let row = sql::one(
+        tx,
+        "SELECT total FROM orders WHERE store_id = $1 AND id = $2 \
+         UNION ALL SELECT total FROM carts WHERE store_id = $1 AND id = $2",
+        args![owner],
+    )
+    .await?;
+    match row {
+        Some(row) => Ok(amount(&row, tx.dialect(), "total")?.is_zero()),
+        None => Ok(false),
+    }
+}
+
 impl Payments {
     async fn process_owner(
         &self,
@@ -534,6 +577,13 @@ impl Payments {
         let payments = load_owner_payments(&tx, owner).await?;
         let (lines, qty, cart_id) = line_stats(&tx, owner).await?;
         if payments.is_empty() {
+            if owes_nothing(&tx, owner).await? {
+                tx.commit().await.map_err(internal)?;
+                return Ok(PaymentOutcome {
+                    status: NOT_REQUIRED.into(),
+                    outcome_unknown: false,
+                });
+            }
             return Err(WorkflowError::new("no_payment_found", "no payment found"));
         }
         for payment in &payments {
@@ -667,58 +717,59 @@ impl Payments {
                 "wasm provider overhead"
             );
         }
-        let (status, unknown, reference) = match raw {
-            Ok(body) => {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
-                match parsed["outcome"].as_str() {
-                    Some("succeeded") if operation == "authorize" => (
-                        "pending",
-                        false,
-                        parsed["reference"].as_str().map(str::to_string),
-                    ),
-                    Some("succeeded") => (
-                        "completed",
-                        false,
-                        parsed["reference"].as_str().map(str::to_string),
-                    ),
-                    Some("unknown") => ("processing", true, None),
-                    _ => ("failed", false, None),
-                }
-            }
-            Err(_) => ("processing", true, None),
+        let result = match raw {
+            Ok(body) => ProviderResult::parse(&serde_json::from_str(&body).unwrap_or(serde_json::json!({}))),
+            Err(_) => ProviderResult::unknown(),
+        };
+        let (status, unknown) = match result.outcome {
+            Outcome::Succeeded if operation == "authorize" => ("pending", false),
+            Outcome::Succeeded => ("completed", false),
+            Outcome::Unknown => ("processing", true),
+            Outcome::Requested | Outcome::Failed => ("failed", false),
         };
         let tx = self.db.begin(ctx).await.map_err(internal)?;
         let timing = if record_timing { Some(elapsed) } else { None };
-        let update = match tx.dialect() {
-            Dialect::Postgres => {
-                "UPDATE payments SET status = $1, outcome_unknown = $2, wasm_provider_ms = COALESCE($3, wasm_provider_ms), updated_at = now() \
-                 WHERE store_id = $4::uuid AND id = $5::uuid"
-            }
-            Dialect::Sqlite => {
-                "UPDATE payments SET status = ?, outcome_unknown = ?, wasm_provider_ms = COALESCE(?, wasm_provider_ms), updated_at = datetime('now') \
-                 WHERE store_id = ? AND id = ?"
-            }
+        let stamp = match status {
+            "pending" => "authorized_at = now(), ",
+            "completed" => "captured_at = now(), ",
+            _ => "",
         };
-        let unknown_bind: sea_orm::Value = match tx.dialect() {
-            Dialect::Postgres => unknown.into(),
-            Dialect::Sqlite => (if unknown { 1 } else { 0 }).into(),
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                update,
-                [
-                    status.into(),
-                    unknown_bind,
-                    timing.into(),
-                    uuid_val(tx.dialect(), tx.store_id()),
-                    uuid_val(tx.dialect(), payment.id),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-        let _ = reference;
+        let reference = if result.outcome == Outcome::Succeeded { result.reference.clone() } else { None };
+        let recorded = sql::exec(
+            &tx,
+            &format!(
+                "UPDATE payments SET status = $3, outcome_unknown = $4, wasm_provider_ms = COALESCE($5, wasm_provider_ms), \
+                 provider_reference = COALESCE($6, provider_reference), provider_data = $7, test = $8, \
+                 failure_kind = $9, failure_code = $10, failure_message = $11, {stamp}updated_at = now() \
+                 WHERE store_id = $1 AND id = $2 AND operation_id = $12 AND status = 'processing'"
+            ),
+            args![
+                payment.id,
+                status,
+                unknown,
+                timing,
+                reference,
+                &result.provider_data,
+                result.test,
+                &result.failure_kind,
+                &result.failure_code,
+                &result.failure_message,
+                operation_id,
+            ],
+        )
+        .await?;
+        if recorded == 0 {
+            // A newer operation owns the payment, so this late result is ignored.
+            let row = sql::one(&tx, "SELECT status, outcome_unknown FROM payments WHERE store_id = $1 AND id = $2", args![payment.id])
+                .await?
+                .ok_or_else(|| WorkflowError::new("not_found", "payment was not found"))?;
+            let current = PaymentOutcome {
+                status: sql::get(&row, "status")?,
+                outcome_unknown: sql::flag(&row, "outcome_unknown")?,
+            };
+            tx.commit().await.map_err(internal)?;
+            return Ok(current);
+        }
         tx.commit().await.map_err(internal)?;
         Ok(PaymentOutcome {
             status: status.into(),
@@ -785,7 +836,7 @@ impl PaymentPort for Payments {
 
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
         let payments = load_owner_payments(tx, owner).await?;
-        if payments.iter().any(|row| row.status != "void") {
+        if payments.iter().any(|row| row.status != "void") || owes_nothing(tx, owner).await? {
             Ok(Vec::new())
         } else {
             Ok(vec![Requirement {

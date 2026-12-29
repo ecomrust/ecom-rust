@@ -595,7 +595,14 @@ pub trait CartPort: Send + Sync {
         purchase: &PurchaseView,
         completing: bool,
     ) -> Result<Vec<Requirement>, WorkflowError>;
-    async fn complete_after_payment(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError>;
+    /// Run the full cart completion after a payment settled. Callers hold no transaction.
+    async fn complete_after_payment(
+        &self,
+        db: &crate::Db,
+        ports: &Ports,
+        ctx: &TenantContext,
+        id: Uuid,
+    ) -> Result<(), WorkflowError>;
 }
 
 #[async_trait::async_trait]
@@ -976,7 +983,13 @@ impl CartPort for Unimplemented {
     ) -> Result<Vec<Requirement>, WorkflowError> {
         Err(missing("CartPort"))
     }
-    async fn complete_after_payment(&self, _tx: &mut Tx, _id: Uuid) -> Result<(), WorkflowError> {
+    async fn complete_after_payment(
+        &self,
+        _db: &crate::Db,
+        _ports: &Ports,
+        _ctx: &TenantContext,
+        _id: Uuid,
+    ) -> Result<(), WorkflowError> {
         Err(missing("CartPort"))
     }
 }
