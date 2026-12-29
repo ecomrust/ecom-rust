@@ -265,6 +265,83 @@ async fn store_settings_reject_bad_timezone_and_email() {
 }
 
 #[tokio::test]
+async fn store_settings_store_trimmed_strings() {
+    let shop = shop("trim@example.com", "Trim Store").await;
+    let headers = admin(&shop);
+    let (status, saved) = call(
+        shop.app.clone(),
+        "PATCH",
+        "/api/v1/admin/store",
+        &headers,
+        Some(serde_json::json!({
+            "name": "  Trimmed Store ",
+            "timezone": " America/New_York ",
+            "storefront_url": " https://shop.example ",
+            "sender_email": " hello@example.com ",
+            "support_email": "\thelp@example.com\n",
+            "lock_version": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    let (status, shown) = call(
+        shop.app.clone(),
+        "GET",
+        "/api/v1/admin/store",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{shown}");
+    for body in [&saved, &shown] {
+        assert_eq!(body["name"], "Trimmed Store");
+        assert_eq!(body["timezone"], "America/New_York");
+        assert_eq!(body["storefront_url"], "https://shop.example");
+        assert_eq!(body["sender_email"], "hello@example.com");
+        assert_eq!(body["support_email"], "help@example.com");
+    }
+}
+
+#[tokio::test]
+async fn store_settings_accept_bundled_iana_zones() {
+    let shop = shop("zones@example.com", "Zone Store").await;
+    let headers = admin(&shop);
+    for zone in ["leapseconds", "localtime", "posixrules", "utc"] {
+        let (status, body) = call(
+            shop.app.clone(),
+            "PATCH",
+            "/api/v1/admin/store",
+            &headers,
+            Some(serde_json::json!({ "timezone": zone, "lock_version": 0 })),
+        )
+        .await;
+        assert_eq!(status, 422, "{zone}: {body}");
+        assert!(body["error"]["fields"]["timezone"].is_array(), "{body}");
+    }
+    for (lock_version, zone) in [
+        "UTC",
+        "Etc/UTC",
+        "Europe/Paris",
+        "Asia/Kolkata",
+        "Asia/Calcutta",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, body) = call(
+            shop.app.clone(),
+            "PATCH",
+            "/api/v1/admin/store",
+            &headers,
+            Some(serde_json::json!({ "timezone": zone, "lock_version": lock_version })),
+        )
+        .await;
+        assert_eq!(status, 200, "{zone}: {body}");
+        assert_eq!(body["timezone"], zone);
+    }
+}
+
+#[tokio::test]
 async fn stale_lock_version() {
     let shop = shop("stale@example.com", "Stale Store").await;
     let headers = admin(&shop);
