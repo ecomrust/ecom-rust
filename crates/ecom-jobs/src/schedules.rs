@@ -207,7 +207,7 @@ async fn all_stores(pool: &Pool) -> Result<Vec<Uuid>, DbError> {
 }
 
 /// Delete dispatched outbox rows and delivery markers older than `retention_secs`,
-/// and expired dedupe keys. Returns the number of outbox rows deleted.
+/// expired dedupe keys, and old finished queue rows. Returns the number of outbox rows deleted.
 pub async fn prune_outbox(pool: &Pool, retention_secs: i64) -> Result<i64, DbError> {
     if retention_secs <= 0 {
         return Err(DbError("outbox retention must be positive".into()));
@@ -264,6 +264,8 @@ pub async fn prune_outbox(pool: &Pool, retention_secs: i64) -> Result<i64, DbErr
         ),
     )
     .await?;
+    // Queue idempotency keys must outlive the 7-day dedupe rows.
+    crate::backend::prune_finished(pool, retention_secs.max(7 * 86_400)).await?;
     Ok(pruned)
 }
 

@@ -246,7 +246,8 @@ async fn run_once_reschedules_failed_jobs() {
     tx.commit().await.unwrap();
     let mut jobs = Jobs::new(db.clone());
     jobs.handle("orders.settle", |_| async { Err(JobError::retry("later")) });
-    jobs.run_once().await.unwrap();
+    let err = jobs.run_once().await.unwrap_err();
+    assert!(err.0.contains("later"), "{err}");
     assert_eq!(column(&db, &ctx, job, "status").await, "pending");
     assert_eq!(column(&db, &ctx, job, "last_error").await, "later");
 }
@@ -414,4 +415,179 @@ async fn background_workers_retry_failed_jobs() {
     tx.enqueue("orders.settle", "{}").await.unwrap();
     tx.commit().await.unwrap();
     wait_for(&seen, 2).await;
+}
+
+#[tokio::test]
+async fn run_once_fails_fatal_jobs_at_once() {
+    let (_test, db, ctx) = fixture().await;
+    let mut tx = db.begin(&ctx).await.unwrap();
+    let fatal = tx.enqueue("orders.settle", "{}").await.unwrap();
+    let fine = tx.enqueue("orders.other", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+    let mut jobs = Jobs::new(db.clone());
+    jobs.handle("orders.settle", |_| async { Err(JobError::fatal("never")) })
+        .handle("orders.other", |_| async { Ok(()) });
+    let err = jobs.run_once().await.unwrap_err();
+    assert!(err.0.contains("never"), "{err}");
+    assert_eq!(column(&db, &ctx, fatal, "status").await, "failed");
+    assert_eq!(column(&db, &ctx, fine, "status").await, "dispatched");
+    assert_eq!(jobs.run_once().await.unwrap(), 0);
+}
+
+fn queue(pool: &Pool) -> &'static str {
+    pick(pool, "apalis.jobs", "Jobs")
+}
+
+async fn global_exec(pool: &Pool, sql: &str) {
+    pool.conn().execute_unprepared(sql).await.unwrap();
+}
+
+async fn queued(pool: &Pool, key: &str, status: &str) -> i64 {
+    let sql = format!(
+        "SELECT CAST(count(*) AS BIGINT) AS n FROM {} WHERE idempotency_key = '{key}' AND status = '{status}'",
+        queue(pool)
+    );
+    global_count(pool, &sql).await
+}
+
+async fn wait_queued(pool: &Pool, key: &str, status: &str) {
+    for _ in 0..200 {
+        if queued(pool, key, status).await == 1 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {key} to be {status}");
+}
+
+/// Insert a queue row directly, as a recovered or finished job would look.
+async fn insert_queued(
+    pool: &Pool,
+    n: u8,
+    key: &str,
+    name: &str,
+    store: Uuid,
+    attempt: u32,
+    status: &str,
+    tries: i32,
+    done_days_ago: i32,
+) {
+    let body = format!(
+        r#"{{"key":"{key}","id":"{}","store_id":"{store}","name":"{name}","payload":"{{}}","subscriber":null,"attempt":{attempt}}}"#,
+        Uuid::now_v7()
+    );
+    let hex: String = body.bytes().map(|b| format!("{b:02x}")).collect();
+    let id = format!("01ARZ3NDEKTSV4RRFFQ69G5F{n:02}");
+    let (blob, done, meta) = match pool.dialect() {
+        Dialect::Postgres => (
+            format!("decode('{hex}', 'hex')"),
+            format!("now() - interval '{done_days_ago} days'"),
+            "''::hstore",
+        ),
+        Dialect::Sqlite => (
+            format!("x'{hex}'"),
+            format!(
+                "CAST(strftime('%s', 'now') AS INTEGER) - {}",
+                done_days_ago * 86_400
+            ),
+            "'{}'",
+        ),
+    };
+    let done = if status == "Pending" {
+        "NULL".to_string()
+    } else {
+        done
+    };
+    global_exec(
+        pool,
+        &format!(
+            "INSERT INTO {} (id, job_type, job, status, attempts, max_attempts, done_at, metadata, idempotency_key) \
+             VALUES ('{id}', 'default', {blob}, '{status}', {tries}, 8, {done}, {meta}, '{key}')",
+            queue(pool)
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn background_workers_run_schedules_and_kill_failed_jobs() {
+    let (test, db, ctx) = fixture().await;
+    let pool = test.db();
+    ecom_jobs::setup(test.owner_url()).await.unwrap();
+    let store = ctx.store_id();
+    insert_queued(
+        pool,
+        1,
+        "recovered",
+        "orders.settle",
+        store,
+        1,
+        "Pending",
+        50,
+        0,
+    )
+    .await;
+    insert_queued(pool, 2, "last#8", "orders.flaky", store, 8, "Pending", 0, 0).await;
+
+    let seen = Seen::default();
+    let panics = Seen::default();
+    let panic_log = panics.clone();
+    let mut jobs = Jobs::new(db.clone());
+    jobs.handle("inventory.expire_reservations", recorder(&seen))
+        .handle("orders.settle", recorder(&seen))
+        .handle("orders.fatal", |_| async { Err(JobError::fatal("never")) })
+        .handle("orders.flaky", |_| async { Err(JobError::retry("later")) })
+        .handle("orders.panics", move |ctx| {
+            let first = {
+                let mut log = panic_log.lock().unwrap();
+                log.push((ctx.tenant().unwrap().store_id(), ctx.name.clone()));
+                log.len() == 1
+            };
+            async move {
+                assert!(!first, "handler panic");
+                Ok(())
+            }
+        });
+    let mut tx = db.begin(&ctx).await.unwrap();
+    let fatal = tx.enqueue("orders.fatal", "{}").await.unwrap();
+    let panicking = tx.enqueue("orders.panics", "{}").await.unwrap();
+    tx.commit().await.unwrap();
+
+    let _workers = jobs.start().await.unwrap();
+    wait_queued(pool, &fatal.to_string(), "Killed").await;
+    wait_queued(pool, "recovered", "Killed").await;
+    wait_queued(pool, "last#8", "Killed").await;
+    wait_queued(pool, &format!("{panicking}#2"), "Done").await;
+    wait_for(&seen, 2).await;
+    assert_eq!(panics.lock().unwrap().len(), 2);
+
+    let stores = ecom_db::system::list_store_ids(pool.conn(), pool.dialect(), None, 10)
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|(_, name)| name == "inventory.expire_reservations"),
+        "{seen:?}"
+    );
+    let mut visited: Vec<Uuid> = seen.iter().map(|(s, _)| *s).collect();
+    visited.sort();
+    assert_eq!(visited, stores);
+}
+
+#[tokio::test]
+async fn prune_deletes_old_finished_queue_rows() {
+    let (test, _db, ctx) = fixture().await;
+    let pool = test.db();
+    ecom_jobs::setup(test.owner_url()).await.unwrap();
+    let store = ctx.store_id();
+    insert_queued(pool, 1, "old-done", "x", store, 1, "Done", 1, 8).await;
+    insert_queued(pool, 2, "old-killed", "x", store, 1, "Killed", 1, 8).await;
+    insert_queued(pool, 3, "recent-done", "x", store, 1, "Done", 1, 2).await;
+    insert_queued(pool, 4, "pending", "x", store, 1, "Pending", 0, 0).await;
+    ecom_jobs::prune_outbox(pool, 86_400).await.unwrap();
+    assert_eq!(queued(pool, "old-done", "Done").await, 0);
+    assert_eq!(queued(pool, "old-killed", "Killed").await, 0);
+    assert_eq!(queued(pool, "recent-done", "Done").await, 1);
+    assert_eq!(queued(pool, "pending", "Pending").await, 1);
 }

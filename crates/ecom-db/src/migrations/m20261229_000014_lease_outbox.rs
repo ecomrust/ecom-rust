@@ -95,7 +95,7 @@ impl MigrationTrait for Migration {
 
 const SIGNATURES: [&str; 3] = [
     "lease_outbox(text, integer)",
-    "finish_outbox(uuid, uuid, text, text)",
+    "finish_outbox(uuid, uuid, text, text, boolean)",
     "prune_outbox(bigint)",
 ];
 
@@ -130,7 +130,7 @@ async fn create_functions(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     .await?;
     exec(
         manager,
-        "CREATE OR REPLACE FUNCTION finish_outbox(p_store uuid, p_id uuid, p_worker text, p_error text) \
+        "CREATE OR REPLACE FUNCTION finish_outbox(p_store uuid, p_id uuid, p_worker text, p_error text, p_fatal boolean) \
          RETURNS boolean \
          LANGUAGE plpgsql \
          SECURITY DEFINER \
@@ -139,7 +139,7 @@ async fn create_functions(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
          BEGIN \
            UPDATE outbox_events o SET \
              status = CASE WHEN p_error IS NULL THEN 'dispatched' \
-                           WHEN o.attempts + 1 >= 20 THEN 'failed' ELSE 'pending' END, \
+                           WHEN p_fatal OR o.attempts + 1 >= 20 THEN 'failed' ELSE 'pending' END, \
              dispatched_at = CASE WHEN p_error IS NULL THEN now() ELSE o.dispatched_at END, \
              attempts = CASE WHEN p_error IS NULL THEN o.attempts ELSE o.attempts + 1 END, \
              available_at = CASE WHEN p_error IS NULL THEN o.available_at \

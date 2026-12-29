@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::backend;
-use crate::relay::{OutboxRow, RELAY_BATCH, relay};
+use crate::relay::{OutboxRow, RELAY_BATCH, fail_outbox, finish_outbox, lease_outbox, relay};
 use crate::schedules::{self, SCHEDULES};
 use crate::sql::{self, id, stmt, text};
 
@@ -147,44 +147,69 @@ impl Jobs {
         self
     }
 
-    /// Run every due outbox row inline, without background workers or queue tables.
+    /// Run every due schedule and outbox row inline, without background workers or queue tables.
+    ///
+    /// Failed outbox rows are rescheduled, or marked failed at once on [`JobError::Fatal`].
+    /// After draining, the first handler failure is returned as an error.
+    ///
+    /// A schedule runs once and is then due at its next cron time. To run it again in a test,
+    /// move its `job_schedules.next_run_at` back to now before calling `run_once` again.
     pub async fn run_once(&self) -> Result<usize, DbError> {
         let pool = self.db.pool();
         schedules::register(pool).await?;
         let mut total = 0;
+        let mut failure: Option<String> = None;
         for schedule in SCHEDULES {
             let Some(claimed) = schedules::claim(pool, schedule).await? else {
                 continue;
             };
-            let mut failure = None;
             if self.handlers.contains_key(schedule.name) {
                 for job in claimed.jobs(pool).await? {
                     if let Err(err) = self.perform(&job).await {
-                        failure.get_or_insert(err);
+                        failure.get_or_insert(format!(
+                            "scheduled job {} failed: {err}",
+                            schedule.name
+                        ));
                     }
                     total += 1;
                 }
             }
             claimed.finish(pool).await?;
-            if let Some(err) = failure {
-                return Err(DbError(format!(
-                    "scheduled job {} failed: {err}",
-                    schedule.name
-                )));
-            }
         }
         loop {
-            let count = relay(self.db.pool(), "run_once", RELAY_BATCH, |row| async move {
-                for job in self.expand(&row) {
-                    self.perform(&job).await.map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            })
-            .await?;
-            if count == 0 {
-                return Ok(total);
+            let rows = lease_outbox(pool, "run_once", RELAY_BATCH).await?;
+            if rows.is_empty() {
+                break;
             }
-            total += count as usize;
+            total += rows.len();
+            for row in rows {
+                let mut outcome = None;
+                for job in self.expand(&row) {
+                    if let Err(err) = self.perform(&job).await {
+                        // A retryable failure keeps the row retryable; finished subscribers are skipped.
+                        if outcome.is_none() || matches!(err, JobError::Retry(_)) {
+                            outcome = Some(err);
+                        }
+                    }
+                }
+                match outcome {
+                    None => {
+                        finish_outbox(pool, &row, None).await?;
+                    }
+                    Some(err) => {
+                        let message = err.to_string();
+                        match err {
+                            JobError::Retry(_) => finish_outbox(pool, &row, Some(&message)).await?,
+                            JobError::Fatal(_) => fail_outbox(pool, &row, &message).await?,
+                        };
+                        failure.get_or_insert(format!("{} failed: {message}", row.name));
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(message) => Err(DbError(message)),
+            None => Ok(total),
         }
     }
 
@@ -404,7 +429,13 @@ impl Runner {
         .await
     }
 
-    pub(crate) async fn execute(&self, job: JobEnvelope) -> Result<(), BoxDynError> {
+    pub(crate) async fn execute(&self, job: JobEnvelope, tries: usize) -> Result<(), BoxDynError> {
+        // apalis requeues jobs of dead workers without checking max_attempts.
+        if tries > MAX_ATTEMPTS as usize {
+            let message = format!("job {} was recovered too many times", job.name);
+            eprintln!("{message}");
+            return Err(Box::new(AbortError::new(message)));
+        }
         match self.jobs.perform(&job).await {
             Ok(()) => Ok(()),
             Err(JobError::Retry(_)) if job.attempt < MAX_ATTEMPTS => {

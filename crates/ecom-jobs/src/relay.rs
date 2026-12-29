@@ -34,8 +34,9 @@ pub async fn lease_outbox(
             "UPDATE outbox_events SET status = 'claimed', claimed_by = ?1, \
              claimed_until = datetime('now', '+60 seconds') \
              WHERE rowid IN (SELECT rowid FROM outbox_events \
-               WHERE (status = 'pending' AND available_at <= datetime('now')) \
-                  OR (status = 'claimed' AND claimed_until < datetime('now')) \
+               WHERE status IN ('pending', 'claimed') \
+                 AND ((status = 'pending' AND available_at <= datetime('now')) \
+                  OR (status = 'claimed' AND claimed_until < datetime('now'))) \
                ORDER BY id LIMIT ?2) \
              RETURNING store_id, id, kind, name, payload, attempts",
             vec![text(&lease), limit.into()],
@@ -67,13 +68,31 @@ pub async fn finish_outbox(
     row: &OutboxRow,
     error: Option<&str>,
 ) -> Result<bool, DbError> {
+    finish(pool, row, error, false).await
+}
+
+/// Mark a leased row failed without another attempt.
+pub(crate) async fn fail_outbox(
+    pool: &Pool,
+    row: &OutboxRow,
+    error: &str,
+) -> Result<bool, DbError> {
+    finish(pool, row, Some(error), true).await
+}
+
+async fn finish(
+    pool: &Pool,
+    row: &OutboxRow,
+    error: Option<&str>,
+    fatal: bool,
+) -> Result<bool, DbError> {
     let d = pool.dialect();
     let statement = stmt(
         d,
-        "SELECT finish_outbox($1::uuid, $2::uuid, $3, $4::text) AS finished",
+        "SELECT finish_outbox($1::uuid, $2::uuid, $3, $4::text, $5::boolean) AS finished",
         "UPDATE outbox_events SET \
            status = CASE WHEN ?4 IS NULL THEN 'dispatched' \
-                         WHEN attempts + 1 >= 20 THEN 'failed' ELSE 'pending' END, \
+                         WHEN ?5 OR attempts + 1 >= 20 THEN 'failed' ELSE 'pending' END, \
            dispatched_at = CASE WHEN ?4 IS NULL THEN datetime('now') ELSE dispatched_at END, \
            attempts = CASE WHEN ?4 IS NULL THEN attempts ELSE attempts + 1 END, \
            available_at = CASE WHEN ?4 IS NULL THEN available_at \
@@ -87,6 +106,7 @@ pub async fn finish_outbox(
             id(d, row.id),
             text(&row.lease),
             error.map(|e| e.replace('\0', "")).into(),
+            fatal.into(),
         ],
     );
     match d {

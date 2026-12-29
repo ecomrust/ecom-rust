@@ -51,14 +51,18 @@ pub async fn wire_primary(url: &str) -> Result<(), DbError> {
 
 const QUEUE: &str = "default";
 
+// One job per fetch keeps apalis heartbeats and result writes running while workers are busy.
 fn postgres_storage(pool: &Pool) -> PostgresStorage<JobEnvelope> {
-    PostgresStorage::new(pool.conn().get_postgres_connection_pool())
-        .with_config(apalis_postgres::Config::default().queue(QUEUE))
+    PostgresStorage::new(pool.conn().get_postgres_connection_pool()).with_config(
+        apalis_postgres::Config::default()
+            .queue(QUEUE)
+            .batch_size(1),
+    )
 }
 
 fn sqlite_storage(pool: &Pool) -> SqliteStorage<JobEnvelope> {
     SqliteStorage::new(pool.conn().get_sqlite_connection_pool())
-        .with_config(apalis_sqlite::Config::default().queue(QUEUE))
+        .with_config(apalis_sqlite::Config::default().queue(QUEUE).batch_size(1))
 }
 
 pub(crate) async fn require_tables(pool: &Pool) -> Result<(), DbError> {
@@ -167,6 +171,44 @@ pub(crate) async fn work(runner: Arc<Runner>) -> Result<(), DbError> {
     .map_err(|e| DbError(e.to_string()))
 }
 
-async fn execute(job: JobEnvelope, runner: Data<Arc<Runner>>) -> Result<(), BoxDynError> {
-    runner.execute(job).await
+async fn execute(
+    job: JobEnvelope,
+    attempt: Attempt,
+    runner: Data<Arc<Runner>>,
+) -> Result<(), BoxDynError> {
+    runner.execute(job, attempt.current()).await
+}
+
+/// Delete finished queue rows older than `retention_secs`.
+pub(crate) async fn prune_finished(pool: &Pool, retention_secs: i64) -> Result<(), DbError> {
+    let d = pool.dialect();
+    // Inline runners may prune a database that has no queue tables.
+    let exists = sql::one(
+        pool.conn(),
+        stmt(
+            d,
+            "SELECT 1 AS ok WHERE to_regclass('apalis.jobs') IS NOT NULL",
+            "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'Jobs'",
+            vec![],
+        ),
+    )
+    .await?;
+    if exists.is_none() {
+        return Ok(());
+    }
+    sql::exec(
+        pool.conn(),
+        stmt(
+            d,
+            "DELETE FROM apalis.jobs WHERE (status IN ('Done', 'Killed') \
+               OR (status = 'Failed' AND attempts >= max_attempts)) \
+             AND done_at < now() - make_interval(secs => $1::bigint)",
+            "DELETE FROM Jobs WHERE (status IN ('Done', 'Killed') \
+               OR (status = 'Failed' AND attempts >= max_attempts)) \
+             AND done_at < CAST(strftime('%s', 'now') AS INTEGER) - ?",
+            vec![retention_secs.into()],
+        ),
+    )
+    .await?;
+    Ok(())
 }
