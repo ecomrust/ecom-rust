@@ -418,7 +418,7 @@ pub mod dto {
     }
 
     /// One amount a tax provider is asked to tax.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct TaxableItem {
         pub target: TaxTarget,
         pub product_id: Option<Uuid>,
@@ -431,7 +431,7 @@ pub mod dto {
         pub tax_category_id: Option<Uuid>,
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct TaxRequest {
         pub owner: PurchaseRef,
         pub currency: String,

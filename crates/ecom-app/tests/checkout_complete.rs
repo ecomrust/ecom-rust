@@ -33,6 +33,9 @@ struct FakeProvider {
     claimed: std::sync::atomic::AtomicBool,
     blocked: std::sync::atomic::AtomicBool,
     tax: std::sync::OnceLock<Arc<ecom_kernel::Plugins>>,
+    /// Tax quotes that wait for a release, one per quote, in arrival order.
+    tax_holds: std::sync::Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
+    tax_held: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -47,7 +50,15 @@ impl ecom_kernel::plugins::PluginHost for FakeProvider {
         call: ecom_kernel::ProviderCall,
     ) -> Result<serde_json::Value, ecom_kernel::PluginInvokeError> {
         match self.tax.get() {
-            Some(host) if call.contract == "tax" => host.invoke_provider(tenant, call).await,
+            Some(host) if call.contract == "tax" => {
+                let quote = host.invoke_provider(tenant, call).await;
+                let hold = self.tax_holds.lock().unwrap().pop_front();
+                if let Some(hold) = hold {
+                    self.tax_held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = hold.await;
+                }
+                quote
+            }
             _ => Err(ecom_kernel::PluginInvokeError::unavailable()),
         }
     }
@@ -129,6 +140,8 @@ async fn build_shop(
             claimed: Default::default(),
             blocked: Default::default(),
             tax: Default::default(),
+            tax_holds: Default::default(),
+            tax_held: Default::default(),
         });
         let _ = slot.set(provider.clone());
         Arc::new(ecom_kernel::Plugins::new(provider))
@@ -2521,7 +2534,7 @@ async fn preflight_tolerates_a_discarded_draft() {
         &shop,
         InterferingOrders {
             lookups: Default::default(),
-            at: 0,
+            at: LOCKED_LOOKUP - 1,
             interfere: Interference::MissingDraft,
             looked_up: None,
         },
@@ -3060,8 +3073,8 @@ async fn completion_requotes_a_delivery_quote_staled_midway() {
     let (shop, _) = fake_shop("stalequote@example.com", "Stale Quote").await;
     let variant = live_variant(&shop, "Stale Tote", 10).await;
     let ctx = TenantContext::new(shop.store_id, "test");
-    // Refreshing totals checks twice; then preflight checks, then the cart lock.
-    for (at, always) in [(2, false), (3, false), (2, true)] {
+    // Refreshing totals checks three times; then preflight checks, then the cart lock.
+    for (at, always) in [(3, false), (4, false), (3, true)] {
         let (cart_id, token) = fill_cart(&shop, variant, 1).await;
         pay(&shop, &cart_id, &token, false).await;
         let staling = Arc::new(StalingFulfillment {
@@ -3753,4 +3766,68 @@ async fn free_shipping_carries_to_the_order_fulfillment() {
         count(&shop, "promotion_redemptions", "status = 'consumed'").await,
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_recalculations_keep_tax_on_current_inputs() {
+    use std::sync::atomic::Ordering;
+    let (shop, provider) = fake_shop("overlap@example.com", "Overlap").await;
+    let host = ecom_test_support::fixture_plugins(&shop.kernel_db).await;
+    ecom_kernel::Kernel::with_ports(shop.kernel_db.clone(), host.clone(), shop.ports.clone());
+    let _ = provider.tax.set(host);
+    tax_rate(&shop, "Sales", "0.1").await;
+    surcharge(&shop, "10.00").await;
+    let promo = promotion(&shop, serde_json::json!({"name": "Half", "kind": "automatic", "actions": percent_off("50")})).await;
+    let variant = live_variant(&shop, "Overlap Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let id = Uuid::parse_str(&cart_id).unwrap();
+    assert_eq!(count(&shop, "tax_lines", "fee_id IS NOT NULL").await, 1);
+
+    let mut releases = Vec::new();
+    for _ in 0..2 {
+        let (release, hold) = tokio::sync::oneshot::channel();
+        provider.tax_holds.lock().unwrap().push_back(hold);
+        releases.push(release);
+    }
+    update_payments(&shop, "UPDATE carts SET totals_stale = TRUE WHERE store_id = $1::uuid", "UPDATE carts SET totals_stale = 1 WHERE store_id = ?").await;
+    let start = || {
+        let (db, ports, ctx) = (shop.kernel_db.clone(), shop.ports.clone(), TenantContext::new(shop.store_id, "test"));
+        tokio::spawn(async move { ecom_checkout::recalculate_totals(&db, &ports, &ctx, id).await })
+    };
+    let held = |n: usize| {
+        let provider = provider.clone();
+        async move {
+            while provider.tax_held.load(Ordering::SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    let first = start();
+    held(1).await;
+    let (status, out) = as_admin(&shop, "PATCH", &format!("/promotions/{promo}"), Some(serde_json::json!({"actions": percent_off("10")}))).await;
+    assert_eq!(status, 200, "{out}");
+    let (_, store) = as_admin(&shop, "GET", "/store", None).await;
+    let (status, out) = as_admin(&shop, "PATCH", "/store", Some(serde_json::json!({"lock_version": store["lock_version"], "order_surcharge": null}))).await;
+    assert_eq!(status, 200, "{out}");
+    let second = start();
+    held(2).await;
+    assert_eq!(count(&shop, "fees", "1 = 1").await, 0);
+
+    // The first quote was priced on the old discount and the removed fee.
+    releases.remove(0).send(()).unwrap();
+    first.await.unwrap().unwrap();
+    releases.remove(0).send(()).unwrap();
+    second.await.unwrap().unwrap();
+
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(cart["totals_stale"], false);
+    assert_eq!(cart["discount_total"], "1.80", "{cart}");
+    assert_eq!(cart["additional_tax_total"], "1.62", "{cart}");
+    assert_eq!(summed(&cart), "17.82");
+    assert_eq!(count(&shop, "tax_lines", "fee_id IS NOT NULL").await, 0);
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, placed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    assert_eq!(summed(&placed["order"]), "17.82");
 }

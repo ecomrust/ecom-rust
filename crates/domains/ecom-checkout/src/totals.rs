@@ -5,7 +5,8 @@ use std::str::FromStr;
 
 use ecom_kernel::ports::Ports;
 use ecom_kernel::ports::dto::{
-    AdjustmentTarget, Adjustments, AttachedCode, CopyMaps, PromotionPurchase, PurchaseRef,
+    AdjustmentTarget, Adjustments, AttachedCode, CopyMaps, DiscountLine, FeeLine,
+    PromotionPurchase, PurchaseRef,
     TargetTotals, TaxDestination, TaxQuote, TaxRequest, TaxTarget, TaxableItem, WorkflowError,
 };
 use ecom_kernel::{Db, TenantContext, Tx};
@@ -306,6 +307,115 @@ async fn fold(
     .await
 }
 
+/// Everything a tax quote was computed from.
+#[derive(PartialEq, Eq)]
+struct TaxInputs {
+    request: TaxRequest,
+    categories: Vec<(Uuid, Option<Uuid>)>,
+    delivery: (String, Vec<(Uuid, String, Option<Uuid>)>),
+    discounts: Vec<DiscountLine>,
+    fees: Vec<FeeLine>,
+}
+
+async fn tax_inputs(
+    tx: &Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    purchase: &PromotionPurchase,
+    rows: &Adjustments,
+    c: CurrencyCode,
+) -> Result<TaxInputs> {
+    let cart = load_access(tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    let variants: Vec<Uuid> = purchase.lines.iter().map(|l| l.variant_id).collect();
+    let found = ports.catalog_domain.tax_categories(tx, &variants).await?;
+    let parts = parts_of(rows, c)?;
+    let off = |target| text(parts.get(&target).map_or(Money::zero(c), |p| p.discount));
+    let mut items = Vec::new();
+    let mut categories = Vec::new();
+    for line in &purchase.lines {
+        let category = found.get(&line.variant_id).copied();
+        categories.push((line.id, category));
+        let target = TaxTarget::Line(line.id);
+        items.push(TaxableItem {
+            target,
+            product_id: Some(line.product_id),
+            sku: line.sku.clone(),
+            quantity: line.quantity,
+            amount: text(money(&line.amount, c)?),
+            discount: off(target),
+            tax_category_id: category,
+        });
+    }
+    for f in &purchase.fulfillments {
+        let target = TaxTarget::Fulfillment(f.id);
+        items.push(TaxableItem {
+            target,
+            product_id: None,
+            sku: None,
+            quantity: 1,
+            amount: text(money(&f.cost, c)?),
+            discount: off(target),
+            tax_category_id: None,
+        });
+    }
+    for fee in rows.fees.iter().filter(|f| f.taxable) {
+        items.push(TaxableItem {
+            target: TaxTarget::Fee(fee.id),
+            product_id: None,
+            sku: None,
+            quantity: 1,
+            amount: fee.amount.clone(),
+            discount: text(Money::zero(c)),
+            tax_category_id: fee.tax_category_id,
+        });
+    }
+    items.retain(|item| item.amount.bytes().any(|b| (b'1'..=b'9').contains(&b)));
+    let destination = match cart.ship_address_id {
+        Some(id) => load_address(tx, id).await?.map(|a| TaxDestination {
+            country_code: a.country_code,
+            state_code: a.state_code,
+            city: a.city,
+            postal_code: a.postal_code,
+        }),
+        None => None,
+    };
+    let r = row(
+        tx,
+        "SELECT delivery_total FROM carts WHERE store_id = $1 AND id = $2",
+        vec![cart_id.into()],
+    )
+    .await?;
+    let fulfillments = purchase
+        .fulfillments
+        .iter()
+        .map(|f| (f.id, f.cost.clone(), f.selected_delivery_rate_id))
+        .collect();
+    // Every recalculation stores new discount ids, and no tax line points at them.
+    let mut discounts: Vec<DiscountLine> = rows
+        .discounts
+        .iter()
+        .map(|d| DiscountLine {
+            id: Uuid::nil(),
+            ..d.clone()
+        })
+        .collect();
+    discounts.sort_by_cached_key(|d| format!("{d:?}"));
+    Ok(TaxInputs {
+        request: TaxRequest {
+            owner: purchase.owner,
+            currency: cart.currency,
+            destination,
+            items,
+        },
+        categories,
+        delivery: (money_text(tx.dialect(), &r, "delivery_total")?, fulfillments),
+        discounts,
+        fees: rows.fees.clone(),
+    })
+}
+
 /// Recalculate a cart whose totals are stale. Callers hold no transaction.
 pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: Uuid) -> Result<()> {
     for _ in 0..3 {
@@ -364,73 +474,19 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
         let rows = ports.pricing.adjustments(&tx, owner).await?;
         fold(&tx, cart_id, c, &rows, false).await?;
 
-        let variants: Vec<Uuid> = purchase.lines.iter().map(|l| l.variant_id).collect();
-        let categories = ports.catalog_domain.tax_categories(&tx, &variants).await?;
-        let parts = parts_of(&rows, c)?;
-        let off = |target| text(parts.get(&target).map_or(Money::zero(c), |p| p.discount));
-        let mut items = Vec::new();
-        for line in &purchase.lines {
-            let category = categories.get(&line.variant_id).copied();
+        let inputs = tax_inputs(&tx, ports, cart_id, &purchase, &rows, c).await?;
+        for (line, category) in &inputs.categories {
             exec(
                 &tx,
                 "UPDATE line_items SET tax_category_id = $3 WHERE store_id = $1 AND id = $2",
-                vec![line.id.into(), category.into()],
+                vec![(*line).into(), (*category).into()],
             )
             .await?;
-            let target = TaxTarget::Line(line.id);
-            items.push(TaxableItem {
-                target,
-                product_id: Some(line.product_id),
-                sku: line.sku.clone(),
-                quantity: line.quantity,
-                amount: text(money(&line.amount, c)?),
-                discount: off(target),
-                tax_category_id: category,
-            });
         }
-        for f in &purchase.fulfillments {
-            let target = TaxTarget::Fulfillment(f.id);
-            items.push(TaxableItem {
-                target,
-                product_id: None,
-                sku: None,
-                quantity: 1,
-                amount: text(money(&f.cost, c)?),
-                discount: off(target),
-                tax_category_id: None,
-            });
-        }
-        for fee in rows.fees.iter().filter(|f| f.taxable) {
-            items.push(TaxableItem {
-                target: TaxTarget::Fee(fee.id),
-                product_id: None,
-                sku: None,
-                quantity: 1,
-                amount: fee.amount.clone(),
-                discount: text(Money::zero(c)),
-                tax_category_id: fee.tax_category_id,
-            });
-        }
-        items.retain(|item| item.amount.bytes().any(|b| (b'1'..=b'9').contains(&b)));
-        let destination = match cart.ship_address_id {
-            Some(id) => load_address(&tx, id).await?.map(|a| TaxDestination {
-                country_code: a.country_code,
-                state_code: a.state_code,
-                city: a.city,
-                postal_code: a.postal_code,
-            }),
-            None => None,
-        };
         let held = version(&tx, cart_id).await?;
         tx.commit().await.map_err(internal)?;
 
-        let request = TaxRequest {
-            owner,
-            currency: cart.currency.clone(),
-            destination,
-            items,
-        };
-        let quotes = ports.pricing.taxes(ctx, &request).await?;
+        let quotes = ports.pricing.taxes(ctx, &inputs.request).await?;
 
         let mut tx = db.begin(ctx).await.map_err(internal)?;
         lock_cart(&mut tx, cart_id).await?;
@@ -444,6 +500,20 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
             if done {
                 return Ok(());
             }
+            continue;
+        }
+        if ports.fulfillment.is_stale(&tx, cart_id).await? {
+            tx.rollback().await.map_err(internal)?;
+            return Err(WorkflowError::new(
+                crate::delivery::STALE,
+                "delivery quote is out of date",
+            ));
+        }
+        // An overlapping recalculation of this version may have stored other discounts or fees.
+        let now = promotion_purchase(&tx, ports, cart_id, &cart.currency).await?;
+        let current = ports.pricing.adjustments(&tx, owner).await?;
+        if tax_inputs(&tx, ports, cart_id, &now, &current, c).await? != inputs {
+            tx.rollback().await.map_err(internal)?;
             continue;
         }
         ports
