@@ -18,6 +18,8 @@ ecom-checkout = { path = "../domains/ecom-checkout" }
 ecom-customers = { path = "../domains/ecom-customers" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-inventory = { path = "../domains/ecom-inventory" }
+ecom-orders = { path = "../domains/ecom-orders" }
+ecom-payments = { path = "../domains/ecom-payments" }
 ecom-jobs = { path = "../ecom-jobs" }
 ecom-kernel = { path = "../ecom-kernel" }
 ecom-plugin-host = { path = "../ecom-plugin-host" }
@@ -29,6 +31,11 @@ serde = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 ecom-test-support = { path = "../ecom-test-support" }
+http-body-util = { workspace = true }
+sea-orm = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tower = { workspace = true }
 uuid = { workspace = true }

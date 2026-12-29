@@ -1488,6 +1488,8 @@ dependencies = [
  "ecom-identity",
  "ecom-inventory",
  "ecom-kernel",
+ "ecom-orders",
+ "ecom-payments",
  "ecom-platform",
  "ecom-pricing",
  "ecom-stores",
@@ -1509,6 +1511,7 @@ dependencies = [
 name = "ecom-app"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "ecom-api",
  "ecom-catalog",
@@ -1519,15 +1522,20 @@ dependencies = [
  "ecom-inventory",
  "ecom-jobs",
  "ecom-kernel",
+ "ecom-orders",
+ "ecom-payments",
  "ecom-platform",
  "ecom-plugin-host",
  "ecom-pricing",
  "ecom-stores",
  "ecom-test-support",
  "figment",
+ "http-body-util",
+ "sea-orm",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "uuid",
 ]
 
@@ -1558,6 +1566,7 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "uuid",
 ]
 
@@ -1673,11 +1682,14 @@ dependencies = [
 name = "ecom-orders"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
+ "rust_decimal",
  "sea-orm",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
 ]
 
@@ -1685,11 +1697,17 @@ dependencies = [
 name = "ecom-payments"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ecom-db",
+ "ecom-identity",
  "ecom-kernel",
+ "ecom-test-support",
  "ecom-types",
+ "rust_decimal",
  "sea-orm",
  "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

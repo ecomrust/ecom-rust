@@ -104,8 +104,15 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     }
 
     req.extensions_mut().insert(auth);
-    let response = next.run(req).await;
-    if let Some(claim) = claim {
+    if !mutating {
+        return Ok(next.run(req).await);
+    }
+    // Detached so a client disconnect cannot drop a write or its stored response midway.
+    tokio::spawn(async move {
+        let response = next.run(req).await;
+        let Some(claim) = claim else {
+            return Ok(response);
+        };
         let status = response.status();
         let headers = response.headers().clone();
         let (parts, body) = response.into_parts();
@@ -113,9 +120,10 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
             .await
             .map_err(|_| ApiError::internal())?;
         crate::idempotency::finish(&state, &claim, status, &headers, &bytes).await?;
-        return Ok(Response::from_parts(parts, axum::body::Body::from(bytes)));
-    }
-    Ok(response)
+        Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
 }
 
 async fn authenticate(

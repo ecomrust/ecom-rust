@@ -113,6 +113,48 @@ impl ApiError {
                 "cart_already_assigned",
                 "Cart already belongs to another customer",
             ),
+            "checkout_incomplete" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "checkout_incomplete",
+                "Checkout requirements are unmet",
+            ),
+            "provider_outcome_unknown" => Self::new(
+                StatusCode::CONFLICT,
+                "provider_outcome_unknown",
+                "Payment outcome is unknown",
+            ),
+            "payment_failed" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "payment_failed",
+                "Payment failed",
+            ),
+            "payment_in_flight" => Self::new(
+                StatusCode::CONFLICT,
+                "payment_in_flight",
+                "Payment is still processing",
+            ),
+            "not_cancellable" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_cancellable",
+                "Order cannot be canceled",
+            ),
+            "cart_completed" => Self::new(StatusCode::CONFLICT, "cart_completed", "Cart is completed"),
+            "completion_in_progress" => Self::new(
+                StatusCode::CONFLICT,
+                "completion_in_progress",
+                "Checkout is in progress",
+            ),
+            "cart_locked_by_payment" => Self::new(
+                StatusCode::CONFLICT,
+                "cart_locked_by_payment",
+                "Cart is locked by its payment",
+            ),
+            "cart_changed" => Self::new(
+                StatusCode::CONFLICT,
+                "cart_changed",
+                "Cart changed",
+            ),
+            "payment_method_unavailable" | "nothing_owed" | "no_payment_found" => Self::validation(),
             "invalid_credentials" => Self::invalid_credentials(),
             _ => Self::internal(),
         }

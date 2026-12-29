@@ -44,7 +44,7 @@ async fn live_shop() -> LiveShop {
     let kernel = ecom_kernel::Kernel::with_ports(
         db.clone(),
         std::sync::Arc::new(host.plugins()),
-        ecom_app::commerce_ports(db),
+        ecom_app::commerce_ports(db, std::sync::Arc::new(host.plugins())),
     );
     let state = AppState::new(kernel.db.clone(), keys, kernel);
     let app = build_router(state);
