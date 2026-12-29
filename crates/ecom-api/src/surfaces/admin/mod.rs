@@ -4,6 +4,7 @@ pub mod customers;
 pub mod delivery;
 pub mod fulfillments;
 mod inventory;
+pub mod loyalty;
 pub mod payments;
 pub mod pricing;
 mod settings;

@@ -407,6 +407,24 @@ impl ApiError {
             | "promotion_limit_reached") => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The promotion request is invalid")
             }
+            code @ ("cannot_change_once_used"
+            | "cannot_destroy_used_gift_card"
+            | "store_credit_in_use"
+            | "gift_card_expired"
+            | "gift_card_canceled"
+            | "gift_card_already_redeemed"
+            | "gift_card_no_amount_remaining"
+            | "gift_card_customer_not_logged_in"
+            | "gift_card_mismatched_customer"
+            | "gift_card_mismatched_currency"
+            | "gift_card_using_store_credit"
+            | "gift_card_held_by_another_order"
+            | "gift_card_already_applied"
+            | "store_credit_using_gift_card"
+            | "no_store_credit"
+            | "insufficient_store_credit") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The gift card or store credit request is invalid")
+            }
             "cannot_delete_default_tax_category" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cannot_delete_default_tax_category",

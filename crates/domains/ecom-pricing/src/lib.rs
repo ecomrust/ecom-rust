@@ -3,6 +3,7 @@
 mod discounts;
 mod promotions;
 mod sql;
+mod stored_value;
 mod tax;
 mod totals;
 
@@ -23,6 +24,7 @@ use ecom_kernel::ports::dto::{Adjustments, AttachedCode, CopyMaps, FeeLine};
 pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
+pub use stored_value::*;
 pub use tax::*;
 pub use totals::*;
 
@@ -455,5 +457,9 @@ impl PricingPort for Pricing {
 
     async fn release_purchase(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<()> {
         discounts::release_purchase(tx, owner).await
+    }
+
+    async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<()> {
+        stored_value::remove_customer(tx, customer).await
     }
 }

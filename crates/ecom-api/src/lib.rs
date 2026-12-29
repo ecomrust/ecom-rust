@@ -500,6 +500,51 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::customers::customer_addresses_destroy,
         )
         .get(
+            "/gift_cards",
+            Access::Permission(PermissionKey::from_static("read_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_index,
+        )
+        .post(
+            "/gift_cards",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_create,
+        )
+        .get(
+            "/gift_cards/{id}",
+            Access::Permission(PermissionKey::from_static("read_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_show,
+        )
+        .patch(
+            "/gift_cards/{id}",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_update,
+        )
+        .post(
+            "/gift_cards/{id}/cancel",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_cancel,
+        )
+        .delete(
+            "/gift_cards/{id}",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_destroy,
+        )
+        .get(
+            "/store_credits",
+            Access::Permission(PermissionKey::from_static("read_store_credits")),
+            surfaces::admin::loyalty::store_credits_index,
+        )
+        .post(
+            "/customers/{id}/store_credits",
+            Access::Permission(PermissionKey::from_static("write_store_credits")),
+            surfaces::admin::loyalty::store_credits_create,
+        )
+        .delete(
+            "/customers/{id}/store_credits/{credit_id}",
+            Access::Permission(PermissionKey::from_static("write_store_credits")),
+            surfaces::admin::loyalty::store_credits_destroy,
+        )
+        .get(
             "/webhook_endpoints",
             Access::Permission(PermissionKey::from_static("read_webhooks")),
             surfaces::admin::webhooks::webhook_endpoints_index,

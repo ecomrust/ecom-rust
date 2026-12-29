@@ -878,6 +878,11 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, owner);
         Ok(())
     }
+    /// Remove a customer's store credit before the customer is deleted. The caller holds the customer lock.
+    async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, customer);
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]

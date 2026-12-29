@@ -932,6 +932,11 @@ pub async fn create_promotion(
     let p = merge(blank, &input)?;
     let rules = rules(tx, ports, input.rules.as_deref().unwrap_or_default()).await?;
     let actions = actions(tx, input.actions.as_deref().unwrap_or_default()).await?;
+    if let Some(code) = &p.code
+        && crate::stored_value::gift_card_uses(tx, code).await?
+    {
+        return Err(code_taken());
+    }
     let inserted = exec(
         tx,
         "INSERT INTO promotions (id, store_id, name, description, kind, code, starts_at, expires_at, usage_limit, match_policy, created_at, updated_at) \
@@ -972,7 +977,7 @@ pub async fn update_promotion(
             args![code.clone(), promotion],
         )
         .await?;
-        if taken.is_some() {
+        if taken.is_some() || crate::stored_value::gift_card_uses(tx, code).await? {
             return Err(code_taken());
         }
     }

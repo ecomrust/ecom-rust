@@ -1492,7 +1492,11 @@ impl CartPort for Checkout {
         for row in &rows {
             let cart = parse_uuid(tx.dialect(), row, "id").map_err(parse_err)?;
             let busy = match checkout_state(tx, cart).await? {
-                (Some(order), _) => order_status(tx, order).await? != "draft" || draft_is_live(tx, cart, order).await?,
+                (Some(order), _) => match order_status(tx, order).await {
+                    // A draft discarded since it was found no longer holds the cart.
+                    Err(err) if err.code == "not_found" => claim_is_fresh(tx, cart).await?,
+                    status => status? != "draft" || draft_is_live(tx, cart, order).await?,
+                },
                 (None, true) => claim_is_fresh(tx, cart).await?,
                 (None, false) => false,
             };
