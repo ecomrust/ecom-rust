@@ -761,7 +761,7 @@ impl Payments {
         let recorded = sql::exec(
             &tx,
             &format!(
-                "UPDATE payments SET status = $3, outcome_unknown = $4, wasm_provider_ms = COALESCE($5, wasm_provider_ms), \
+                "UPDATE payments SET status = $3, outcome_unknown = $4, needs_review = $4, wasm_provider_ms = COALESCE($5, wasm_provider_ms), \
                  provider_reference = COALESCE($6, provider_reference), provider_data = $7, test = $8, \
                  failure_kind = $9, failure_code = $10, failure_message = $11, {stamp}updated_at = now() \
                  WHERE store_id = $1 AND id = $2 AND operation_id = $12 AND status = 'processing'"

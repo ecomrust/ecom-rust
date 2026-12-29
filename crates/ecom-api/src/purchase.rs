@@ -34,6 +34,7 @@ pub fn payment_json(payment: &PaymentBody) -> Value {
 pub fn admin_payment_json(payment: &PaymentBody, actions: &[ecom_payments::lifecycle::Actions]) -> Value {
     let mut body = payment_json(payment);
     if let Some(a) = actions.iter().find(|a| a.payment_id == payment.id) {
+        body["status"] = json!(a.status);
         body["can_capture"] = json!(a.can_capture);
         body["can_void"] = json!(a.can_void);
         body["refundable_amount"] = json!(a.refundable_amount);

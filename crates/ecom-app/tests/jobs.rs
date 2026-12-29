@@ -188,3 +188,47 @@ async fn server_handlers_recount_levels() {
     assert_eq!(fixed.rows_affected(), 1);
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn server_handlers_run_payment_schedules() {
+    let test = TestDb::new().await;
+    let seeded = seed_two_stores(test.db()).await.unwrap();
+    let db = Db::new(test.db().clone());
+    let ctx = TenantContext::new(seeded.store_a, "system:test");
+    let tx = db.begin(&ctx).await.unwrap();
+    let dialect = tx.dialect();
+    let lit = |id: uuid::Uuid| match dialect {
+        Dialect::Postgres => format!("'{id}'::uuid"),
+        Dialect::Sqlite => format!("x'{}'", id.simple()),
+    };
+    let (now, past, money, bytes) = match dialect {
+        Dialect::Postgres => ("now()", "now() - interval '20 minutes'", "10", "decode('aa', 'hex')"),
+        Dialect::Sqlite => ("datetime('now')", "datetime('now', '-20 minutes')", "100000", "x'aa'"),
+    };
+    let store = lit(seeded.store_a);
+    let id = lit(uuid::Uuid::now_v7());
+    for sql in [
+        format!("INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, created_at, updated_at) VALUES ({id}, {store}, {id}, {id}, {bytes}, {now}, {now})"),
+        format!("INSERT INTO payment_methods (id, store_id, name, provider, created_at, updated_at) VALUES ({id}, {store}, 'Card', 'gateway:card', {now}, {now})"),
+        format!("INSERT INTO payment_sessions (id, store_id, cart_id, payment_method_id, amount, currency, capture_immediately, expires_at, created_at, updated_at) VALUES ({id}, {store}, {id}, {id}, {money}, 'USD', TRUE, {past}, {now}, {now})"),
+        format!("INSERT INTO orders (id, store_id, channel_id, market_id, token_hash, currency, number, status, total, created_at, updated_at) VALUES ({id}, {store}, {id}, {id}, {bytes}, 'USD', 'R1', 'placed', {money}, {now}, {now})"),
+        format!("INSERT INTO payments (id, store_id, order_id, payment_method_id, amount, currency, status, operation, operation_id, operation_started_at, operation_sent_at, created_at, updated_at) VALUES ({id}, {store}, {id}, {id}, {money}, 'USD', 'processing', 'void', {id}, {past}, {past}, {now}, {now})"),
+    ] {
+        tx.conn().execute_unprepared(&sql).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let plugins = Arc::new(Plugins::new(Arc::new(EmptyPluginHost)));
+    let ports = ecom_app::commerce_ports(db.clone(), plugins.clone());
+    let kernel = Kernel::with_ports(db.clone(), plugins, ports);
+    ecom_app::job_handlers(&kernel, &Config::default().jobs).run_once().await.unwrap();
+
+    let tx = db.begin(&ctx).await.unwrap();
+    for sql in [
+        format!("UPDATE payment_sessions SET status = status WHERE store_id = {store} AND status = 'expired'"),
+        format!("UPDATE payments SET status = status WHERE store_id = {store} AND status = 'processing' AND outcome_unknown"),
+    ] {
+        assert_eq!(tx.conn().execute_unprepared(&sql).await.unwrap().rows_affected(), 1, "{sql}");
+    }
+    tx.rollback().await.unwrap();
+}

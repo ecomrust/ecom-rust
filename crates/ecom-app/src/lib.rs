@@ -206,6 +206,21 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
+    jobs.handle("payments.expire_sessions", |ctx| async move {
+        ecom_payments::sessions::expire_sessions(&ctx.db, ctx.tenant()?)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+        Ok(())
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle("payments.flag_stale_operations", move |ctx| {
+        let ports = ports.clone();
+        async move {
+            ecom_payments::lifecycle::flag_stale_operations(&ctx.db, ctx.tenant()?, &ports)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
     jobs
 }
 

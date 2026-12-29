@@ -253,6 +253,8 @@ impl Payment {
 #[derive(Clone, Debug)]
 pub struct Actions {
     pub payment_id: Uuid,
+    /// The status the actions apply to; an abandoned unsent claim reads as restored.
+    pub status: String,
     pub can_capture: bool,
     pub can_void: bool,
     pub refundable_amount: String,
@@ -273,6 +275,7 @@ pub async fn actions(tx: &Tx, order: Uuid, order_status: &str) -> Res<Vec<Action
             let used = taken(&refunds, p.id);
             Actions {
                 payment_id: p.id,
+                status: p.status.clone(),
                 can_capture: p.capturable(order_status),
                 can_void: p.voidable(order_status, used),
                 refundable_amount: sql::amount(p.refundable(order_status, used)),
@@ -444,16 +447,16 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
         ids.push(id);
     }
     // Runs the refunds even if the caller stops after committing.
-    queue_refunds(tx, &ids).await?;
+    queue_refunds(tx, &ids, 1).await?;
     Ok(ids)
 }
 
-/// Queue refund execution a minute from now, so the caller can run them first.
-async fn queue_refunds(tx: &mut Tx, ids: &[Uuid]) -> Res<()> {
+/// Queue refund execution `minutes` from now, so the caller can run them first.
+async fn queue_refunds(tx: &mut Tx, ids: &[Uuid], minutes: i32) -> Res<()> {
     let job = tx.enqueue(EXECUTE_REFUNDS, &json!({ "refund_ids": ids }).to_string()).await.map_err(internal)?;
     let later = match tx.dialect() {
-        Dialect::Postgres => "now() + interval '1 minute'",
-        Dialect::Sqlite => "datetime('now', '+1 minute')",
+        Dialect::Postgres => format!("now() + interval '{minutes} minutes'"),
+        Dialect::Sqlite => format!("datetime('now', '+{minutes} minutes')"),
     };
     sql::exec(tx, &format!("UPDATE outbox_events SET available_at = {later} WHERE store_id = $1 AND id = $2"), args![job]).await?;
     Ok(())
@@ -616,7 +619,7 @@ impl Payments {
         sql::exec(
             &tx,
             &format!(
-                "UPDATE payments SET status = $3, outcome_unknown = $4, provider_reference = COALESCE($5, provider_reference), \
+                "UPDATE payments SET status = $3, outcome_unknown = $4, needs_review = $4, provider_reference = COALESCE($5, provider_reference), \
                  provider_data = $6, failure_kind = $7, failure_code = $8, failure_message = $9, operation = $11, {stamp}updated_at = now() \
                  WHERE store_id = $1 AND id = $2 AND operation_id = $10"
             ),
@@ -686,10 +689,17 @@ impl Payments {
         let row = sql::one(&tx, read, args![id]).await?.ok_or_else(missing)?;
         let (_, p) = locked(&tx, sql::id(&tx, &row, "payment_id")?).await?;
         let amount = sql::money(&tx, &row, "amount", sql::currency(&row)?)?;
+        // Each retry waits as many minutes as attempts were made, whichever queued job runs first.
+        let due = match tx.dialect() {
+            Dialect::Postgres => "updated_at <= now() - attempts * interval '1 minute' + interval '5 seconds'",
+            Dialect::Sqlite => "updated_at <= datetime('now', '-' || attempts || ' minutes', '+5 seconds')",
+        };
         let sent = sql::exec(
             &tx,
-            "UPDATE refunds SET submitted_at = now(), attempts = attempts + 1, updated_at = now() WHERE store_id = $1 AND id = $2 \
-             AND status = 'requested' AND submitted_at IS NULL",
+            &format!(
+                "UPDATE refunds SET submitted_at = now(), attempts = attempts + 1, updated_at = now() WHERE store_id = $1 AND id = $2 \
+                 AND status = 'requested' AND submitted_at IS NULL AND (attempts = 0 OR {due})"
+            ),
             args![id],
         )
         .await?;
@@ -728,7 +738,7 @@ impl Payments {
                 )
                 .await?;
                 if released == 1 {
-                    queue_refunds(&mut tx, &[id]).await?;
+                    queue_refunds(&mut tx, &[id], attempts).await?;
                 }
                 tx.commit().await.map_err(internal)?;
                 return Ok((amount, "requested".into(), false));
@@ -807,6 +817,70 @@ impl Payments {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// Release abandoned unsent claims and flag operations whose outcome stayed unknown.
+pub async fn flag_stale_operations(db: &ecom_kernel::Db, ctx: &TenantContext, ports: &Ports) -> Res<()> {
+    let tx = db.begin_read(ctx).await.map_err(internal)?;
+    let cutoff = match tx.dialect() {
+        Dialect::Postgres => "now() - interval '10 minutes'",
+        Dialect::Sqlite => "datetime('now', '-10 minutes')",
+    };
+    let stale = format!(
+        "p.status = 'processing' AND NOT p.needs_review AND COALESCE(p.operation_started_at, p.updated_at) <= {cutoff}"
+    );
+    let rows = sql::all(
+        &tx,
+        &format!(
+            "SELECT DISTINCT p.order_id FROM payments p WHERE p.store_id = $1 AND p.order_id IS NOT NULL \
+             AND ({} OR ({stale})) ORDER BY p.order_id",
+            unsent(&tx)
+        ),
+        vec![],
+    )
+    .await?;
+    let orders = rows.iter().map(|row| sql::id(&tx, row, "order_id")).collect::<Res<Vec<_>>>()?;
+    tx.commit().await.map_err(internal)?;
+    for order in orders {
+        let mut tx = db.begin(ctx).await.map_err(internal)?;
+        // Locking releases the order's abandoned unsent claims.
+        match lock_order(&tx, order).await {
+            Ok(_) => {}
+            Err(e) if e.code == "not_found" => continue,
+            Err(e) => return Err(e),
+        }
+        sql::exec(
+            &tx,
+            &format!(
+                "UPDATE payments SET outcome_unknown = TRUE, needs_review = TRUE, updated_at = now() WHERE store_id = $1 \
+                 AND id IN (SELECT p.id FROM payments p WHERE p.store_id = $1 AND p.order_id = $2 AND {stale})"
+            ),
+            args![order],
+        )
+        .await?;
+        ports.order.refresh_payment_status(&mut tx, order).await?;
+        tx.commit().await.map_err(internal)?;
+    }
+    let tx = db.begin(ctx).await.map_err(internal)?;
+    sql::exec(
+        &tx,
+        &format!(
+            "UPDATE payments SET outcome_unknown = TRUE, needs_review = TRUE, updated_at = now() WHERE store_id = $1 \
+             AND id IN (SELECT p.id FROM payments p WHERE p.store_id = $1 AND p.cart_id IS NOT NULL AND {stale})"
+        ),
+        vec![],
+    )
+    .await?;
+    sql::exec(
+        &tx,
+        &format!(
+            "UPDATE refunds SET outcome_unknown = TRUE, updated_at = now() WHERE store_id = $1 AND status = 'requested' \
+             AND NOT outcome_unknown AND provider_reference IS NULL AND submitted_at <= {cutoff}"
+        ),
+        vec![],
+    )
+    .await?;
+    tx.commit().await.map_err(internal)
 }
 
 /// Apply a provider's later word on a capture, void, or refund of `method`. Returns whether it matched.

@@ -237,3 +237,19 @@ async fn payment_routes_require_their_permissions() {
     assert_eq!(shop.send(&refunder, "POST", &path, None, refund).await.0, 201);
     assert_eq!(shop.send(&refunder, "GET", &path, None, Value::Null).await.0, 200);
 }
+
+#[tokio::test]
+async fn abandoned_claim_reads_as_restored() {
+    let shop = shop().await;
+    let (order, payment) = shop.order("pending", "USD").await;
+    let mut tx = shop.state.db.begin(&TenantContext::new(shop.store_id, "test")).await.unwrap();
+    ecom_payments::lifecycle::claim_capture(&mut tx, payment, None).await.unwrap();
+    let old = match tx.dialect() {
+        Dialect::Postgres => "now() - interval '5 minutes'",
+        Dialect::Sqlite => "datetime('now', '-5 minutes')",
+    };
+    tx.commit().await.unwrap();
+    shop.exec(&format!("UPDATE payments SET operation_started_at = {old} WHERE store_id = $1"), &[]).await;
+    let listed = shop.get(&format!("/orders/{order}/payments")).await;
+    assert_eq!((&listed["data"][0]["status"], &listed["data"][0]["can_capture"]), (&json!("pending"), &json!(true)));
+}
