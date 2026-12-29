@@ -464,6 +464,66 @@ pub async fn cart_add_item(
     Ok(Json(cart_json(&cart, None)))
 }
 
+#[utoipa::path(patch, path = "/api/v1/store/carts/{id}/items/{item_id}", responses((status = 200, description = "Item updated")), tag = "store")]
+pub async fn cart_update_item(
+    State(state): State<crate::state::AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let item_id = Uuid::parse_str(&item_id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let quantity = body["quantity"]
+        .as_i64()
+        .and_then(|quantity| i32::try_from(quantity).ok())
+        .ok_or_else(ApiError::validation)?;
+    edit_item(&state, &auth, claim, cart_id, item_id, quantity).await
+}
+
+#[utoipa::path(delete, path = "/api/v1/store/carts/{id}/items/{item_id}", responses((status = 200, description = "Item removed")), tag = "store")]
+pub async fn cart_remove_item(
+    State(state): State<crate::state::AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let item_id = Uuid::parse_str(&item_id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    edit_item(&state, &auth, claim, cart_id, item_id, 0).await
+}
+
+async fn edit_item(
+    state: &crate::state::AppState,
+    auth: &RequestAuth,
+    claim: Option<IdempotencyClaim>,
+    cart_id: Uuid,
+    item_id: Uuid,
+    quantity: i32,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let ports = &state.kernel.ports;
+    let cart = if quantity == 0 {
+        ecom_checkout::remove_item(&mut tx, ports, cart_id, item_id).await
+    } else {
+        ecom_checkout::update_item(&mut tx, ports, cart_id, item_id, quantity).await
+    }
+    .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(cart_json(&cart, None)))
+}
+
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/associate", responses((status = 200, description = "Cart associated")), tag = "store")]
 pub async fn cart_associate(
     State(state): State<crate::state::AppState>,

@@ -1141,7 +1141,21 @@ async fn assert_edits_refused(
 ) {
     let mut member = guest(shop, token);
     member.push(("authorization", format!("Bearer {access}")));
+    let (_, cart) = call(shop.app.clone(), "GET", &format!("/api/v1/store/carts/{cart_id}"), &guest(shop, token), None).await;
+    let line = cart["items"][0]["id"].as_str().expect("line");
     let edits = [
+        (
+            "PATCH",
+            format!("/api/v1/store/carts/{cart_id}/items/{line}"),
+            guest(shop, token),
+            serde_json::json!({ "quantity": 2 }),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/store/carts/{cart_id}/items/{line}"),
+            guest(shop, token),
+            serde_json::json!({}),
+        ),
         (
             "POST",
             format!("/api/v1/store/carts/{cart_id}/items"),

@@ -54,6 +54,16 @@ pub fn build_router(state: AppState) -> Router {
             Access::Purchase,
             surfaces::store::cart_add_item,
         )
+        .patch(
+            "/carts/{id}/items/{item_id}",
+            Access::Purchase,
+            surfaces::store::cart_update_item,
+        )
+        .delete(
+            "/carts/{id}/items/{item_id}",
+            Access::Purchase,
+            surfaces::store::cart_remove_item,
+        )
         .post(
             "/carts/{id}/associate",
             Access::Customer,

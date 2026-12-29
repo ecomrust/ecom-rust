@@ -1,5 +1,6 @@
 //! Guest and customer carts, HMAC tokens, requirements, and checkout reserve.
 
+mod purchase;
 mod sql;
 mod token;
 
@@ -7,7 +8,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{PurchaseView, Requirement, StockLine, WorkflowError};
+use ecom_kernel::ports::dto::{PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
 use ecom_kernel::ports::{CartPort, Ports};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
+pub use purchase::{remove_item, update_item};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
 pub fn name() -> &'static str {
@@ -186,29 +188,7 @@ pub async fn add_item(
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
-    let variants = ports.catalog_domain.variants(tx, &[variant_id]).await?;
-    let Some(variant) = variants.get(&variant_id) else {
-        return Err(WorkflowError::new(
-            "not_orderable",
-            "variant is not orderable",
-        ));
-    };
-    let visible = ports
-        .catalog_domain
-        .visible_products(tx, channel_id, &[variant.product_id])
-        .await?;
-    if !visible.contains(&variant.product_id) {
-        return Err(WorkflowError::new(
-            "not_orderable",
-            "variant is not orderable",
-        ));
-    }
-    let prices = ports.pricing.base_prices(tx, &[variant_id]).await?;
-    let price = prices
-        .get(&variant_id)
-        .and_then(|rows| rows.iter().find(|row| row.currency == cart.currency))
-        .map(|row| row.amount.clone())
-        .ok_or_else(|| WorkflowError::new("not_orderable", "variant is not orderable"))?;
+    let (variant, price) = orderable(tx, ports, channel_id, &cart.currency, variant_id).await?;
     let existing = line_qty(tx, cart_id, variant_id).await?;
     let wanted = existing + quantity;
     // Availability opens its own read transaction. SQLite serializes writers, so
@@ -241,6 +221,37 @@ pub async fn add_item(
         reserve_cart(tx, ports, cart_id).await?;
     }
     load_body(tx, cart_id, false).await
+}
+
+/// The live variant and its price in `currency`, when shoppers on `channel_id` may buy it.
+async fn orderable(
+    tx: &Tx,
+    ports: &Ports,
+    channel_id: Uuid,
+    currency: &str,
+    variant_id: Uuid,
+) -> Result<(VariantInfo, String), WorkflowError> {
+    let refused = || WorkflowError::new("not_orderable", "variant is not orderable");
+    let variant = ports
+        .catalog_domain
+        .variants(tx, &[variant_id])
+        .await?
+        .remove(&variant_id)
+        .ok_or_else(refused)?;
+    let visible = ports
+        .catalog_domain
+        .visible_products(tx, channel_id, &[variant.product_id])
+        .await?;
+    if !visible.contains(&variant.product_id) {
+        return Err(refused());
+    }
+    let prices = ports.pricing.base_prices(tx, &[variant_id]).await?;
+    let price = prices
+        .get(&variant_id)
+        .and_then(|rows| rows.iter().find(|row| row.currency == currency))
+        .map(|row| row.amount.clone())
+        .ok_or_else(refused)?;
+    Ok((variant, price))
 }
 
 pub async fn update(
@@ -391,6 +402,7 @@ struct AccessRow {
     email: Option<String>,
     ship_address_id: Option<Uuid>,
     currency: String,
+    channel_id: Uuid,
 }
 
 fn in_checkout(cart: &AccessRow) -> bool {
@@ -429,11 +441,11 @@ async fn market_locale(tx: &Tx, market_id: Uuid) -> Result<(String, String), Wor
 async fn load_access(tx: &Tx, cart_id: Uuid) -> Result<Option<AccessRow>, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT token_hash, customer_id, email, ship_address_id, currency FROM carts \
+            "SELECT token_hash, customer_id, email, ship_address_id, currency, channel_id FROM carts \
              WHERE store_id = $1::uuid AND id = $2::uuid"
         }
         Dialect::Sqlite => {
-            "SELECT token_hash, customer_id, email, ship_address_id, currency FROM carts \
+            "SELECT token_hash, customer_id, email, ship_address_id, currency, channel_id FROM carts \
              WHERE store_id = ? AND id = ?"
         }
     };
@@ -458,6 +470,7 @@ async fn load_access(tx: &Tx, cart_id: Uuid) -> Result<Option<AccessRow>, Workfl
         email: row.try_get("", "email").ok(),
         ship_address_id: opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)?,
         currency: row.try_get("", "currency").map_err(db_err)?,
+        channel_id: parse_uuid(tx.dialect(), &row, "channel_id").map_err(parse_err)?,
     }))
 }
 
@@ -1225,74 +1238,23 @@ async fn stock_short(
     variant_id: Uuid,
     quantity: i32,
 ) -> Result<bool, WorkflowError> {
+    // One statement, so expired and live holds are judged against the same timestamp.
     // Expired cart holds stay counted in reserved_count until their level is next locked.
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+    let sql = "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
                SELECT SUM(r.quantity) FROM stock_reservations r \
                WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
-               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= now() \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL \
+               AND (r.expires_at <= now() OR r.cart_id = $3) \
              ), 0)), 0)::bigint AS available \
-             FROM stock_levels l WHERE l.store_id = $1::uuid AND l.variant_id = $2::uuid AND l.deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
-               SELECT SUM(r.quantity) FROM stock_reservations r \
-               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
-               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= datetime('now') \
-             ), 0)), 0) AS available \
-             FROM stock_levels l WHERE l.store_id = ? AND l.variant_id = ? AND l.deleted_at IS NULL"
-        }
-    };
+             FROM stock_levels l WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL";
     let row = tx
         .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), variant_id),
-            ],
-        ))
+        .query_one_raw(sql::query(tx, sql, vec![variant_id.into(), cart_id.into()]))
         .await
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("internal_error", "stock sum missing"))?;
     let available: i64 = row.try_get("", "available").map_err(db_err)?;
-    let held = held_by_cart(tx, cart_id, variant_id).await?;
-    Ok(available + i64::from(held) < i64::from(quantity))
-}
-
-async fn held_by_cart(tx: &Tx, cart_id: Uuid, variant_id: Uuid) -> Result<i32, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT COALESCE(SUM(r.quantity), 0)::bigint AS quantity FROM stock_reservations r \
-             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
-             WHERE r.store_id = $1::uuid AND r.cart_id = $2::uuid AND l.variant_id = $3::uuid \
-             AND r.order_id IS NULL AND r.expires_at > now()"
-        }
-        Dialect::Sqlite => {
-            "SELECT COALESCE(SUM(r.quantity), 0) AS quantity FROM stock_reservations r \
-             JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
-             WHERE r.store_id = ? AND r.cart_id = ? AND l.variant_id = ? \
-             AND r.order_id IS NULL AND r.expires_at > datetime('now')"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), cart_id),
-                uuid_val(tx.dialect(), variant_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("internal_error", "reservation sum missing"))?;
-    let quantity: i64 = row.try_get("", "quantity").map_err(db_err)?;
-    Ok(quantity as i32)
+    Ok(available < i64::from(quantity))
 }
 
 fn money_bind(dialect: Dialect, amount: Decimal) -> Result<sea_orm::Value, WorkflowError> {

@@ -101,11 +101,11 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         req = Request::from_parts(parts, axum::body::Body::from(body_bytes.clone()));
     }
 
-    let mut claim = None;
+    let mut idem = None;
     let upload = spec.surface == Surface::Admin && spec.path == "/files";
     if mutating && !upload && !spec.path.starts_with("/auth/") {
-        if let Some(key) = idem_key.as_deref() {
-            if !crate::idempotency::key_is_valid(key) {
+        if let Some(key) = idem_key {
+            if !crate::idempotency::key_is_valid(&key) {
                 return Err(ApiError::invalid_idempotency_key());
             }
             let identity = crate::idempotency::caller_identity(&spec, &auth, req.headers())?;
@@ -113,7 +113,19 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
             let query = req.uri().query().unwrap_or("").to_string();
             let fingerprint =
                 crate::idempotency::fingerprint(req.method(), &path, &query, &body_bytes);
-            match crate::idempotency::claim(&state, &spec, &auth, key, &fingerprint, &identity)
+            idem = Some((key, fingerprint, identity, auth.clone()));
+        }
+    }
+
+    req.extensions_mut().insert(auth);
+    if !mutating {
+        return Ok(next.run(req).await);
+    }
+    // Detached so a client disconnect cannot drop a claim, a write or its stored response.
+    tokio::spawn(async move {
+        let mut claim = None;
+        if let Some((key, fingerprint, identity, auth)) = idem {
+            match crate::idempotency::claim(&state, &spec, &auth, &key, &fingerprint, &identity)
                 .await?
             {
                 crate::idempotency::ClaimOutcome::Replay(response) => return Ok(response),
@@ -123,14 +135,6 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
                 }
             }
         }
-    }
-
-    req.extensions_mut().insert(auth);
-    if !mutating {
-        return Ok(next.run(req).await);
-    }
-    // Detached so a client disconnect cannot drop a write or its stored response midway.
-    tokio::spawn(async move {
         let response = next.run(req).await;
         let Some(claim) = claim else {
             return Ok(response);

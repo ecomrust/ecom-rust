@@ -283,6 +283,13 @@ pub trait InventoryPort: Send + Sync {
         owner: Uuid,
         items: &[StockLine],
     ) -> Result<(), WorkflowError>;
+    /// Like `reserve`, but holds only what is free when stock runs short.
+    async fn reserve_available(
+        &self,
+        tx: &mut Tx,
+        owner: Uuid,
+        items: &[StockLine],
+    ) -> Result<(), WorkflowError>;
     async fn release(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
     async fn allocate(
         &self,
@@ -567,6 +574,14 @@ impl InventoryPort for Unimplemented {
         Err(missing("InventoryPort"))
     }
     async fn reserve(
+        &self,
+        _tx: &mut Tx,
+        _owner: Uuid,
+        _items: &[StockLine],
+    ) -> Result<(), WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn reserve_available(
         &self,
         _tx: &mut Tx,
         _owner: Uuid,

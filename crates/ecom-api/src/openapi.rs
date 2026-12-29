@@ -20,6 +20,8 @@ use utoipa_axum::routes;
         crate::surfaces::store::cart_show,
         crate::surfaces::store::cart_update,
         crate::surfaces::store::cart_add_item,
+        crate::surfaces::store::cart_update_item,
+        crate::surfaces::store::cart_remove_item,
         crate::surfaces::store::cart_associate,
         crate::surfaces::store::cart_payment,
         crate::surfaces::store::cart_complete,

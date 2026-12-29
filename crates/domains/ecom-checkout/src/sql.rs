@@ -61,3 +61,50 @@ pub fn opt_uuid(
 pub fn bytes(row: &sea_orm::QueryResult, col: &str) -> Result<Vec<u8>, String> {
     row.try_get("", col).map_err(|e| e.to_string())
 }
+
+/// Bind an argument in dialect order. `Id` becomes `$n::uuid` on PostgreSQL.
+pub enum Arg {
+    Id(Uuid),
+    Int(i32),
+}
+
+impl From<Uuid> for Arg {
+    fn from(v: Uuid) -> Self {
+        Arg::Id(v)
+    }
+}
+impl From<i32> for Arg {
+    fn from(v: i32) -> Self {
+        Arg::Int(v)
+    }
+}
+
+/// Build a statement from PostgreSQL-style SQL where `$1` is the store id.
+pub fn query(tx: &ecom_kernel::Tx, sql: &str, args: Vec<Arg>) -> sea_orm::Statement {
+    let dialect = tx.dialect();
+    let source = match dialect {
+        Dialect::Postgres => sql.to_string(),
+        Dialect::Sqlite => sql.replace("now()", "datetime('now')").replace("::bigint", ""),
+    };
+    let params: Vec<Arg> = std::iter::once(Arg::Id(tx.store_id())).chain(args).collect();
+    let mut parts = source.split('$');
+    let mut text = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let digits = part.chars().take_while(char::is_ascii_digit).count();
+        let n: usize = part[..digits].parse().expect("numbered placeholder");
+        match (dialect, &params[n - 1]) {
+            (Dialect::Sqlite, _) => text.push_str(&format!("?{n}")),
+            (Dialect::Postgres, Arg::Id(_)) => text.push_str(&format!("${n}::uuid")),
+            (Dialect::Postgres, _) => text.push_str(&format!("${n}")),
+        }
+        text.push_str(&part[digits..]);
+    }
+    let values: Vec<Value> = params
+        .into_iter()
+        .map(|arg| match arg {
+            Arg::Id(id) => uuid_val(dialect, id),
+            Arg::Int(n) => n.into(),
+        })
+        .collect();
+    sea_orm::Statement::from_sql_and_values(backend(dialect), text, values)
+}
