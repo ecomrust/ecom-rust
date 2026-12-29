@@ -1,4 +1,8 @@
 mod config;
+mod portals;
+
+pub use config::PortalsConfig;
+pub use portals::router;
 
 pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
 
@@ -53,7 +57,7 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
 pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
     let pool = prepare_data_plane(&config).await?;
-    let mut app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "ok" }));
+    let mut api = None;
     if let Some(pool) = pool {
         // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
         let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
@@ -67,8 +71,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         let _ = kernel.plugins.snapshot();
         let state = ecom_api::AppState::new(kernel.db.clone(), keys, kernel);
-        app = app.merge(ecom_api::build_router(state));
+        api = Some(state);
     }
+    let app = router(&config, api)?;
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())

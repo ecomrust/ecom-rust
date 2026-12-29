@@ -1525,9 +1525,11 @@ dependencies = [
  "ecom-stores",
  "ecom-test-support",
  "figment",
+ "http-body-util",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "uuid",
 ]
 
