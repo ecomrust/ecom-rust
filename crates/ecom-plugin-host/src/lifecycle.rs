@@ -1,7 +1,7 @@
 use crate::error::HostError;
-use crate::manifest::host_api_matches;
+use crate::manifest::{Manifest, host_api_matches};
 use crate::package::{Package, bundled_package, digest_hex};
-use crate::runtime::{CallState, Runtime};
+use crate::runtime::{CallState, Runtime, contract_name};
 use ecom_db::Pool;
 use ecom_kernel::PluginSnapshot;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -15,7 +15,8 @@ use wasmtime::component::InstancePre;
 #[derive(Clone)]
 pub struct CachedPlugin {
     pub component: Vec<u8>,
-    pub provider_keys: Vec<String>,
+    pub manifest: Arc<Manifest>,
+    pub bundled: bool,
     pub instance: Option<InstancePre<CallState>>,
 }
 
@@ -74,14 +75,12 @@ impl HostInner {
         package: &Package,
         instance: Option<InstancePre<CallState>>,
     ) -> Result<(), HostError> {
-        let provider_keys: Vec<String> = package
+        let serves = package
             .manifest
             .providers
             .iter()
-            .filter(|provider| provider.contract == "payment")
-            .map(|provider| provider.key.clone())
-            .collect();
-        let instance = if provider_keys.is_empty() {
+            .any(|provider| contract_name(&provider.contract).is_some());
+        let instance = if !serves {
             None
         } else {
             let instance = instance.or_else(|| {
@@ -101,19 +100,34 @@ impl HostInner {
             package.manifest.id.clone(),
             CachedPlugin {
                 component: package.component.clone(),
-                provider_keys,
+                manifest: Arc::new(package.manifest.clone()),
+                bundled: package.bundled,
                 instance,
             },
         );
         Ok(())
     }
 
-    pub fn payment_component(&self, provider: &str) -> Option<InstancePre<CallState>> {
+    /// Resolves `<plugin id>:<key>`, or a bare key that prefers bundled providers.
+    pub fn provider(&self, contract: &str, provider: &str) -> Option<(CachedPlugin, String)> {
         let plugins = self.plugins.lock().expect("plugin cache");
+        let offers = |plugin: &CachedPlugin, key: &str| {
+            plugin.instance.is_some()
+                && plugin.manifest.providers.iter().any(|offered| {
+                    offered.key == key && contract_name(&offered.contract) == Some(contract)
+                })
+        };
+        if let Some((id, key)) = provider.split_once(':') {
+            return plugins
+                .get(id)
+                .filter(|plugin| offers(plugin, key))
+                .map(|plugin| (plugin.clone(), key.to_string()));
+        }
         plugins
             .values()
-            .find(|plugin| plugin.provider_keys.iter().any(|key| key == provider))
-            .and_then(|plugin| plugin.instance.clone())
+            .filter(|plugin| offers(plugin, provider))
+            .max_by_key(|plugin| plugin.bundled)
+            .map(|plugin| (plugin.clone(), provider.to_string()))
     }
 }
 

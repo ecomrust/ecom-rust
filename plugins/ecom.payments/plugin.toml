@@ -1,5 +1,5 @@
 id = "ecom.payments"
-version = "0.1.0"
+version = "0.2.0"
 host_api = "^1.0"
 name = "Offline payments"
 description = "Bundled offline payment provider. Records payment without moving money; new methods default to manual capture."

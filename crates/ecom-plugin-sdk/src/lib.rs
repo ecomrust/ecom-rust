@@ -1,49 +1,89 @@
 #![allow(unexpected_cfgs)]
 
-#[cfg(not(ecom_plugin_payment))]
-wit_bindgen::generate!({
-    world: "tax",
-    path: "../../wit/v1",
-    pub_export_macro: true,
-});
+macro_rules! world {
+    ($world:literal, $cfg:meta) => {
+        #[cfg($cfg)]
+        wit_bindgen::generate!({
+            world: $world,
+            path: "../../wit/v1",
+            pub_export_macro: true,
+        });
+    };
+}
 
-#[cfg(ecom_plugin_payment)]
-wit_bindgen::generate!({
-    world: "payment",
-    path: "../../wit/v1",
-    pub_export_macro: true,
-});
+world!(
+    "tax",
+    not(any(
+        ecom_plugin_payment,
+        feature = "payment",
+        feature = "delivery-rate",
+        feature = "email-delivery"
+    ))
+);
+world!("payment", any(ecom_plugin_payment, feature = "payment"));
+world!(
+    "delivery-rate",
+    all(
+        feature = "delivery-rate",
+        not(any(ecom_plugin_payment, feature = "payment"))
+    )
+);
+world!(
+    "email-delivery",
+    all(
+        feature = "email-delivery",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate"
+        ))
+    )
+);
 
-#[cfg(not(ecom_plugin_payment))]
 pub mod prelude {
     pub use crate::Plugin;
-    pub use crate::ecom::plugin::types::{Address, CallContext, PluginError};
+    pub use crate::ecom::plugin::types::{Address, CallContext, HostError, Money, PluginError};
+    #[cfg(all(
+        feature = "delivery-rate",
+        not(any(ecom_plugin_payment, feature = "payment"))
+    ))]
+    pub use crate::exports::ecom::plugin::delivery_rate_provider::{
+        Binding, Estimate, Guest as DeliveryRateProvider, RateRequest, Service, ServiceCatalog,
+    };
+    #[cfg(all(
+        feature = "email-delivery",
+        not(any(ecom_plugin_payment, feature = "payment", feature = "delivery-rate"))
+    ))]
+    pub use crate::exports::ecom::plugin::email_delivery_provider::{
+        Attachment, Binding, Guest as EmailDeliveryProvider, Mailbox, Message, Receipt,
+    };
     pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
+    #[cfg(any(ecom_plugin_payment, feature = "payment"))]
+    pub use crate::exports::ecom::plugin::payment_provider::{
+        Binding, ChargeRequest, Guest as PaymentProvider, ModifyRequest, Outcome, PaymentResult,
+        Purchase,
+    };
+    #[cfg(not(any(
+        ecom_plugin_payment,
+        feature = "payment",
+        feature = "delivery-rate",
+        feature = "email-delivery"
+    )))]
     pub use crate::exports::ecom::plugin::tax_provider::{
         Binding, Filing, Guest as TaxProvider, ItemTax, RecordedLine, TaxCode, TaxRequest,
     };
 }
 
-#[cfg(ecom_plugin_payment)]
-pub mod prelude {
-    pub use crate::Plugin;
-    pub use crate::ecom::plugin::types::{Address, CallContext, PluginError};
-    pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
-    pub use crate::exports::ecom::plugin::payment_provider::{
-        Binding, ChargeRequest, Guest as PaymentProvider, ModifyRequest, Outcome, PaymentResult,
-        Purchase,
-    };
-}
-
-#[cfg(not(ecom_plugin_payment))]
 pub use exports::ecom::plugin::lifecycle::Guest as Lifecycle;
-#[cfg(not(ecom_plugin_payment))]
-pub use exports::ecom::plugin::tax_provider::Guest as TaxProvider;
-
-#[cfg(ecom_plugin_payment)]
-pub use exports::ecom::plugin::lifecycle::Guest as Lifecycle;
-#[cfg(ecom_plugin_payment)]
+#[cfg(any(ecom_plugin_payment, feature = "payment"))]
 pub use exports::ecom::plugin::payment_provider::Guest as PaymentProvider;
+#[cfg(not(any(
+    ecom_plugin_payment,
+    feature = "payment",
+    feature = "delivery-rate",
+    feature = "email-delivery"
+)))]
+pub use exports::ecom::plugin::tax_provider::Guest as TaxProvider;
 
 use ecom::plugin::types::{CallContext, PluginError};
 use exports::ecom::plugin::lifecycle::SetupIssue;

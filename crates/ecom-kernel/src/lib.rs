@@ -9,7 +9,10 @@ pub mod tx;
 use std::sync::Arc;
 
 pub use context::TenantContext;
-pub use plugins::{EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
+pub use plugins::{
+    CoreServices, EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins,
+    ProviderCall,
+};
 pub use ports::Ports;
 pub use secrets::SecretBox;
 pub use tx::{Db, GlobalTx, Tx};

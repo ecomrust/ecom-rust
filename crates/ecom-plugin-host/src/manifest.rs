@@ -25,6 +25,39 @@ pub struct Manifest {
     pub default_enabled: Option<bool>,
     #[serde(default)]
     pub providers: Vec<Provider>,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub data: Vec<String>,
+    /// Outbound HTTPS hosts: exact, `*.example.com`, or `config:<key>`.
+    #[serde(default)]
+    pub http: Vec<String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub storage: bool,
+    #[serde(default)]
+    pub jobs: bool,
+    #[serde(default)]
+    pub custom_fields: bool,
+    #[serde(default)]
+    pub external_references: bool,
+    #[serde(default)]
+    pub cache: bool,
+    #[serde(default)]
+    pub files: bool,
+    /// SMTP relays. `mail.smtp` names the installation relay.
+    #[serde(default)]
+    pub smtp: Vec<String>,
+    #[serde(default)]
+    pub core_services: Vec<String>,
+    #[serde(default)]
+    pub publish_events: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,6 +67,14 @@ pub struct Provider {
     pub key: String,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub storefront_adapter: Option<String>,
+    #[serde(default)]
+    pub schema: Option<String>,
 }
 
 pub fn parse_manifest(toml_src: &str) -> Result<Manifest, HostError> {

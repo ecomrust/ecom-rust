@@ -1,5 +1,5 @@
 id = "ecom.tax"
-version = "0.1.0"
+version = "0.2.0"
 host_api = "^1.0"
 name = "Internal tax"
 description = "Bundled internal tax provider."
@@ -8,6 +8,9 @@ category = "tax"
 license = "Apache-2.0"
 component = "component.wasm"
 default_enabled = true
+
+[capabilities]
+core_services = ["tax"]
 
 [[providers]]
 contract = "tax"

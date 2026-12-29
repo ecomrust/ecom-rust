@@ -186,3 +186,69 @@ async fn unknown_payment_outcome_is_preserved() {
     assert_eq!(body["outcome"], "unknown");
     assert_ne!(body["outcome"], "failed");
 }
+
+#[tokio::test]
+async fn invoke_provider_preserves_refused() {
+    use ecom_kernel::ProviderCall;
+    use serde_json::json;
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let staged = build_fixture();
+    host.install_package(read_package_dir(&staged).expect("fixture package"))
+        .await
+        .expect("install fixture payment guest");
+    let _ = fs::remove_dir_all(&staged);
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let call = |operation: &str, payload: serde_json::Value| {
+        host.invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "payment".into(),
+                provider: "ecom.fixture.payment:offline".into(),
+                operation: operation.into(),
+                payload,
+                ..Default::default()
+            },
+        )
+    };
+    let modify = json!({
+        "payment_id": "pay_1",
+        "reference": "ref_1",
+        "operation_id": "op_1",
+        "provider_data": {},
+    });
+
+    let refused = call("capture", modify.clone()).await.expect_err("refused");
+    assert_eq!(refused.code, "refused");
+    assert!(refused.message.contains("declined"), "{refused}");
+    let ambiguous = call("void", modify).await.expect_err("ambiguous");
+    assert_eq!(
+        (ambiguous.code, ambiguous.message.as_str()),
+        ("ambiguous", "ref_1")
+    );
+
+    let webhook = call(
+        "parse-webhook",
+        json!({"headers": [["stripe-signature", "t=1"]], "body": b"evt".to_vec()}),
+    )
+    .await
+    .expect("webhook");
+    assert_eq!(webhook["accepted"]["event_id"], "stripe-signature=t=1");
+    assert_eq!(
+        webhook["accepted"]["events"][0]["modification"]["action"],
+        "refund-succeeded"
+    );
+    assert_eq!(
+        webhook["accepted"]["events"][0]["modification"]["reference"],
+        "evt"
+    );
+
+    let invalid = call("capture", json!({}))
+        .await
+        .expect_err("missing fields");
+    assert_eq!(invalid.code, "invalid");
+    let missing = call("nope", json!(null))
+        .await
+        .expect_err("unknown operation");
+    assert_eq!(missing.code, "plugin_unavailable");
+}

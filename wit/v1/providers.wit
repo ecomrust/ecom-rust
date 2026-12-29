@@ -165,3 +165,42 @@ interface payment-provider {
   agent-handlers: func(ctx: call-context, binding: binding) -> result<list<agent-handler>, plugin-error>;
   agent-requirements: func(ctx: call-context, binding: binding) -> result<list<agent-requirement>, plugin-error>;
 }
+
+interface delivery-rate-provider {
+  use types.{call-context, plugin-error, binding, money, parcel, date, json};
+  record rate-request { binding: binding, parcel: parcel, calculator-amount: option<money> }
+  record estimate {
+    cost: option<money>,
+    carrier: option<string>,
+    service-level: option<string>,
+    name: option<string>,
+    estimated-delivery: option<date>,
+    data: json,
+  }
+  record service { carrier: string, service: string, label: string }
+  variant service-catalog { listing(list<service>), unavailable(string), none }
+
+  estimates: func(ctx: call-context, requests: list<rate-request>) -> result<list<list<estimate>>, plugin-error>;
+  services: func(ctx: call-context, binding: binding) -> result<service-catalog, plugin-error>;
+}
+
+interface email-delivery-provider {
+  use types.{call-context, plugin-error, binding, kv};
+  record mailbox { address: string, name: option<string> }
+  record attachment { filename: string, content-type: string, body: list<u8> }
+  record message {
+    %from: mailbox,
+    to: list<mailbox>,
+    cc: list<mailbox>,
+    bcc: list<mailbox>,
+    reply-to: option<mailbox>,
+    subject: string,
+    html: option<string>,
+    text: option<string>,
+    headers: kv,
+    attachments: list<attachment>,
+    template-key: option<string>,
+  }
+  record receipt { message-id: string }
+  send: func(ctx: call-context, binding: binding, message: message) -> result<receipt, plugin-error>;
+}

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use figment::{
@@ -193,8 +194,36 @@ pub(crate) fn key_list<'de, D: Deserializer<'de>>(
 pub struct PluginsConfig {
     #[serde(default)]
     pub allow_unsigned: bool,
-    #[serde(default)]
-    pub dev_http_overrides: bool,
+    /// Development-only rewrites from a plugin HTTP host to a base URL,
+    /// such as `{"api.stripe.com" = "http://127.0.0.1:12111"}`.
+    #[serde(default, deserialize_with = "host_map")]
+    pub dev_http_overrides: BTreeMap<String, String>,
+}
+
+/// Accepts a TOML table or the environment form `host=url,host2=url2`.
+fn host_map<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    use serde::de::Error;
+    let entries: Vec<(String, String)> = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::String(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                part.split_once('=')
+                    .map(|(host, url)| (host.to_owned(), url.to_owned()))
+                    .ok_or_else(|| D::Error::custom("expected host=url pairs"))
+            })
+            .collect::<Result<_, _>>()?,
+        other => serde_json::from_value::<BTreeMap<String, String>>(other)
+            .map_err(|_| D::Error::custom("expected a table of host to url"))?
+            .into_iter()
+            .collect(),
+    };
+    Ok(entries
+        .into_iter()
+        .map(|(host, url)| (host.trim().to_ascii_lowercase(), url.trim().to_owned()))
+        .collect())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -204,7 +233,97 @@ pub struct JobsConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MailConfig {}
+pub struct MailConfig {
+    #[serde(default)]
+    pub smtp: Option<SmtpConfig>,
+    /// Where development mail is written when `smtp` is unset. Defaults to `var/mail`.
+    #[serde(default)]
+    pub sink_dir: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SmtpConfig {
+    pub host: String,
+    #[serde(default = "smtp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default = "smtp_tls")]
+    pub tls: String,
+}
+
+fn smtp_port() -> u16 {
+    587
+}
+
+fn smtp_tls() -> String {
+    "starttls".into()
+}
+
+impl fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redacted(self.password.is_some()))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+/// The plugin host settings for this configuration.
+pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfig, figment::Error> {
+    let development = config.mode == "development";
+    let overrides = &config.plugins.dev_http_overrides;
+    if !development && !overrides.is_empty() {
+        return Err(figment::Error::from(
+            "invalid configuration at plugins.dev_http_overrides: refused in production",
+        ));
+    }
+    if overrides.iter().any(|(host, url)| {
+        host.is_empty() || ecom_plugin_host::override_target(url).is_none()
+    }) {
+        return Err(figment::Error::from(
+            "invalid configuration at plugins.dev_http_overrides: expected host to http(s) URL",
+        ));
+    }
+    let smtp = match &config.mail.smtp {
+        Some(smtp) => {
+            let host = smtp.host.trim().to_ascii_lowercase();
+            let tls = smtp.tls.trim().to_ascii_lowercase();
+            let secure = matches!(tls.as_str(), "starttls" | "tls");
+            let valid = !host.is_empty()
+                && smtp.port != 0
+                && if development {
+                    secure || tls == "none"
+                } else {
+                    secure && matches!(smtp.port, 465 | 587 | 2525)
+                };
+            if !valid {
+                return Err(figment::Error::from(
+                    "invalid configuration at mail.smtp: expected a host, a TLS mode, and a supported port",
+                ));
+            }
+            Some(ecom_plugin_host::SmtpRelay {
+                host,
+                port: smtp.port,
+                username: smtp.username.clone(),
+                password: smtp.password.clone(),
+                tls,
+            })
+        }
+        None => None,
+    };
+    Ok(ecom_plugin_host::HostConfig {
+        development,
+        dev_http_overrides: overrides.clone(),
+        smtp,
+        mail_sink_dir: config.mail.sink_dir.as_ref().map(Into::into),
+    })
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WebhooksConfig {
@@ -246,11 +365,7 @@ pub fn load_config() -> Result<Config, figment::Error> {
     )?;
     validate_mode(&config.mode)?;
     trusted_proxies(&config.server)?;
-    if config.mode == "production" && config.plugins.dev_http_overrides {
-        return Err(figment::Error::from(
-            "invalid configuration at plugins.dev_http_overrides: refused in production",
-        ));
-    }
+    host_config(&config)?;
     Ok(config)
 }
 
@@ -356,5 +471,29 @@ mod tests {
         let ids: Vec<_> = strings.secrets.keys.iter().map(|k| k.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
         assert_eq!(strings.secrets.keys[1].key, "dEf=");
+    }
+
+    #[test]
+    fn plugin_host_settings_guard_production() {
+        let mut config = extract(Figment::from(Toml::string(
+            "[plugins.dev_http_overrides]\n\"API.stripe.com\" = \"http://127.0.0.1:12111\"\n\
+             [mail.smtp]\nhost = \"smtp.test\"\npassword = \"hunter2\"\n",
+        )));
+        let host = host_config(&config).unwrap();
+        assert_eq!(host.dev_http_overrides["api.stripe.com"], "http://127.0.0.1:12111");
+        assert_eq!(host.smtp.as_ref().unwrap().port, 587);
+        assert!(!format!("{config:?} {host:?}").contains("hunter2"));
+        config.mode = "production".into();
+        assert!(host_config(&config).is_err());
+        config.plugins.dev_http_overrides.clear();
+        assert!(!host_config(&config).unwrap().development);
+        config.mail.smtp.as_mut().unwrap().tls = "none".into();
+        assert!(host_config(&config).is_err());
+
+        let env = extract(Figment::from(Serialized::default(
+            "plugins.dev_http_overrides",
+            "api.stripe.com=http://127.0.0.1:12111",
+        )));
+        assert_eq!(env.plugins.dev_http_overrides.len(), 1);
     }
 }
