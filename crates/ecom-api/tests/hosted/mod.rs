@@ -35,6 +35,7 @@ pub struct Gateway {
     pub modify: Mutex<Option<Value>>,
     /// SQL run on the store while a completion is in flight.
     pub during: Mutex<Option<String>>,
+    pub tax_down: std::sync::atomic::AtomicBool,
 }
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
@@ -74,6 +75,9 @@ impl PluginHost for Gateway {
     }
 
     async fn invoke_provider(&self, tenant: &TenantContext, call: ProviderCall) -> Result<Value, PluginInvokeError> {
+        if call.contract == "tax" && self.tax_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PluginInvokeError::unavailable());
+        }
         if call.provider != GATEWAY {
             return self.inner.invoke_provider(tenant, call).await;
         }
@@ -251,6 +255,7 @@ impl Shop {
             expires_at: Mutex::default(),
             modify: Mutex::default(),
             during: Mutex::default(),
+            tax_down: Default::default(),
         });
         let files = std::env::temp_dir().join(format!("ecom-hosted-{}", setup.store_id));
         let plugins = Arc::new(Plugins::new(gateway.clone()));

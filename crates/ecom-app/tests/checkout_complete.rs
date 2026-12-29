@@ -2120,8 +2120,8 @@ async fn concurrent_first_orders_of_a_store_get_distinct_numbers() {
 
 /// Orders that can interfere with one `for_cart` lookup of a completion.
 /// The `for_cart` lookup under the cart lock of an open cart's completion.
-/// Refreshing totals looks seven times and preflight once.
-const LOCKED_LOOKUP: usize = 8;
+/// Refreshing totals looks six times and preflight once.
+const LOCKED_LOOKUP: usize = 7;
 
 struct InterferingOrders {
     lookups: std::sync::atomic::AtomicUsize,

@@ -52,9 +52,19 @@ pub async fn refresh_delivery(
     ctx: &TenantContext,
     cart_id: Uuid,
 ) -> Result<(), WorkflowError> {
+    refresh(db, ports, ctx, cart_id, false).await
+}
+
+async fn refresh(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    force: bool,
+) -> Result<(), WorkflowError> {
     for _ in 0..3 {
         quote_delivery(db, ports, ctx, cart_id).await?;
-        match crate::totals::recalculate(db, ports, ctx, cart_id).await {
+        match crate::totals::recalculate_with(db, ports, ctx, cart_id, force).await {
             Err(err) if err.code == STALE => continue,
             done => return done,
         }
@@ -70,17 +80,8 @@ pub async fn refresh_totals(
     ctx: &TenantContext,
     cart_id: Uuid,
 ) -> Result<(), WorkflowError> {
-    let mut tx = db.begin(ctx).await.map_err(internal)?;
-    lock_cart(&mut tx, cart_id).await?;
-    if !editable(&tx, ports, cart_id).await? {
-        return tx.commit().await.map_err(internal);
-    }
-    // Joining a pending recalculation keeps overlapping requests from restarting each other.
-    if !crate::totals::is_stale(&tx, cart_id).await? {
-        crate::totals::mark_stale(&tx, cart_id).await?;
-    }
-    tx.commit().await.map_err(internal)?;
-    refresh_delivery(db, ports, ctx, cart_id).await
+    // The stored totals stay valid meanwhile, so a payment session can still settle against them.
+    refresh(db, ports, ctx, cart_id, true).await
 }
 
 async fn quote_delivery(

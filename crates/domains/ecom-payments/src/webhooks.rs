@@ -128,6 +128,33 @@ impl Payments {
         });
         let events: Vec<Value> = batch["events"].as_array().map(|e| e.iter().map(storable).collect()).unwrap_or_default();
 
+        for _ in 0..3 {
+            let read = self.db.begin_read(&endpoint.ctx).await.map_err(internal)?;
+            let mut owed = Vec::new();
+            for event in &events {
+                if let Some(e) = event.get("session")
+                    && matches!(case(&e["action"]).as_str(), "captured" | "authorized")
+                    && let Some(id) = find_session(&read, endpoint.method, e).await?
+                {
+                    let s = sessions::load(&read, id).await?;
+                    if s.status != "completed" && !owed.contains(&s.cart) {
+                        owed.push(s.cart);
+                    }
+                }
+            }
+            read.commit().await.map_err(internal)?;
+            for cart in owed {
+                self.settle_totals(&endpoint.ctx, ports, cart).await?;
+            }
+            match self.apply_webhook(ports, endpoint, &event_id, &events).await {
+                Err(e) if e.code == sessions::TOTALS_OWED => continue,
+                done => return done,
+            }
+        }
+        Err(unavailable())
+    }
+
+    async fn apply_webhook(&self, ports: &Ports, endpoint: &Endpoint, event_id: &str, events: &[Value]) -> Res<()> {
         let mut tx = self.db.begin(&endpoint.ctx).await.map_err(internal)?;
         let inbound = Uuid::now_v7();
         let binding = endpoint.method.to_string();
@@ -136,7 +163,7 @@ impl Payments {
             "INSERT INTO plugin_inbound_webhooks (id, store_id, store_plugin_id, webhook, binding_ref, external_event_id, \
              outcome, status, created_at, updated_at) VALUES ($2, $1, $3, $4, $5, $6, $7, 'received', now(), now()) \
              ON CONFLICT (store_id, store_plugin_id, webhook, binding_ref, external_event_id) DO NOTHING",
-            args![inbound, endpoint.plugin, WEBHOOK, binding.as_str(), event_id.as_str(), &json!({ "events": events })],
+            args![inbound, endpoint.plugin, WEBHOOK, binding.as_str(), event_id, &json!({ "events": events })],
         )
         .await?;
         if inserted == 0 {
@@ -144,7 +171,7 @@ impl Payments {
                 &tx,
                 "SELECT id FROM plugin_inbound_webhooks WHERE store_id = $1 AND store_plugin_id = $2 AND webhook = $3 \
                  AND binding_ref = $4 AND external_event_id = $5",
-                args![endpoint.plugin, WEBHOOK, binding.as_str(), event_id.as_str()],
+                args![endpoint.plugin, WEBHOOK, binding.as_str(), event_id],
             )
             .await?
             .ok_or_else(unavailable)?;
@@ -153,10 +180,10 @@ impl Payments {
             return self.finish_webhook(&endpoint.ctx, ports, earlier).await;
         }
 
-        lock_owners(&tx, endpoint.method, &events).await?;
+        lock_owners(&tx, endpoint.method, events).await?;
         let mut carts = Vec::new();
         let mut applied = false;
-        for event in &events {
+        for event in events {
             if let Some(e) = event.get("session") {
                 if let Some(paid) = session_event(&mut tx, ports, endpoint.method, e, &mut applied).await?
                     && !carts.contains(&paid)
@@ -194,6 +221,13 @@ impl Payments {
             args![payment, cart],
         )
         .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(row.is_some())
+    }
+
+    async fn unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Res<bool> {
+        let tx = self.db.begin_read(ctx).await.map_err(internal)?;
+        let row = sql::one(&tx, "SELECT id FROM payments WHERE store_id = $1 AND id = $2 AND unapplied_at IS NOT NULL", args![payment]).await?;
         tx.commit().await.map_err(internal)?;
         Ok(row.is_some())
     }
@@ -238,10 +272,18 @@ impl Payments {
                         return Err(e);
                     } else if self.on_draft(ctx, payment).await? {
                         return Err(e);
+                    } else if self.unapplied(ctx, payment).await? {
+                        status = "failed";
                     }
                 }
                 "provider_outcome_unknown" | "payment_failed" | "not_found" => {
                     tracing::warn!(code = e.code, "paid cart could not be completed");
+                    status = "failed";
+                }
+                // Completion returned the payment of a cart it refused for good.
+                code if sessions::REFUSED.contains(&code) && !self.still_on_cart(ctx, cart, payment).await?
+                    && !self.on_draft(ctx, payment).await? =>
+                {
                     status = "failed";
                 }
                 _ => return Err(e),

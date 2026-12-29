@@ -1490,6 +1490,16 @@ impl CartPort for Checkout {
         complete_as(db, ports, ctx, id, None, None, Some(payment)).await.map(|_| ())
     }
 
+    async fn settle_totals(&self, db: &Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
+        let tx = db.begin_read(ctx).await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let owed = totals::is_stale(&tx, id).await?;
+        tx.commit().await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        if owed {
+            refresh_delivery(db, ports, ctx, id).await?;
+        }
+        Ok(())
+    }
+
     async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
         let body = load_body(tx, ports, id, true).await?;
         // A paid cart keeps the delivery it was priced with when its quote went stale.
@@ -1504,6 +1514,10 @@ impl CartPort for Checkout {
             .collect();
         if requoted && body.delivery_method_id.is_none() {
             out.push(Requirement { code: "delivery_method_required".into() });
+        }
+        // A cart holding a payment cannot be recalculated.
+        if body.totals_stale && body.completed_at.is_none() && !delivery::editable(tx, ports, id).await? {
+            out.push(Requirement { code: "totals_stale".into() });
         }
         Ok(out)
     }
@@ -1792,6 +1806,10 @@ async fn complete_once(
                     "checkout requirements are unmet",
                 ));
             }
+            if locked.totals_stale {
+                let err = WorkflowError::new("cart_changed", "cart totals are owed");
+                return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+            }
             let view = ports.cart.cart(&tx, cart_id).await?;
             mark_completing(&mut tx, cart_id).await?;
             let draft = ports.order.create_from_cart(&mut tx, &view).await?;
@@ -1799,19 +1817,17 @@ async fn complete_once(
             draft
         }
     };
-    ports.payment.sync_owner(&mut tx, draft.order_id).await?;
-    if fresh && let Err(err) = totals::copy_to_draft(&mut tx, ports, cart_id, draft.order_id).await {
-        let _ = tx.rollback().await;
-        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable") {
-            // Show the shopper the total without the lost discount.
-            let mut tx = db.begin(ctx).await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-            lock_cart(&mut tx, cart_id).await?;
-            if delivery::editable(&tx, ports, cart_id).await? {
-                totals::mark_stale(&tx, cart_id).await?;
-            }
-            tx.commit().await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-            refresh_delivery(db, ports, ctx, cart_id).await?;
+    if let Err(err) = ports.payment.sync_owner(&mut tx, draft.order_id).await {
+        if fresh && matches!(err.code, "cart_changed" | "payment_failed") {
+            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
         }
+        return Err(err);
+    }
+    if fresh && let Err(err) = totals::copy_to_draft(&mut tx, ports, cart_id, draft.order_id).await {
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable" | "validation_error") {
+            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+        }
+        let _ = tx.rollback().await;
         return Err(err);
     }
     tx.commit()
@@ -1857,6 +1873,42 @@ async fn complete_once(
     }
 
     finish_order(db, ports, ctx, cart_id, draft.order_id).await
+}
+
+/// Abandon a draft the cart can never become. A session payment on the cart goes back to the shopper.
+async fn refuse_draft(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    tx: Tx,
+    cart_id: Uuid,
+    err: WorkflowError,
+) -> WorkflowError {
+    let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
+    let held = cart_payment(&tx, cart_id).await;
+    let _ = tx.rollback().await;
+    let release = async {
+        let mut tx = db.begin(ctx).await.map_err(internal)?;
+        lock_cart(&mut tx, cart_id).await?;
+        let now = cart_payment(&tx, cart_id).await?;
+        let same = held?.zip(now).is_some_and(|(a, b)| a.id == b.id);
+        if same && ports.order.for_cart(&tx, cart_id).await?.is_none() {
+            ports.payment.release_refused(&mut tx, cart_id).await?;
+        }
+        if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable")
+            && delivery::editable(&tx, ports, cart_id).await?
+        {
+            // Show the shopper the total without the lost discount.
+            totals::mark_stale(&tx, cart_id).await?;
+        }
+        tx.commit().await.map_err(internal)
+    };
+    if let Err(failed) = release.await {
+        return failed;
+    }
+    // The next read of the cart retries a recalculation that fails here.
+    let _ = refresh_delivery(db, ports, ctx, cart_id).await;
+    err
 }
 
 /// Roll back a failed draft. Returns whether the draft still existed.

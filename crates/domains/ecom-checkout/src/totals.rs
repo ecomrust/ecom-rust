@@ -451,9 +451,20 @@ async fn adjust(
 
 /// Recalculate a cart whose totals are stale. Callers hold no transaction.
 pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: Uuid) -> Result<()> {
+    recalculate_with(db, ports, ctx, cart_id, false).await
+}
+
+/// With `force`, recalculates even when the stored totals are current.
+pub(crate) async fn recalculate_with(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    force: bool,
+) -> Result<()> {
     for _ in 0..3 {
         let read = db.begin_read(ctx).await.map_err(internal)?;
-        let owed = is_stale(&read, cart_id).await?
+        let owed = (force || is_stale(&read, cart_id).await?)
             && crate::delivery::editable(&read, ports, cart_id).await?;
         read.commit().await.map_err(internal)?;
         if !owed {
@@ -462,7 +473,8 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
 
         let mut tx = db.begin(ctx).await.map_err(internal)?;
         lock_cart(&mut tx, cart_id).await?;
-        if !is_stale(&tx, cart_id).await? || !crate::delivery::editable(&tx, ports, cart_id).await?
+        if !(force || is_stale(&tx, cart_id).await?)
+            || !crate::delivery::editable(&tx, ports, cart_id).await?
         {
             return tx.commit().await.map_err(internal);
         }
@@ -489,7 +501,7 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
             tx.commit().await.map_err(internal)?;
             tx = db.begin(ctx).await.map_err(internal)?;
             lock_cart(&mut tx, cart_id).await?;
-            if !is_stale(&tx, cart_id).await?
+            if !(force || is_stale(&tx, cart_id).await?)
                 || !crate::delivery::editable(&tx, ports, cart_id).await?
             {
                 return tx.commit().await.map_err(internal);
@@ -565,7 +577,7 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
     let read = db.begin_read(ctx).await.map_err(internal)?;
     let owed = is_stale(&read, cart_id).await?;
     read.commit().await.map_err(internal)?;
-    if !owed {
+    if !owed && !force {
         return Ok(());
     }
     Err(WorkflowError::new(

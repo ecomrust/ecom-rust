@@ -893,6 +893,10 @@ impl PaymentPort for Payments {
         Payments::return_unapplied(self, ctx, payment).await
     }
 
+    async fn release_refused(&self, tx: &mut Tx, cart: Uuid) -> Result<bool, WorkflowError> {
+        sessions::release(tx, cart).await
+    }
+
     async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {
         self.finish_webhook(ctx, ports, webhook).await
     }

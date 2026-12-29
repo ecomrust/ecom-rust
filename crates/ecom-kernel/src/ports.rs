@@ -841,6 +841,11 @@ pub trait CartPort: Send + Sync {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
     }
+    /// Recalculate totals the cart owes after an edit. Callers hold no transaction.
+    async fn settle_totals(&self, db: &crate::Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (db, ports, ctx, id);
+        Ok(())
+    }
     /// Requirements other than a missing payment that would stop the cart from checking out
     /// once a payment is applied to it.
     async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
@@ -946,6 +951,12 @@ pub trait PaymentPort: Send + Sync {
     async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
         let _ = (ctx, payment);
         Err(missing("PaymentPort"))
+    }
+    /// Return the cart's session payment after completion refused the cart for good.
+    /// The caller holds the cart lock. Returns whether a payment was released.
+    async fn release_refused(&self, tx: &mut Tx, cart: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(false)
     }
     /// Complete the carts a recorded inbound webhook paid for. Safe to repeat.
     async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {

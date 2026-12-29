@@ -466,3 +466,147 @@ async fn oversized_webhooks_are_refused() {
     assert_eq!(status, 413);
     assert_eq!(shop.gateway.count("parse-webhook"), 0);
 }
+
+fn half_off() -> Value {
+    json!([{"kind": "order_discount", "calculator": {"kind": "flat_percent_item_total", "config": {"percent": "50"}}}])
+}
+
+const RETURNED: &str = "status = 'void' AND unapplied_at IS NOT NULL";
+
+#[tokio::test]
+async fn refused_paid_carts_get_their_money_back() {
+    let shop = Shop::new().await;
+    endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    let promo = shop.admin("POST", "/promotions", json!({"name": "Once", "kind": "automatic", "usage_limit": 1, "actions": half_off()})).await;
+    let (first, second, third) = (shop.cart().await, shop.cart().await, shop.cart().await);
+    let mut payments = Vec::new();
+    for cart in [&first, &second, &third] {
+        let session = shop.session(cart).await;
+        assert_eq!(session["amount"], "9.00");
+        shop.gateway.pay(&session);
+        payments.push(uuid(&shop.complete(cart, &session).await["payment"]["id"]));
+    }
+    shop.ok(&first, "POST", &format!("{}/complete", first.path()), json!({})).await;
+
+    // The webhook path returns the payment of a cart whose promotion ran out.
+    let inbound = pending_webhook(&shop, &second, payments[1]).await;
+    ports.payment.handle_webhook(&shop.ctx(), ports, inbound).await.unwrap();
+    assert_eq!(shop.count("payments", RETURNED).await, 1);
+    assert_eq!(shop.count("plugin_inbound_webhooks", "status = 'failed'").await, 1);
+
+    // So does the shopper's own completion.
+    let (status, out) = shop.call(&third, "POST", &format!("{}/complete", third.path()), json!({})).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("promotion_limit_reached")), "{out}");
+    assert_eq!(shop.count("payments", RETURNED).await, 2);
+    let shown = shop.ok(&third, "GET", &third.path(), Value::Null).await;
+    assert_eq!(shown["total"], "18.00", "{shown}");
+
+    // An expired promotion returns the payment on both paths.
+    shop.admin("PATCH", &format!("/promotions/{}", promo["id"].as_str().unwrap()), json!({"usage_limit": 10})).await;
+    let (a, b) = (shop.cart().await, shop.cart().await);
+    let mut held = Vec::new();
+    for cart in [&a, &b] {
+        let session = shop.session(cart).await;
+        shop.gateway.pay(&session);
+        held.push(uuid(&shop.complete(cart, &session).await["payment"]["id"]));
+    }
+    shop.exec("UPDATE promotions SET expires_at = starts_at WHERE store_id = $1", &[]).await;
+    let inbound = pending_webhook(&shop, &a, held[0]).await;
+    ports.payment.handle_webhook(&shop.ctx(), ports, inbound).await.unwrap();
+    let (status, out) = shop.call(&b, "POST", &format!("{}/complete", b.path()), json!({})).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("coupon_code_unavailable")), "{out}");
+    assert_eq!(shop.count("payments", RETURNED).await, 4);
+
+    // A payment that no longer covers the total is returned too.
+    let c = shop.cart().await;
+    let session = shop.session(&c).await;
+    shop.gateway.pay(&session);
+    shop.complete(&c, &session).await;
+    shop.exec("UPDATE carts SET total = total + 1 WHERE store_id = $1 AND id = $2", &[Uuid::parse_str(&c.id).unwrap()]).await;
+    let (status, out) = shop.call(&c, "POST", &format!("{}/complete", c.path()), json!({})).await;
+    assert_eq!((status, &out["error"]["code"]), (409, &json!("cart_changed")), "{out}");
+    assert_eq!(shop.count("payments", RETURNED).await, 5);
+
+    // A shopper's stale expected total keeps the payment.
+    let d = shop.cart().await;
+    let session = shop.session(&d).await;
+    shop.gateway.pay(&session);
+    shop.complete(&d, &session).await;
+    let (status, _) = shop.call(&d, "POST", &format!("{}/complete", d.path()), json!({"expected_total": "1.00"})).await;
+    assert_eq!(status, 409);
+    assert_eq!(shop.count("payments", RETURNED).await, 5);
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 1);
+}
+
+/// Change a line's quantity and commit without recalculating.
+async fn edit_quantity(shop: &Shop, cart: &hosted::Cart, quantity: i32) {
+    let shown = shop.ok(cart, "GET", &cart.path(), Value::Null).await;
+    let line = uuid(&shown["items"][0]["id"]);
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let edited = ecom_checkout::update_item(&mut tx, &shop.state.kernel.ports, Uuid::parse_str(&cart.id).unwrap(), line, quantity).await.unwrap();
+    assert!(edited.totals_stale);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn sessions_settle_only_on_finished_totals() {
+    use std::sync::atomic::Ordering;
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    shop.admin("POST", "/promotions", json!({"name": "Half", "kind": "automatic", "actions": half_off()})).await;
+
+    // Two items at half off cost what one item's provisional total shows.
+    let cart = shop.cart().await;
+    edit_quantity(&shop, &cart, 2).await;
+    let session = shop.session(&cart).await;
+    assert_eq!(session["amount"], "18.00");
+    edit_quantity(&shop, &cart, 1).await;
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "captured", &session, shop.gateway.pay(&session))).await.0, 200);
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
+    assert_eq!(shop.count("payments", RETURNED).await, 1);
+
+    // A coupon applied without recalculating is settled against the discounted total.
+    shop.admin("POST", "/promotions", json!({"name": "More", "code": "MORE", "actions": [{"kind": "order_discount", "calculator": {"kind": "flat_percent_item_total", "config": {"percent": "75"}}}]})).await;
+    let other = shop.cart().await;
+    let session = shop.session(&other).await;
+    assert_eq!(session["amount"], "9.00");
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    ecom_checkout::apply_code(&mut tx, ports, Uuid::parse_str(&other.id).unwrap(), "more").await.unwrap();
+    tx.commit().await.unwrap();
+    shop.gateway.pay(&session);
+    assert_eq!(shop.complete(&other, &session).await["status"], "canceled");
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
+
+    // While the tax provider fails, the webhook stays retryable and no payment is recorded.
+    shop.admin("POST", "/tax_rates", json!({"name": "Sales", "rate": "0.1"})).await;
+    let third = shop.cart().await;
+    let session = shop.session(&third).await;
+    assert_eq!(session["amount"], "9.90");
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    ecom_checkout::update(&mut tx, ports, Uuid::parse_str(&third.id).unwrap(), Default::default()).await.unwrap();
+    tx.commit().await.unwrap();
+    shop.gateway.tax_down.store(true, Ordering::SeqCst);
+    let body = event("evt_2", "captured", &session, shop.gateway.pay(&session));
+    assert_eq!(deliver(&shop, hook, &body).await.0, 503);
+    let (status, out) = shop.call(&third, "POST", &format!("{}/complete", third.session(&session)), json!({})).await;
+    assert_eq!(status, 503, "{out}");
+    assert_eq!(shop.count("payments", "id IS NOT NULL").await, 2);
+    assert_eq!(shop.count("plugin_inbound_webhooks", "external_event_id = 'evt_2'").await, 0);
+    shop.gateway.tax_down.store(false, Ordering::SeqCst);
+    assert_eq!(deliver(&shop, hook, &body).await.0, 200);
+    assert_eq!(shop.count("orders", "status = 'placed'").await, 1);
+
+    // No completion copies owed totals onto a draft.
+    let fourth = shop.cart().await;
+    let session = shop.session(&fourth).await;
+    shop.gateway.pay(&session);
+    let payment = uuid(&shop.complete(&fourth, &session).await["payment"]["id"]);
+    let id = Uuid::parse_str(&fourth.id).unwrap();
+    shop.exec("UPDATE carts SET totals_stale = TRUE WHERE store_id = $1 AND id = $2", &[id]).await;
+    let refused = ports.cart.complete_with_payment(&shop.state.db, ports, &shop.ctx(), id, payment).await.unwrap_err();
+    assert_eq!(refused.code, "cart_changed");
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 1);
+    assert_eq!(shop.count("payments", RETURNED).await, 3);
+}
