@@ -17,6 +17,7 @@ pub mod delivery_rates;
 pub mod delivery_zone_members;
 pub mod delivery_zones;
 pub mod discounts;
+pub mod email_deliveries;
 pub mod event_deliveries;
 pub mod fees;
 pub mod files;

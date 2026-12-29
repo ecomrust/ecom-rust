@@ -29,8 +29,7 @@ pub struct FulfillBody {
     pub items: Option<Vec<FulfillItemBody>>,
     pub tracking_number: Option<String>,
     pub carrier: Option<String>,
-    // shortcut: accepted and ignored until fulfillment emails are sent.
-    #[allow(dead_code)]
+    /// Whether the customer is emailed about the shipment. Defaults to true.
     pub notify_customer: Option<bool>,
 }
 
@@ -184,6 +183,7 @@ pub async fn fulfillments_fulfill(
         }),
         tracking_number: body.tracking_number,
         carrier: body.carrier,
+        notify_customer: body.notify_customer,
     };
     let f =
         ecom_fulfillment::fulfill(&mut tx, &state.kernel.ports, id, fulfillment_id, input).await;

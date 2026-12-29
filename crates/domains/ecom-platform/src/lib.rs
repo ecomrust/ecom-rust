@@ -1,4 +1,7 @@
-//! Database search for the first commerce slice.
+//! Database search, transactional email, and outbound webhooks.
+
+pub mod email;
+mod sql;
 
 use ecom_db::Dialect;
 use ecom_kernel::ports::dto::WorkflowError;

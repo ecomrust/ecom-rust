@@ -98,6 +98,10 @@ impl FulfillmentPort for Fulfillment {
         fulfill::write_totals(tx, order, fulfillment, totals).await
     }
 
+    async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<ecom_kernel::ports::dto::FulfillmentEmail>> {
+        fulfill::email_data(tx, id).await
+    }
+
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<FulfillmentSummary> {
         fulfill::status_summary(tx, order).await
     }

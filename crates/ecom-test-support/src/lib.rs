@@ -302,34 +302,128 @@ async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
         .await;
 }
 
-/// A real plugin host with the bundled plugins the server loads at boot.
+/// A temporary mail sink directory, removed when dropped.
+pub struct MailSink(std::path::PathBuf);
+
+impl MailSink {
+    pub fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7())))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// The messages written so far, oldest first.
+    pub fn messages(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.0) else { return Vec::new() };
+        let mut paths: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+        paths.sort();
+        paths.iter().map(|p| std::fs::read_to_string(p).expect("mail")).collect()
+    }
+}
+
+impl Default for MailSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MailSink {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A host that removes its own mail sink when the last handle drops.
 #[cfg(feature = "plugin-host")]
-pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
+struct FixtureHost {
+    host: ecom_plugin_host::Host,
+    _sink: Option<MailSink>,
+}
+
+#[cfg(feature = "plugin-host")]
+#[async_trait::async_trait]
+impl ecom_kernel::PluginHost for FixtureHost {
+    fn snapshot(&self) -> ecom_kernel::PluginSnapshot {
+        self.host.snapshot()
+    }
+
+    async fn invoke_provider(
+        &self,
+        tenant: &ecom_kernel::TenantContext,
+        call: ecom_kernel::ProviderCall,
+    ) -> Result<serde_json::Value, ecom_kernel::PluginInvokeError> {
+        self.host.invoke_provider(tenant, call).await
+    }
+
+    async fn provider_info(&self, contract: &str, provider: &str) -> Option<ecom_kernel::ProviderInfo> {
+        self.host.provider_info(contract, provider).await
+    }
+
+    async fn providers(&self, contract: &str) -> Vec<ecom_kernel::ProviderInfo> {
+        self.host.providers(contract).await
+    }
+
+    fn attach_core_services(&self, services: std::sync::Arc<dyn ecom_kernel::CoreServices>) {
+        self.host.attach_core_services(services)
+    }
+
+    async fn invoke_payment_provider(
+        &self,
+        provider: &str,
+        operation: &str,
+        input: &str,
+    ) -> Result<String, ecom_kernel::PluginInvokeError> {
+        self.host.invoke_payment_provider(provider, operation, input).await
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+async fn fixture_host(
+    db: &ecom_kernel::Db,
+    sink: Option<&std::path::Path>,
+    stripe: Option<&stripe_mock::StripeMock>,
+) -> std::sync::Arc<ecom_kernel::Plugins> {
     let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
+    let own = sink.is_none().then(MailSink::new);
+    let dir = sink.or(own.as_ref().map(MailSink::path)).map(Into::into);
     host.configure(ecom_plugin_host::HostConfig {
         development: true,
-        mail_sink_dir: Some(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7()))),
+        dev_http_overrides: stripe
+            .map(|mock| ("api.stripe.com".into(), mock.url()))
+            .into_iter()
+            .collect(),
+        mail_sink_dir: dir,
         ..Default::default()
     });
     host.ensure_default_bundled()
         .await
         .expect("install bundled plugins");
+    if stripe.is_some() {
+        host.install("bundled:ecom.stripe").await.expect("install stripe");
+    }
     host.reload_installed().await.expect("reload plugins");
-    std::sync::Arc::new(host.plugins())
+    std::sync::Arc::new(ecom_kernel::Plugins::new(std::sync::Arc::new(FixtureHost { host, _sink: own })))
+}
+
+/// A real plugin host with the bundled plugins the server loads at boot.
+#[cfg(feature = "plugin-host")]
+pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
+    fixture_host(db, None, None).await
+}
+
+/// [`fixture_plugins`] writing its mail into the caller's `sink` directory.
+#[cfg(feature = "plugin-host")]
+pub async fn fixture_plugins_with_mail(
+    db: &ecom_kernel::Db,
+    sink: &std::path::Path,
+) -> std::sync::Arc<ecom_kernel::Plugins> {
+    fixture_host(db, Some(sink), None).await
 }
 
 /// A real plugin host with the bundled Stripe plugin installed and its API sent to `mock`.
 #[cfg(feature = "plugin-host")]
 pub async fn stripe_plugins(db: &ecom_kernel::Db, mock: &stripe_mock::StripeMock) -> std::sync::Arc<ecom_kernel::Plugins> {
-    let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
-    host.configure(ecom_plugin_host::HostConfig {
-        development: true,
-        dev_http_overrides: [("api.stripe.com".into(), mock.url())].into(),
-        mail_sink_dir: Some(std::env::temp_dir().join(format!("ecom-test-mail-{}", Uuid::now_v7()))),
-        ..Default::default()
-    });
-    host.ensure_default_bundled().await.expect("install bundled plugins");
-    host.install("bundled:ecom.stripe").await.expect("install stripe");
-    host.reload_installed().await.expect("reload plugins");
-    std::sync::Arc::new(host.plugins())
+    fixture_host(db, None, Some(mock)).await
 }

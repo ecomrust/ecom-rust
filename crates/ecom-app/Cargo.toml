@@ -21,6 +21,7 @@ ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-jobs = { path = "../ecom-jobs" }
 ecom-kernel = { path = "../ecom-kernel" }
 ecom-payments = { path = "../domains/ecom-payments" }
+ecom-platform = { path = "../domains/ecom-platform" }
 ecom-plugin-host = { path = "../ecom-plugin-host" }
 ecom-stores = { path = "../domains/ecom-stores" }
 figment = { workspace = true }

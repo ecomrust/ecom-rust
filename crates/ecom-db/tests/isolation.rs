@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 69] = [
+const TENANT_TABLES: [&str; 70] = [
     "channels",
     "markets",
     "outbox_events",
@@ -73,6 +73,7 @@ const TENANT_TABLES: [&str; 69] = [
     "customer_sessions",
     "number_sequences",
     "event_deliveries",
+    "email_deliveries",
 ];
 
 fn require_postgres_isolation() {
@@ -479,6 +480,10 @@ async fn seed_commerce_rows(
              VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 'payments',  'evt_1', '{{}}', now(), now())"
         ),
         format!(
+            "INSERT INTO email_deliveries (id, store_id, key, dedupe_key, locale, provider, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, 'order.confirm', 'd1', 'en', 'ecom.email:smtp', now(), now())"
+        ),
+        format!(
             "INSERT INTO customer_credentials (id, store_id, customer_id, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, now(), now())",
             Uuid::now_v7()
@@ -603,7 +608,7 @@ async fn cross_store_raw_sql_returns_zero() {
 async fn force_rls_on_products_and_payments() {
     require_postgres_isolation();
     let db = TestDb::new().await;
-    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks"] {
+    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "email_deliveries"] {
         let row = db
             .db()
             .conn()
@@ -686,7 +691,7 @@ async fn orders_and_payments_stay_in_store() {
     .await
     .expect("set store A");
 
-    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks"] {
+    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "email_deliveries"] {
         let foreign = count_sql(
             &txn,
             &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),

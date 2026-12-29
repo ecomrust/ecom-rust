@@ -258,6 +258,9 @@ pub struct MailConfig {
     /// Where development mail is written when `smtp` is unset. Defaults to `var/mail`.
     #[serde(default)]
     pub sink_dir: Option<String>,
+    /// The sender address for stores without one of their own.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -308,6 +311,14 @@ pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfi
         return Err(figment::Error::from(
             "invalid configuration at plugins.dev_http_overrides: expected host to http(s) URL",
         ));
+    }
+    if let Some(from) = &config.mail.from {
+        let from = from.trim();
+        let valid = from.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            && !from.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','));
+        if !valid {
+            return Err(figment::Error::from("invalid configuration at mail.from: expected an email address"));
+        }
     }
     let smtp = match &config.mail.smtp {
         Some(smtp) => {

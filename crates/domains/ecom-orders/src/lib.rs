@@ -629,7 +629,39 @@ async fn cancel(
     ports.fulfillment.cancel_for_order(tx, order_id).await?;
     ports.order.refresh_status(tx, ports, order_id).await?;
     refresh_payment_status(tx, order_id).await?;
-    load_order(tx, order_id).await
+    let body = load_order(tx, order_id).await?;
+    emit_order(tx, ecom_kernel::ports::ORDER_CANCELED, &body).await?;
+    Ok(body)
+}
+
+/// A money amount at its currency's number of decimals.
+fn priced(raw: &str, currency: &str) -> Result<String, WorkflowError> {
+    let currency = ecom_types::CurrencyCode::parse(currency).map_err(|e| parse_err(e.to_string()))?;
+    let mut value = Decimal::from_str(raw).map_err(|e| parse_err(e.to_string()))?;
+    value.rescale(currency.exponent());
+    Ok(value.to_string())
+}
+
+async fn emit_order(tx: &mut Tx, name: &str, order: &OrderBody) -> Result<(), WorkflowError> {
+    let mut payload = serde_json::json!({
+        "order_id": order.id,
+        "number": order.number,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "currency": order.currency,
+        "total": priced(&order.total, &order.currency)?,
+        "notify_customer": true,
+    });
+    if name == ecom_kernel::ports::ORDER_PLACED {
+        let mut products: Vec<Uuid> = order_lines(tx, order.id).await?.into_iter().map(|l| l.product_id).collect();
+        products.sort();
+        products.dedup();
+        payload["product_ids"] = serde_json::json!(products);
+    }
+    tx.emit(name, &payload.to_string())
+        .await
+        .map_err(|e| parse_err(e.to_string()))?;
+    Ok(())
 }
 
 async fn ecom_payments_in_flight(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
@@ -962,7 +994,36 @@ impl OrderPort for Orders {
             .await
             .map_err(db_err)?;
         refresh_payment_status(tx, id).await?;
+        let body = load_order(tx, id).await?;
+        emit_order(tx, ecom_kernel::ports::ORDER_PLACED, &body).await?;
         Ok(PlacedOrders { order_id: id })
+    }
+
+    async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<ecom_kernel::ports::dto::OrderEmail>, WorkflowError> {
+        let Some(body) = read_orders(tx, Some(id), false).await?.pop() else {
+            return Ok(None);
+        };
+        let dialect = tx.dialect();
+        let sql = "SELECT customer_id, locale FROM orders WHERE store_id = $1 AND id = $2";
+        let row = tx
+            .conn()
+            .query_one_raw(ids_statement(dialect, sql, &[tx.store_id(), id]))
+            .await
+            .map_err(db_err)?
+            .ok_or_else(missing)?;
+        Ok(Some(ecom_kernel::ports::dto::OrderEmail {
+            customer_id: opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?,
+            locale: row.try_get("", "locale").map_err(db_err)?,
+            lines: order_lines(tx, id).await?,
+            number: body.number,
+            email: body.email,
+            currency: body.currency,
+            item_total: body.item_total,
+            delivery_total: body.delivery_total,
+            discount_total: body.discount_total,
+            additional_tax_total: body.additional_tax_total,
+            total: body.total,
+        }))
     }
 
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {

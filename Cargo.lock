@@ -1588,6 +1588,7 @@ dependencies = [
  "ecom-kernel",
  "ecom-orders",
  "ecom-payments",
+ "ecom-platform",
  "ecom-plugin-host",
  "ecom-pricing",
  "ecom-stores",
@@ -1823,11 +1824,24 @@ name = "ecom-platform"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "ecom-api",
+ "ecom-app",
  "ecom-db",
+ "ecom-identity",
+ "ecom-jobs",
  "ecom-kernel",
+ "ecom-plugin-host",
+ "ecom-test-support",
  "ecom-types",
+ "http-body-util",
+ "minijinja",
+ "rust_decimal",
  "sea-orm",
  "serde_json",
+ "tokio",
+ "tower",
  "uuid",
 ]
 
@@ -1899,6 +1913,7 @@ dependencies = [
 name = "ecom-test-support"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "ecom-db",
  "ecom-identity",
@@ -3341,6 +3356,15 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "mio"

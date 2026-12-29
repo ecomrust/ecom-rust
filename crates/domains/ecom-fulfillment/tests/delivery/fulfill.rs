@@ -633,6 +633,7 @@ async fn fulfill_repeat_ignores_zero_quantities() {
         items: Some(vec![(p.line, 2), (second, 0)]),
         tracking_number: Some("abc".into()),
         carrier: Some("UPS".into()),
+        notify_customer: None,
     };
     let first = o.fulfill(p.order, id, input.clone()).await.unwrap();
     assert_eq!(first.items.len(), 1);
@@ -667,11 +668,12 @@ async fn fulfill_repeat_refuses_a_different_shipment() {
             tracking_number: Some("two".into()),
             ..input.clone()
         },
-        units(p.line, 1),
+        units(p.line, 2),
     ] {
         let err = o.fulfill(p.order, id, other).await.unwrap_err();
         assert_eq!(err.code, "cannot_fulfill");
     }
+    assert_eq!(o.fulfill(p.order, id, units(p.line, 1)).await.unwrap(), first);
     assert_eq!(o.fulfill(p.order, id, input).await.unwrap(), first);
     assert_eq!(o.stock(p.variant).await, (2, 2));
 }

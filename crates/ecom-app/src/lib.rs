@@ -81,6 +81,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
+        if let Some(from) = &config.mail.from {
+            kernel.ports.email.use_sender(from);
+        }
         let _ = kernel.plugins.snapshot();
         kernel_for_jobs = Some(kernel.clone());
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
@@ -220,6 +223,27 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
+    use ecom_kernel::ports::{FULFILLMENT_FULFILLED, ORDER_CANCELED, ORDER_PLACED, RETURN_REFUND_COMPLETED};
+    for (subscriber, events) in [
+        ("orders.send_email", [ORDER_PLACED, ORDER_CANCELED]),
+        ("email.dispatch", [FULFILLMENT_FULFILLED, RETURN_REFUND_COMPLETED]),
+    ] {
+        let email = kernel.ports.email.clone();
+        jobs.subscribe(subscriber, &events, move |ctx| {
+            let email = email.clone();
+            async move {
+                let request = ecom_platform::email::for_event(ctx.id, &ctx.name, &ctx.payload)
+                    .map_err(|err| ecom_jobs::JobError::fatal(err.message))?;
+                if let Some(request) = request {
+                    email
+                        .send(ctx.tenant()?, request)
+                        .await
+                        .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+                }
+                Ok(())
+            }
+        });
+    }
     jobs
 }
 
