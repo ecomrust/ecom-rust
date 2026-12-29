@@ -622,9 +622,15 @@ async fn payment_in_flight(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowErro
     exists(tx, sql).await
 }
 
+/// Whether the draft's payment has been claimed by or taken through the provider.
+async fn payment_started(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    // In flight first, so a payment settling between the reads is still seen.
+    Ok(payment_in_flight(tx, order_id).await? || payment_succeeded(tx, order_id).await?)
+}
+
 /// Whether another complete may still be running this draft.
 async fn draft_is_live(tx: &Tx, cart_id: Uuid, order_id: Uuid) -> Result<bool, WorkflowError> {
-    if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
+    if payment_started(tx, order_id).await? {
         return Ok(true);
     }
     Ok(claim_is_fresh(tx, cart_id).await? && !payment_failed(tx, order_id).await?)
@@ -1288,10 +1294,10 @@ async fn has_checkout_payment(tx: &Tx, cart_id: Uuid) -> Result<bool, WorkflowEr
 async fn has_payment_method(tx: &Tx) -> Result<bool, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id FROM payment_methods WHERE store_id = $1::uuid AND active AND deleted_at IS NULL LIMIT 1"
+            "SELECT id FROM payment_methods WHERE store_id = $1::uuid AND active AND storefront_visible AND deleted_at IS NULL LIMIT 1"
         }
         Dialect::Sqlite => {
-            "SELECT id FROM payment_methods WHERE store_id = ? AND active = 1 AND deleted_at IS NULL LIMIT 1"
+            "SELECT id FROM payment_methods WHERE store_id = ? AND active = 1 AND storefront_visible = 1 AND deleted_at IS NULL LIMIT 1"
         }
     };
     let row = tx
@@ -1487,9 +1493,9 @@ pub async fn complete(
     }
     let mut requirements = body.requirements;
     if requirements.iter().any(|row| row.code == "not_orderable") {
-        // A draft that another complete is still finishing keeps its orderability decision.
+        // Once a payment has started, the draft keeps its orderability decision.
         if let Some(draft) = ports.order.for_cart(&tx, cart_id).await? {
-            if draft_is_live(&tx, cart_id, draft.order_id).await? {
+            if payment_started(&tx, draft.order_id).await? {
                 requirements.retain(|row| row.code != "not_orderable");
             }
         }
@@ -1551,7 +1557,31 @@ pub async fn complete(
         }
     }
     let draft = match live {
-        Some(existing) => existing,
+        Some(existing) => {
+            // Resuming a draft whose payment never started would take that payment now.
+            if tx.dialect() == Dialect::Postgres {
+                tx.conn()
+                    .query_all_raw(stmt(
+                        &tx,
+                        "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid FOR UPDATE",
+                        "",
+                        existing.order_id,
+                    ))
+                    .await
+                    .map_err(db_err)?;
+            }
+            if !payment_started(&tx, existing.order_id).await? {
+                let locked = load_body(&tx, ports, cart_id, true).await?;
+                if locked.requirements.iter().any(|row| row.code == "not_orderable") {
+                    let _ = tx.rollback().await;
+                    return Err(WorkflowError::new(
+                        "checkout_incomplete",
+                        "checkout requirements are unmet",
+                    ));
+                }
+            }
+            existing
+        }
         None => {
             // An overlapping complete may have already failed this payment since preflight.
             if let Some(seen) = &seen {

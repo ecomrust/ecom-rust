@@ -418,6 +418,8 @@ async fn cart_payments_accept_only_listed_methods() {
     for set in ["storefront_visible = FALSE", "storefront_visible = TRUE, active = FALSE"] {
         shop.exec(&format!("UPDATE payment_methods SET {set} WHERE store_id = ?1")).await;
         assert_eq!(shop.on(&cart, "GET", "/payment_methods", None).await.1["data"], json!([]));
+        let read = shop.on(&cart, "GET", "", None).await.1;
+        assert!(read["requirements"].as_array().unwrap().iter().any(|r| r["code"] == "payment_method_unavailable"), "{read}");
         for body in [json!({"payment_method_id": method}), json!({})] {
             let (status, out) = shop.on(&cart, "POST", "/payments", Some(body)).await;
             assert_eq!(status, 422, "{set}: {out}");

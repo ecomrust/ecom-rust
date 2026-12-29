@@ -2457,3 +2457,47 @@ async fn overlapping_complete_ignores_an_archive_during_payment() {
     assert_eq!(resumed["order"]["id"], placed["order"]["id"]);
     assert_eq!(resumed["order"]["status"], "placed");
 }
+
+#[tokio::test]
+async fn unpaid_fresh_draft_does_not_charge_an_archived_product() {
+    let (shop, provider) = fake_shop("leftover@example.com", "Leftover").await;
+    let variant = live_variant(&shop, "Leftover Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let cart = Uuid::parse_str(&cart_id).unwrap();
+    let mut tx = begin(&shop).await;
+    ecom_orders::create_from_cart(&mut tx, cart).await.unwrap();
+    tx.commit().await.unwrap();
+    let claimed = update_payments(
+        &shop,
+        "UPDATE carts SET completing_at = now() WHERE store_id = $1::uuid",
+        "UPDATE carts SET completing_at = datetime('now') WHERE store_id = ?",
+    )
+    .await;
+    assert_eq!(claimed, 1);
+    assert_eq!(count(&shop, "payments", "order_id IS NOT NULL AND status = 'checkout'").await, 1);
+
+    // Archived between preflight and the cart lock.
+    let ports = interfering(
+        &shop,
+        InterferingOrders { lookups: Default::default(), at: 1, interfere: Interference::Archive, looked_up: None },
+    );
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let err = ecom_checkout::complete(&shop.kernel_db, &ports, &ctx, cart, Some(&token), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "checkout_incomplete");
+
+    update_payments(
+        &shop,
+        "UPDATE products SET status = 'archived' WHERE store_id = $1::uuid",
+        "UPDATE products SET status = 'archived' WHERE store_id = ?",
+    )
+    .await;
+    let (status, refused) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "checkout_incomplete");
+    assert_eq!(refused["error"]["details"]["requirements"][0]["code"], "not_orderable");
+    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(count(&shop, "payments", "status = 'checkout'").await, 1);
+}
