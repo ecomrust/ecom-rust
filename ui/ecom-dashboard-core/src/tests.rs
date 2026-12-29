@@ -217,6 +217,92 @@ fn uploads_and_me_use_the_contract_headers() {
 }
 
 #[test]
+fn private_upload_query() {
+    let (fake, client) = signed_in();
+    let store = client.store("s1");
+    fake.reply("POST /files", 201, json!({ "id": "f1" }));
+    fake.reply("POST /files", 201, json!({ "id": "f2" }));
+    fake.reply("POST /files?visibility=private", 201, json!({ "id": "f3" }));
+    fake.reply("POST /imports/upload", 201, json!({ "file_id": "f4" }));
+
+    block_on(store.upload::<Value>("a.png", "image/png", b"x")).unwrap();
+    block_on(store.upload_with_visibility::<Value>(Visibility::Public, "a.png", "image/png", b"x"))
+        .unwrap();
+    assert_eq!(fake.calls("/files").len(), 2);
+
+    let private = block_on(store.upload_with_visibility::<Value>(
+        Visibility::Private,
+        "a.pdf",
+        "application/pdf",
+        b"pdf",
+    ))
+    .unwrap();
+    assert_eq!(private["id"], "f3");
+    let sent = &fake.calls("/files?visibility=private")[0];
+    assert!(sent.header("Idempotency-Key").is_none());
+    assert_eq!(sent.header("X-Ecom-Store-Id"), Some("s1"));
+
+    block_on(store.upload_to::<Value>("/imports/upload", "a.csv", "text/csv", b"sku")).unwrap();
+    let csv = &fake.calls("/imports/upload")[0];
+    assert!(csv.header("Idempotency-Key").is_some());
+    let body = String::from_utf8(csv.body.clone().unwrap()).unwrap();
+    assert!(body.contains("name=\"file\"; filename=\"a.csv\""));
+    assert!(body.contains("Content-Type: text/csv\r\n\r\nsku"));
+
+    for bad in ["imports/upload", "/auth/login"] {
+        let err = block_on(store.upload_to::<Value>(bad, "a.csv", "text/csv", b"x")).unwrap_err();
+        assert_eq!(err.code(), "decode_error");
+    }
+}
+
+#[test]
+fn download_reads_json_url() {
+    let (fake, client) = signed_in();
+    let store = client.store("s1");
+    let path = "/exports/e1";
+    let key = "GET /exports/e1";
+    fake.error(key, 401, "token_expired");
+    fake.reply("POST /auth/refresh", 200, auth("t2"));
+    fake.reply(
+        key,
+        200,
+        json!({ "url": "/files/private/tok", "expires_at": "2026-12-29T10:05:00Z" }),
+    );
+    assert_eq!(
+        block_on(store.download(path)).unwrap(),
+        Download {
+            url: "/files/private/tok".into(),
+            expires_at: "2026-12-29T10:05:00Z".into(),
+        }
+    );
+    assert_eq!(
+        fake.calls(path)[1].header("Authorization"),
+        Some("Bearer t2")
+    );
+    assert!(fake.calls("/files/private/tok").is_empty());
+
+    fake.push(
+        key,
+        Ok(Response {
+            status: 200,
+            body: b"sku,name\nA1,Mug\n".to_vec(),
+        }),
+    );
+    assert_eq!(
+        block_on(store.download(path)).unwrap_err().code(),
+        "decode_error"
+    );
+    for url in ["javascript:alert(1)", "//evil.test/x", "/\\evil.test", ""] {
+        fake.reply(key, 200, json!({ "url": url, "expires_at": "t" }));
+        assert_eq!(
+            block_on(store.download(path)).unwrap_err().code(),
+            "decode_error",
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn logout_clears_the_token_even_when_the_server_fails() {
     let (fake, client) = signed_in();
     fake.error("POST /auth/logout", 500, "internal_error");
