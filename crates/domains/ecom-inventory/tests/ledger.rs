@@ -1503,3 +1503,117 @@ async fn recount_and_release_settle_once() {
         .count();
     assert_eq!(released, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expire_reservations_once() {
+    let shop = Shop::new().await;
+    let store = shop.store();
+    shop.sql(&format!(
+        "UPDATE stores SET settings = '{{\"reservation_hold_minutes\": 90}}' WHERE id = {store}"
+    ))
+    .await;
+    let variant = shop.variant(Some(20)).await;
+    let level = shop.level(variant).await.id;
+
+    let placed = shop.cart(&[variant]).await;
+    shop.reserve(placed, &[line(variant, 2)]).await;
+    let order = shop.order(placed, &[variant]).await;
+    shop.allocate(order, &[line(variant, 2)]).await;
+    // An allocation recorded before the ledger existed.
+    let legacy = shop.order(shop.cart(&[variant]).await, &[variant]).await;
+    shop.sql(&format!(
+        "INSERT INTO stock_reservations (id, store_id, stock_level_id, line_item_id, order_id, quantity, \
+         expires_at, created_at, updated_at) SELECT {}, store_id, {}, id, order_id, 1, {n}, {n}, {n} \
+         FROM line_items WHERE store_id = {store} AND order_id = {}",
+        id(Uuid::now_v7()),
+        id(level),
+        id(legacy),
+        n = now()
+    ))
+    .await;
+    shop.sql(&format!(
+        "UPDATE stock_levels SET allocated_count = allocated_count + 1 WHERE store_id = {store}"
+    ))
+    .await;
+
+    let stale = shop.cart(&[variant]).await;
+    shop.reserve(stale, &[line(variant, 3)]).await;
+    let fresh = shop.cart(&[variant]).await;
+    shop.reserve(fresh, &[line(variant, 4)]).await;
+    let (later, past) = match test_dialect() {
+        Dialect::Postgres => (
+            "now() + interval '80 minutes'",
+            "now() - interval '1 minute'",
+        ),
+        Dialect::Sqlite => (
+            "datetime('now', '+80 minutes')",
+            "datetime('now', '-1 minute')",
+        ),
+    };
+    let long = format!(
+        "stock_reservations WHERE store_id = {store} AND cart_id IS NOT NULL AND expires_at > {later}"
+    );
+    assert_eq!(
+        shop.count(&long).await,
+        2,
+        "holds last the store's hold minutes"
+    );
+    shop.sql(&format!(
+        "UPDATE stock_reservations SET expires_at = {past} WHERE store_id = {store} \
+         AND (order_id IS NOT NULL OR cart_id = {})",
+        id(stale)
+    ))
+    .await;
+
+    let mut jobs = ecom_jobs::Jobs::new(shop.db.clone());
+    jobs.handle(ecom_inventory::EXPIRE_RESERVATIONS, |ctx| async move {
+        ecom_inventory::expire_reservations(&ctx.db, ctx.tenant()?)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))
+    });
+    assert_eq!(jobs.run_once().await.unwrap(), 2);
+    let holds = format!("stock_reservations WHERE store_id = {store} AND cart_id IS NOT NULL");
+    let allocations =
+        format!("stock_reservations WHERE store_id = {store} AND order_id IS NOT NULL");
+    assert_eq!(shop.count(&holds).await, 1);
+    assert_eq!(
+        shop.count(&format!("{holds} AND cart_id = {}", id(fresh)))
+            .await,
+        1
+    );
+    assert_eq!(shop.count(&allocations).await, 2);
+    let after = shop.level(variant).await;
+    assert_eq!((after.reserved_count, after.allocated_count), (4, 3));
+    let moves = shop.moves(level).await;
+    assert_eq!(moves.last().unwrap(), &("unreserved".to_string(), 3));
+
+    shop.db
+        .pool()
+        .conn()
+        .execute_unprepared(&format!(
+            "UPDATE job_schedules SET next_run_at = {} WHERE name = '{}'",
+            now(),
+            ecom_inventory::EXPIRE_RESERVATIONS
+        ))
+        .await
+        .unwrap();
+    assert_eq!(jobs.run_once().await.unwrap(), 2);
+    assert_eq!(shop.moves(level).await, moves);
+    assert_eq!(shop.level(variant).await.reserved_count, 4);
+
+    shop.sql(&format!(
+        "UPDATE stock_reservations SET expires_at = {past} WHERE store_id = {store}"
+    ))
+    .await;
+    let (a, b) = tokio::join!(
+        ecom_inventory::expire_reservations(&shop.db, &shop.ctx),
+        ecom_inventory::expire_reservations(&shop.db, &shop.ctx)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(shop.count(&holds).await, 0);
+    assert_eq!(shop.count(&allocations).await, 2);
+    let after = shop.level(variant).await;
+    assert_eq!((after.reserved_count, after.allocated_count), (0, 3));
+    assert_eq!(shop.moves(level).await.len(), moves.len() + 1);
+}

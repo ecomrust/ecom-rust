@@ -120,6 +120,11 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         ecom_jobs::prune_outbox(ctx.db.pool(), retention).await?;
         Ok(())
     });
+    jobs.handle(ecom_inventory::EXPIRE_RESERVATIONS, |ctx| async move {
+        ecom_inventory::expire_reservations(&ctx.db, ctx.tenant()?)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))
+    });
     jobs
 }
 
