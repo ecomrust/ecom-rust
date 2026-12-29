@@ -263,3 +263,117 @@ async fn admin_payments_show_needs_review() {
     shop.exec("UPDATE payments SET needs_review = TRUE WHERE store_id = $1 AND id = $2", &[payment]).await;
     assert_eq!(shop.get(&path).await["data"][0]["needs_review"], true);
 }
+
+mod hosted;
+
+fn stripe_input() -> Value {
+    use ecom_test_support::stripe_mock::{SECRET_KEY, WEBHOOK_SECRET};
+    json!({"provider": "ecom.stripe:checkout", "name": " Card ", "description": "Pay by card", "active": true,
+           "secrets": {"secret_key": SECRET_KEY, "webhook_secret": WEBHOOK_SECRET}})
+}
+
+#[tokio::test]
+async fn payment_method_secrets_masked() {
+    use ecom_test_support::stripe_mock::{SECRET_KEY, StripeMock, WEBHOOK_SECRET};
+    let mock = StripeMock::start().await;
+    let shop = hosted::Shop::with_stripe(&mock).await;
+    let (status, created) = shop.staff_call("POST", "/payment_methods", stripe_input()).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["name"], "Card");
+    assert_eq!(created["provider"], "ecom.stripe:checkout");
+    assert!(created["webhook_url"].as_str().unwrap().contains("/api/v1/webhooks/"));
+    let id = created["id"].as_str().unwrap().to_string();
+    let path = format!("/payment_methods/{id}");
+    let shown = shop.admin("GET", &path, Value::Null).await;
+    let listed = shop.admin("GET", "/payment_methods", Value::Null).await;
+    for body in [&created, &shown, &listed] {
+        let text = body.to_string();
+        assert!(!text.contains(SECRET_KEY) && !text.contains(WEBHOOK_SECRET), "{text}");
+    }
+    assert_eq!(shown["secrets"]["secret_key"], "••••mock");
+    assert_eq!(shown["webhook_url"], created["webhook_url"]);
+
+    let provider = ecom_kernel::ports::dto::ProviderRef { plugin_id: "ecom.stripe".into(), provider: "checkout".into() };
+    let bindings = &shop.state.kernel.ports.provider_binding;
+    let stored = |key: &'static str| {
+        let (provider, id, ctx) = (provider.clone(), id.clone(), shop.ctx());
+        async move { bindings.binding_secret(&ctx, &provider, Some(&id), key).await.unwrap().unwrap() }
+    };
+    assert_eq!(stored("secret_key").await, SECRET_KEY);
+
+    let edited = shop.admin("PATCH", &path, json!({"name": "Cards", "description": null, "secrets": {"secret_key": "  ", "webhook_secret": shown["secrets"]["webhook_secret"]}})).await;
+    assert_eq!((&edited["name"], &edited["description"]), (&json!("Cards"), &Value::Null));
+    assert_eq!(stored("secret_key").await, SECRET_KEY);
+    assert_eq!(stored("webhook_secret").await, WEBHOOK_SECRET);
+    shop.admin("PATCH", &path, json!({"secrets": {"webhook_secret": " whsec_rotated_value "}})).await;
+    assert_eq!(stored("webhook_secret").await, "whsec_rotated_value");
+
+    for bad in [json!({"provider": "ecom.payments:offline"}), json!({"secrets": {"other": "x"}}), json!({"name": " "})] {
+        assert_eq!(shop.staff_call("PATCH", &path, bad.clone()).await.0, 422, "{bad}");
+    }
+    let mut missing = stripe_input();
+    missing["secrets"] = json!({"secret_key": SECRET_KEY});
+    assert_eq!(shop.staff_call("POST", "/payment_methods", missing).await.0, 422);
+    let (status, out) = shop.staff_call("POST", "/payment_methods", json!({"provider": "nope:none", "name": "X"})).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("unknown_provider")));
+
+    let offline = shop.admin("POST", "/payment_methods", json!({"provider": "ecom.payments:offline", "name": "Cash", "active": false})).await;
+    assert_eq!((&offline["active"], &offline["webhook_url"]), (&json!(false), &Value::Null));
+    let offline_path = format!("/payment_methods/{}", offline["id"].as_str().unwrap());
+    assert_eq!(shop.staff_call("DELETE", &offline_path, Value::Null).await.0, 204);
+    assert_eq!(shop.staff_call("GET", &offline_path, Value::Null).await.0, 404);
+}
+
+#[tokio::test]
+async fn hosted_method_listed() {
+    let mock = ecom_test_support::stripe_mock::StripeMock::start().await;
+    let shop = hosted::Shop::with_stripe(&mock).await;
+    let created = shop.admin("POST", "/payment_methods", stripe_input()).await;
+    let cart = shop.cart().await;
+    let methods = shop.ok(&cart, "GET", &format!("{}/payment_methods", cart.path()), Value::Null).await;
+    let found = methods["data"].as_array().unwrap().iter().find(|m| m["id"] == created["id"]).expect("hosted method");
+    assert_eq!((&found["session_required"], &found["storefront_adapter"]), (&json!(true), &json!("redirect")));
+    assert!(found.get("secrets").is_none());
+
+    let input = json!({"payment_method_id": created["id"], "return_url": hosted::RETURN_URL});
+    let session = shop.ok(&cart, "POST", &cart.sessions(), input).await;
+    let path = format!("/payment_methods/{}", created["id"].as_str().unwrap());
+    let (status, out) = shop.staff_call("DELETE", &path, Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("payment_method_in_use")));
+
+    mock.press(session["client_data"]["redirect_url"].as_str().unwrap(), "pay").await;
+    assert_eq!(shop.complete(&cart, &session).await["status"], "completed");
+    assert_eq!(shop.staff_call("DELETE", &path, Value::Null).await.0, 204);
+    // Secrets stay for later refunds.
+    assert_eq!(shop.count("store_plugin_secrets", "id IS NOT NULL").await, 2);
+    let methods = shop.ok(&cart, "GET", &format!("{}/payment_methods", cart.path()), Value::Null).await;
+    assert!(methods["data"].as_array().unwrap().iter().all(|m| m["id"] != created["id"]));
+}
+
+#[tokio::test]
+async fn payment_methods_need_settings_access_and_refuse_open_payments() {
+    let shop = shop().await;
+    let (order, _) = shop.order("pending", "USD").await;
+    let listed = shop.get("/payment_methods").await;
+    let path = format!("/payment_methods/{}", listed["data"][0]["id"].as_str().unwrap());
+    let (status, out) = shop.call("DELETE", &path, Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("payment_method_in_use")));
+
+    let reader = shop.key(&["read_settings"]).await;
+    assert_eq!(shop.send(&reader, "GET", "/payment_methods", None, Value::Null).await.0, 200);
+    assert_eq!(shop.send(&reader, "PATCH", &path, None, json!({"active": false})).await.0, 403);
+    let other = shop.key(&["read_payments"]).await;
+    assert_eq!(shop.send(&other, "GET", "/payment_methods", None, Value::Null).await.0, 403);
+
+    let body = json!({"provider": "offline", "name": "Wire"});
+    let first = shop.send(&shop.token, "POST", "/payment_methods", Some("wire"), body.clone()).await;
+    let again = shop.send(&shop.token, "POST", "/payment_methods", Some("wire"), body).await;
+    assert_eq!((first.0, &first.1["provider"]), (201, &json!("ecom.payments:offline")));
+    assert_eq!(first, again);
+
+    shop.exec("UPDATE payments SET status = 'completed' WHERE store_id = $1 AND order_id = $2", &[order]).await;
+    let (a, b) = tokio::join!(shop.call("DELETE", &path, Value::Null), shop.call("DELETE", &path, Value::Null));
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [204, 404]);
+}

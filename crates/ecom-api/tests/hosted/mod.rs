@@ -228,6 +228,15 @@ impl Shop {
     }
 
     pub async fn in_country(country: &str, currency: &'static str) -> Self {
+        Self::build(country, currency, None).await
+    }
+
+    /// A shop with the Stripe plugin installed against `mock`.
+    pub async fn with_stripe(mock: &ecom_test_support::stripe_mock::StripeMock) -> Self {
+        Self::build("US", "USD", Some(mock)).await
+    }
+
+    async fn build(country: &str, currency: &'static str, mock: Option<&ecom_test_support::stripe_mock::StripeMock>) -> Self {
         let test_db = TestDb::new().await;
         let db = Db::new(test_db.db().clone());
         let keys = AuthKeys::generate().expect("keys");
@@ -247,7 +256,10 @@ impl Shop {
         .await
         .expect("setup");
         let gateway = Arc::new(Gateway {
-            inner: ecom_test_support::fixture_plugins(&db).await,
+            inner: match mock {
+                Some(mock) => ecom_test_support::stripe_plugins(&db, mock).await,
+                None => ecom_test_support::fixture_plugins(&db).await,
+            },
             db: db.clone(),
             services: Mutex::default(),
             calls: Mutex::default(),
@@ -319,13 +331,15 @@ impl Shop {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    pub async fn admin(&self, method: &str, path: &str, body: Value) -> Value {
+    pub async fn staff_call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
         let bearer = format!("Bearer {}", self.staff);
         let store = self.store_id.to_string();
         let bytes = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
-        let (status, out) = self
-            .raw(method, &format!("/admin{path}"), &[("authorization", &bearer), ("x-ecom-store-id", &store)], bytes)
-            .await;
+        self.raw(method, &format!("/admin{path}"), &[("authorization", &bearer), ("x-ecom-store-id", &store)], bytes).await
+    }
+
+    pub async fn admin(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, out) = self.staff_call(method, path, body).await;
         assert!(status < 300, "{method} {path}: {status} {out}");
         out
     }

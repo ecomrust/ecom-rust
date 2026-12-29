@@ -125,6 +125,10 @@ fn purchase_detail_routes_declare_their_access() {
     assert!(route(store, "\"/carts/{id}/fulfillments/{fulfillment_id}\"").contains("Access::Purchase"));
     let admin = &LIB[split..];
     assert!(route(admin, "\"/delivery_profiles\"").contains("\"read_products\""));
+    assert!(route(admin, "\"/payment_methods\"").contains("\"read_settings\""));
+    assert!(route(admin, ".post(\n            \"/payment_methods\"").contains("\"write_settings\""));
+    assert!(route(admin, ".patch(\n            \"/payment_methods/{id}\"").contains("\"write_settings\""));
+    assert!(route(admin, ".delete(\n            \"/payment_methods/{id}\"").contains("\"write_settings\""));
     assert!(route(admin, "\"/delivery_methods\"").contains("\"read_delivery_methods\""));
     assert!(route(admin, ".post(\n            \"/delivery_methods\"").contains("\"write_delivery_methods\""));
     assert!(route(admin, ".post(\n            \"/delivery_zones\"").contains("\"write_settings\""));

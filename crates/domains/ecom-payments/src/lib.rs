@@ -5,6 +5,7 @@ mod sql;
 pub mod sessions;
 pub mod webhooks;
 pub mod lifecycle;
+pub mod methods;
 mod operations;
 pub mod reads;
 
@@ -180,6 +181,10 @@ pub async fn create_for_cart(
         .map(|method| method.id)
         .find(|id| method_id.is_none_or(|wanted| wanted == *id))
         .ok_or_else(|| WorkflowError::new("payment_method_unavailable", "payment method is unavailable"))?;
+    methods::hold(tx, method_id).await?;
+    if !reads::storefront_methods(tx).await?.iter().any(|m| m.id == method_id) {
+        return Err(WorkflowError::new("payment_method_unavailable", "payment method is unavailable"));
+    }
     invalidate_checkout(tx, cart_id).await?;
     let id = Uuid::now_v7();
     let metadata = provider_data.unwrap_or(serde_json::json!({}));

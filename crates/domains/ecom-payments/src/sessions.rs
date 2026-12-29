@@ -308,6 +308,7 @@ pub async fn open(
     provider: Option<&(String, ProviderInfo)>,
 ) -> Res<Opened> {
     ports.cart.lock_for_edit(tx, cart).await?;
+    crate::methods::hold(tx, method).await?;
     let row = sql::one(
         tx,
         "SELECT c.total, c.currency, c.customer_id, m.provider, m.capture_method FROM carts c \

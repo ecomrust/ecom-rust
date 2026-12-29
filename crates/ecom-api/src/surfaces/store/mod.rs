@@ -128,8 +128,12 @@ pub async fn cart_payment_methods(
     let mut data = Vec::with_capacity(methods.len());
     for method in &methods {
         let info = payments.provider_info(&method.provider).await;
+        // A method whose provider is gone cannot take payment. Offline stays listed on hosts without plugins.
+        if info.is_none() && method.storefront_adapter.is_none() {
+            continue;
+        }
         let session_required = info.as_ref().is_some_and(ecom_payments::sessions::requires_session);
-        let adapter = method.storefront_adapter.map(str::to_string).or(info.and_then(|i| i.storefront_adapter));
+        let adapter = info.and_then(|i| i.storefront_adapter).or(method.storefront_adapter.map(str::to_string));
         data.push(serde_json::json!({
             "id": method.id,
             "name": method.name,
