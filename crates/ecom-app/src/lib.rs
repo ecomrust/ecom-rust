@@ -194,6 +194,18 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::HANDLE_WEBHOOK, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let webhook = id(&ctx.payload["webhook_id"])?;
+            ports
+                .payment
+                .handle_webhook(ctx.tenant()?, &ports, webhook)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
     jobs
 }
 

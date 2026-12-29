@@ -555,5 +555,6 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1/store", store)
         .nest("/api/v1/admin", admin)
+        .merge(surfaces::webhooks::router(state.clone()))
         .merge(files::router(state))
 }

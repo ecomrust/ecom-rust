@@ -757,6 +757,11 @@ pub trait PaymentPort: Send + Sync {
         let _ = (ctx, payment);
         Err(missing("PaymentPort"))
     }
+    /// Complete the carts a recorded inbound webhook paid for. Safe to repeat.
+    async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {
+        let _ = (ctx, ports, webhook);
+        Err(missing("PaymentPort"))
+    }
     /// Void what a canceled order still holds uncaptured. Safe to repeat.
     async fn settle_cancellation(&self, ctx: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
         let _ = (ctx, ports, order);
@@ -772,6 +777,8 @@ pub const EXECUTE_REFUNDS: &str = "payments.execute_refunds";
 pub const CANCEL_SESSION: &str = "payments.cancel_sessions";
 /// Job enqueued with a session payment that could not be applied as `{"payment_id": ...}`.
 pub const RETURN_UNAPPLIED: &str = "payments.return_unapplied";
+/// Job enqueued with a settled inbound webhook as `{"webhook_id": ...}`.
+pub const HANDLE_WEBHOOK: &str = "payments.handle_webhook";
 
 /// Delivery quotes and the rates chosen on a cart.
 #[async_trait::async_trait]

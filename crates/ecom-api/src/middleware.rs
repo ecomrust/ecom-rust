@@ -609,6 +609,17 @@ pub fn limit_webhook(state: &AppState, store_id: Uuid, endpoint_id: Uuid) -> Res
     }
 }
 
+/// Charges one webhook for an unknown endpoint against the client address.
+pub fn limit_unknown_webhook(state: &AppState, req: &Request) -> Result<(), Response> {
+    let bucket = Bucket {
+        store: None,
+        class: RouteClass::Webhook,
+        client: Client::Address(client_address(req, &state.settings.trusted_proxies)),
+    };
+    let (decision, _) = state.limiter.check(&[bucket], Instant::now());
+    if decision.allowed { Ok(()) } else { Err(refusal(&decision)) }
+}
+
 /// The per-email limit of a login or reset request. Handlers charge it with the email they parsed,
 /// and the pipeline refunds it with the address charge when the response succeeds.
 #[derive(Clone)]

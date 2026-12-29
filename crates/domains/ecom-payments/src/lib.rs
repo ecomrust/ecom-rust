@@ -3,6 +3,7 @@
 pub mod bindings;
 mod sql;
 pub mod sessions;
+pub mod webhooks;
 pub mod lifecycle;
 mod operations;
 pub mod reads;
@@ -300,6 +301,16 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
             ))
             .await
             .map_err(db_err)?;
+    }
+    // A session payment that failed cannot be charged again without a new session.
+    let reopened = sql::one(
+        tx,
+        "SELECT id FROM payments WHERE store_id = $1 AND order_id = $2 AND status = 'checkout' AND payment_session_id IS NOT NULL",
+        args![order_id],
+    )
+    .await?;
+    if reopened.is_some() {
+        return Err(WorkflowError::new("payment_failed", "payment failed"));
     }
     let payments = load_owner_payments(tx, order_id).await?;
     if payments.iter().any(|payment| payment.status == "failed") {
@@ -880,6 +891,10 @@ impl PaymentPort for Payments {
 
     async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
         Payments::return_unapplied(self, ctx, payment).await
+    }
+
+    async fn handle_webhook(&self, ctx: &TenantContext, ports: &Ports, webhook: Uuid) -> Result<(), WorkflowError> {
+        self.finish_webhook(ctx, ports, webhook).await
     }
 
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {

@@ -809,6 +809,128 @@ impl Payments {
     }
 }
 
+/// Apply a provider's later word on a capture, void, or refund of `method`. Returns whether it matched.
+pub(crate) async fn modify_by_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value) -> Res<bool> {
+    let action = event["action"].as_str().unwrap_or_default().replace('-', "_");
+    let Some(reference) = crate::operations::clean(event["reference"].as_str(), 255) else { return Ok(false) };
+    let fallback = crate::operations::clean(event["payment_reference"].as_str(), 255);
+    let (kind, succeeded) = match action.rsplit_once('_') {
+        Some((kind @ ("capture" | "void" | "refund"), "succeeded")) => (kind, true),
+        Some((kind @ ("capture" | "void" | "refund"), "failed")) => (kind, false),
+        _ => return Ok(false),
+    };
+    let child = match kind {
+        "capture" => Some("payment_captures"),
+        "refund" => Some("refunds"),
+        _ => None,
+    };
+    let mut found = None;
+    if let Some(table) = child {
+        found = sql::one(
+            tx,
+            &format!(
+                "SELECT c.id AS child, p.id FROM {table} c JOIN payments p ON p.store_id = c.store_id AND p.id = c.payment_id \
+                 WHERE c.store_id = $1 AND p.payment_method_id = $2 AND p.order_id IS NOT NULL AND c.provider_reference = $3"
+            ),
+            args![method, reference.as_str()],
+        )
+        .await?
+        .map(|row| Ok::<_, WorkflowError>((sql::id(tx, &row, "id")?, Some(sql::id(tx, &row, "child")?))))
+        .transpose()?;
+    }
+    if found.is_none() {
+        let wanted = fallback.clone().unwrap_or_else(|| reference.clone());
+        found = sql::one(
+            tx,
+            "SELECT id FROM payments WHERE store_id = $1 AND payment_method_id = $2 AND order_id IS NOT NULL \
+             AND provider_reference = $3 ORDER BY created_at DESC, id DESC LIMIT 1",
+            args![method, wanted],
+        )
+        .await?
+        .map(|row| Ok::<_, WorkflowError>((sql::id(tx, &row, "id")?, None)))
+        .transpose()?;
+    }
+    let Some((id, matched)) = found else { return Ok(false) };
+    let (_, p) = locked(tx, id).await?;
+    let data = crate::operations::object(&event["provider_data"]);
+    let data = if data.as_object().is_some_and(|d| !d.is_empty()) { data } else { p.provider_data.clone() };
+    let status = if succeeded { "completed" } else { "failed" };
+    let waiting = p.status == "processing" && p.operation.as_deref() == Some(kind);
+
+    match kind {
+        "refund" => {
+            let refund = match matched {
+                Some(refund) => refund,
+                None => {
+                    // Only a lone refund still waiting on the provider can be meant.
+                    let rows = sql::all(
+                        tx,
+                        "SELECT id FROM refunds WHERE store_id = $1 AND payment_id = $2 AND status = 'requested' \
+                         AND submitted_at IS NOT NULL",
+                        args![p.id],
+                    )
+                    .await?;
+                    let [row] = rows.as_slice() else { return Ok(false) };
+                    sql::id(tx, row, "id")?
+                }
+            };
+            sql::exec(
+                tx,
+                "UPDATE refunds SET status = $3, outcome_unknown = FALSE, provider_reference = $4, updated_at = now() \
+                 WHERE store_id = $1 AND id = $2 AND (status = 'requested' OR (status = 'completed' AND $3 = 'failed'))",
+                args![refund, status, reference.as_str()],
+            )
+            .await?;
+        }
+        "capture" if waiting && (matched.is_none() || matched == p.operation_id) => {
+            let capture = p.operation_id.ok_or_else(not_found)?;
+            let stamp = if succeeded { "captured_at = now(), " } else { "" };
+            sql::exec(
+                tx,
+                &format!(
+                    "UPDATE payments SET status = $3, outcome_unknown = FALSE, needs_review = FALSE, provider_data = $4, \
+                     {stamp}updated_at = now() WHERE store_id = $1 AND id = $2"
+                ),
+                args![p.id, status, &data],
+            )
+            .await?;
+            settle_capture(tx, capture, status, Some(reference), None).await?;
+        }
+        "capture" if !succeeded && p.status == "completed" && matched.is_some() => {
+            sql::exec(
+                tx,
+                "UPDATE payments SET status = 'failed', previous_status = status, operation = 'capture', updated_at = now() \
+                 WHERE store_id = $1 AND id = $2",
+                args![p.id],
+            )
+            .await?;
+            sql::exec(
+                tx,
+                "UPDATE payment_captures SET status = 'failed', updated_at = now() WHERE store_id = $1 AND id = $2 \
+                 AND status = 'completed'",
+                args![matched],
+            )
+            .await?;
+        }
+        "void" if waiting => {
+            let previous = p.previous_status.clone().unwrap_or_else(|| "pending".into());
+            let (next, stamp) = if succeeded { ("void", "voided_at = now(), ") } else { (previous.as_str(), "") };
+            sql::exec(
+                tx,
+                &format!(
+                    "UPDATE payments SET status = $3, operation = $4, outcome_unknown = FALSE, needs_review = FALSE, \
+                     provider_data = $5, {stamp}updated_at = now() WHERE store_id = $1 AND id = $2"
+                ),
+                args![p.id, next, restored_operation(next, Some("void")), &data],
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    ports.order.refresh_payment_status(tx, p.order).await?;
+    Ok(true)
+}
+
 async fn settle_capture(tx: &Tx, id: Uuid, status: &str, reference: Option<String>, failure: Option<String>) -> Res<()> {
     // A failed attempt keeps no reference, so a retry may reuse the payment's.
     let reference = reference.filter(|_| status == "completed");
