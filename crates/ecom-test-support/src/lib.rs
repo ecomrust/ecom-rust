@@ -1,3 +1,5 @@
+pub mod stripe_mock;
+
 pub use ecom_db::Dialect;
 use ecom_db::Pool;
 use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};

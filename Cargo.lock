@@ -1897,11 +1897,17 @@ dependencies = [
 name = "ecom-test-support"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "ecom-db",
  "ecom-identity",
  "ecom-kernel",
  "ecom-plugin-host",
+ "form_urlencoded",
+ "hmac 0.12.1",
+ "reqwest",
  "sea-orm",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "uuid",
 ]
