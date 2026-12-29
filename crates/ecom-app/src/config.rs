@@ -226,10 +226,29 @@ fn host_map<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<Strin
         .collect())
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobsConfig {
-    #[serde(default)]
+    #[serde(default = "default_jobs_enabled")]
     pub enabled: bool,
+    #[serde(default = "default_outbox_retention_days")]
+    pub outbox_retention_days: u32,
+}
+
+fn default_jobs_enabled() -> bool {
+    true
+}
+
+fn default_outbox_retention_days() -> u32 {
+    7
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_jobs_enabled(),
+            outbox_retention_days: default_outbox_retention_days(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -373,6 +392,11 @@ pub fn load_config() -> Result<Config, figment::Error> {
     let config = extract_config(figment)?;
     validate_mode(&config.mode)?;
     trusted_proxies(&config.server)?;
+    if config.jobs.outbox_retention_days == 0 {
+        return Err(figment::Error::from(
+            "invalid configuration at jobs.outbox_retention_days: must be at least 1",
+        ));
+    }
     host_config(&config)?;
     Ok(config)
 }

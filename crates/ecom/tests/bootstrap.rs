@@ -30,11 +30,23 @@ impl Workdir {
             .local_addr()
             .unwrap()
             .port();
-        Self {
+        let work = Self {
             dir,
             url: db.app_url().to_string(),
             port,
-        }
+        };
+        // `ecom migrate` also creates the job tables the server's workers use.
+        let migrated = work
+            .command(&["migrate"])
+            .env("ECOM_DATABASE__MIGRATION_URL", db.owner_url())
+            .output()
+            .unwrap();
+        assert!(
+            migrated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&migrated.stderr)
+        );
+        work
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -45,6 +57,7 @@ impl Workdir {
             .env("ECOM_MODE", "development")
             .env("ECOM_DATABASE__URL", &self.url)
             .env_remove("ECOM_DATABASE__MIGRATION_URL")
+            .env_remove("ECOM_JOBS__ENABLED")
             .env("ECOM_SERVER__BIND", format!("127.0.0.1:{}", self.port))
             .env("ECOM_FILES_ROOT", self.dir.join("files"));
         command
@@ -538,4 +551,56 @@ async fn live_server_limits_each_socket_address() {
     }
     assert_eq!(login_from(work.port, [127, 0, 0, 2]).await, 429);
     assert_eq!(login_from(work.port, [127, 0, 0, 3]).await, 422);
+}
+
+#[tokio::test]
+async fn default_server_relays_outbox_rows() {
+    let db = TestDb::new().await;
+    let work = Workdir::new(&db);
+    let store = ecom_test_support::seed_two_stores(db.db()).await.unwrap().store_a;
+    let (backend, insert, select, id) = match db.db().dialect() {
+        Dialect::Postgres => (
+            DatabaseBackend::Postgres,
+            "INSERT INTO outbox_events (store_id, id, name, payload, actor) \
+             VALUES ($1::uuid, $1::uuid, 'store.updated', '{}'::jsonb, '{}'::jsonb)",
+            "SELECT status FROM outbox_events WHERE store_id = $1::uuid",
+            sea_orm::Value::from(store.to_string()),
+        ),
+        Dialect::Sqlite => (
+            DatabaseBackend::Sqlite,
+            "INSERT INTO outbox_events (store_id, id, name, payload, actor, available_at) \
+             VALUES (?1, ?1, 'store.updated', '{}', '{}', datetime('now'))",
+            "SELECT status FROM outbox_events WHERE store_id = ?1",
+            sea_orm::Value::from(store.as_bytes().to_vec()),
+        ),
+    };
+    let tx = db.db().begin_tenant(store, "test", false).await.unwrap();
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(backend, insert, [id.clone()]))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let server = work.start();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        let tx = db.db().begin_tenant(store, "test", true).await.unwrap();
+        let status: String = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(backend, select, [id.clone()]))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "status")
+            .unwrap();
+        tx.commit().await.unwrap();
+        if status == "dispatched" {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "default server did not relay the outbox row: {}",
+        server.stderr.lock().unwrap()
+    );
 }
