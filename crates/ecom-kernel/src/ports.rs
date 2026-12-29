@@ -335,6 +335,44 @@ pub mod dto {
         pub estimated_delivery_date: Option<String>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PurchaseRef {
+        Cart(Uuid),
+        Order(Uuid),
+    }
+
+    /// What promotions are evaluated against.
+    #[derive(Clone, Debug)]
+    pub struct PromotionPurchase {
+        pub owner: PurchaseRef,
+        pub currency: String,
+        pub lines: Vec<LineBody>,
+        pub fulfillments: Vec<FulfillmentView>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AdjustmentTarget {
+        Line(Uuid),
+        Fulfillment(Uuid),
+    }
+
+    /// One promotion discount on a line or fulfillment.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PromotionDiscount {
+        pub promotion_id: Uuid,
+        pub promotion_action_id: Uuid,
+        pub target: AdjustmentTarget,
+        /// `line_item`, `fulfillment`, or `order`.
+        pub scope: String,
+        pub label: String,
+        pub code: Option<String>,
+        /// A non-negative magnitude in the purchase currency.
+        pub amount: String,
+        pub value: Option<String>,
+        /// `percent` or `flat`.
+        pub value_type: Option<String>,
+    }
+
     /// Marketplace company surface. Left unset until that phase.
     pub trait CompanyPort: Send + Sync {}
 
@@ -392,6 +430,11 @@ pub trait CatalogDomainPort: Send + Sync {
         tx: &Tx,
         products: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<VariantInfo>>, WorkflowError>;
+    /// The ids among `ids` that name live products.
+    async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
+        let _ = (tx, ids);
+        Err(missing("CatalogDomainPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -477,6 +520,65 @@ pub trait PricingPort: Send + Sync {
         categories: &[Uuid],
     ) -> Result<Vec<TaxRateInfo>, WorkflowError> {
         let _ = (tenant, dest, categories);
+        Err(missing("PricingPort"))
+    }
+    /// Evaluate the purchase's promotions and record which apply. The caller has locked the purchase.
+    /// Takes shared locks on the candidate promotions in ascending id order.
+    async fn promotions(
+        &self,
+        tx: &mut Tx,
+        purchase: &PromotionPurchase,
+    ) -> Result<Vec<PromotionDiscount>, WorkflowError> {
+        let _ = (tx, purchase);
+        Err(missing("PricingPort"))
+    }
+    /// Attach the promotion behind `code`. Applying an attached code again changes nothing.
+    /// Takes the same shared locks as `promotions`, which may follow in the same transaction.
+    /// Apply at most one code per transaction.
+    async fn apply_code(
+        &self,
+        tx: &mut Tx,
+        owner: PurchaseRef,
+        code: &str,
+    ) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, owner, code);
+        Err(missing("PricingPort"))
+    }
+    async fn remove_code(
+        &self,
+        tx: &mut Tx,
+        owner: PurchaseRef,
+        code: &str,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, owner, code);
+        Err(missing("PricingPort"))
+    }
+    /// Copy the cart's attached promotions onto the order and reserve a redemption for each
+    /// applied one, refusing an exhausted usage limit. Run it before payment, in a transaction
+    /// that has not called `promotions`, `apply_code`, or `remove_code`.
+    async fn copy_purchase(
+        &self,
+        tx: &mut Tx,
+        from: PurchaseRef,
+        to: PurchaseRef,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, from, to);
+        Err(missing("PricingPort"))
+    }
+    /// Mark the order's redemptions of `promotions` consumed and drop its other reservations.
+    /// A promotion without a reservation is checked against its usage limit first.
+    async fn consume(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        promotions: &[Uuid],
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, order, promotions);
+        Err(missing("PricingPort"))
+    }
+    /// Drop the owner's attached promotions and free its redemptions, reserved ones included.
+    async fn release_purchase(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<(), WorkflowError> {
+        let _ = (tx, owner);
         Err(missing("PricingPort"))
     }
 }

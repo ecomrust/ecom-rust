@@ -1858,12 +1858,17 @@ name = "ecom-pricing"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
+ "ecom-catalog",
  "ecom-db",
  "ecom-kernel",
+ "ecom-test-support",
  "ecom-types",
  "rust_decimal",
  "sea-orm",
+ "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

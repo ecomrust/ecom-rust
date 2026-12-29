@@ -182,26 +182,38 @@ impl Money {
         if weights.iter().any(|w| w.is_sign_negative()) {
             return Err(MoneyError::InvalidAmount);
         }
-        let total_weight: Decimal = weights.iter().copied().sum();
-        if total_weight.is_zero() {
+        if weights.iter().all(Decimal::is_zero) {
             return Err(MoneyError::InvalidAmount);
         }
         let n = self.to_minor_units()?;
         let sign = if n < 0 { -1i64 } else { 1i64 };
         let abs_n = n.unsigned_abs();
+        // Exact integer arithmetic: minor units times a weight can exceed Decimal's range.
+        let scale = weights
+            .iter()
+            .map(|w| w.normalize().scale())
+            .max()
+            .unwrap_or(0);
+        let units: Vec<Wide> = weights
+            .iter()
+            .map(|w| {
+                let w = w.normalize();
+                let mut v = Wide::from(w.mantissa().unsigned_abs());
+                for _ in w.scale()..scale {
+                    v = v.mul(10);
+                }
+                v
+            })
+            .collect();
+        let total_weight = units.iter().fold(Wide::default(), |acc, w| acc.add(*w));
         let mut shares = Vec::with_capacity(weights.len());
         let mut remainders = Vec::with_capacity(weights.len());
         let mut assigned = 0u64;
-        for weight in weights {
-            let raw = Decimal::from(abs_n) * *weight / total_weight;
-            let floor = raw.floor();
-            let share = floor
-                .to_string()
-                .parse::<u64>()
-                .map_err(|_| MoneyError::Overflow)?;
+        for w in &units {
+            let (share, remainder) = w.mul(abs_n).div_rem(total_weight);
             assigned = assigned.checked_add(share).ok_or(MoneyError::Overflow)?;
             shares.push(share);
-            remainders.push(raw - floor);
+            remainders.push(remainder);
         }
         let mut leftover = abs_n.saturating_sub(assigned);
         let mut order: Vec<usize> = (0..weights.len()).collect();
@@ -233,6 +245,91 @@ impl Money {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Unsigned integer wide enough for a sum of rescaled decimals times minor units.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Wide([u64; 6]);
+
+impl Ord for Wide {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.iter().rev().cmp(other.0.iter().rev())
+    }
+}
+
+impl PartialOrd for Wide {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl From<u128> for Wide {
+    fn from(v: u128) -> Self {
+        Self([v as u64, (v >> 64) as u64, 0, 0, 0, 0])
+    }
+}
+
+impl Wide {
+    fn add(self, rhs: Self) -> Self {
+        let mut out = Self::default();
+        let mut carry = false;
+        for i in 0..6 {
+            let (a, c1) = self.0[i].overflowing_add(rhs.0[i]);
+            let (b, c2) = a.overflowing_add(u64::from(carry));
+            out.0[i] = b;
+            carry = c1 || c2;
+        }
+        out
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        let mut out = Self::default();
+        let mut borrow = false;
+        for i in 0..6 {
+            let (a, b1) = self.0[i].overflowing_sub(rhs.0[i]);
+            let (b, b2) = a.overflowing_sub(u64::from(borrow));
+            out.0[i] = b;
+            borrow = b1 || b2;
+        }
+        out
+    }
+
+    fn mul(self, rhs: u64) -> Self {
+        let mut out = Self::default();
+        let mut carry = 0u128;
+        for i in 0..6 {
+            let v = u128::from(self.0[i]) * u128::from(rhs) + carry;
+            out.0[i] = v as u64;
+            carry = v >> 64;
+        }
+        out
+    }
+
+    fn shl1(self) -> Self {
+        let mut out = Self::default();
+        let mut carry = 0;
+        for i in 0..6 {
+            out.0[i] = (self.0[i] << 1) | carry;
+            carry = self.0[i] >> 63;
+        }
+        out
+    }
+
+    /// Quotient and remainder. The quotient must fit in a `u64`.
+    fn div_rem(self, divisor: Self) -> (u64, Self) {
+        let mut quotient = 0u64;
+        let mut rest = Self::default();
+        for bit in (0..384).rev() {
+            rest = rest.shl1();
+            rest.0[0] |= (self.0[bit / 64] >> (bit % 64)) & 1;
+            quotient <<= 1;
+            if rest >= divisor {
+                rest = rest.sub(divisor);
+                quotient |= 1;
+            }
+        }
+        (quotient, rest)
     }
 }
 
