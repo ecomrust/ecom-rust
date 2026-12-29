@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 48] = [
+const TENANT_TABLES: [&str; 55] = [
     "channels",
     "markets",
     "outbox_events",
@@ -26,6 +26,13 @@ const TENANT_TABLES: [&str; 48] = [
     "category_publications",
     "search_documents",
     "prices",
+    "promotions",
+    "promotion_rules",
+    "promotion_rule_products",
+    "promotion_actions",
+    "calculators",
+    "purchase_promotions",
+    "promotion_redemptions",
     "stock_locations",
     "stock_levels",
     "stock_movements",
@@ -281,6 +288,34 @@ async fn seed_commerce_rows(
             "INSERT INTO prices (id, store_id, variant_id, currency, amount, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, 'USD', 10.0000, now(), now())",
             Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO promotions (id, store_id, name, kind, starts_at, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, 'Sale', 'automatic', now(), now(), now())"
+        ),
+        format!(
+            "INSERT INTO promotion_rules (id, store_id, promotion_id, kind, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, 'product', now(), now())"
+        ),
+        format!(
+            "INSERT INTO promotion_rule_products (id, store_id, promotion_rule_id, product_id, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, '{product_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO promotion_actions (id, store_id, promotion_id, kind, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, 'order_discount', now(), now())"
+        ),
+        format!(
+            "INSERT INTO calculators (id, store_id, promotion_action_id, scope, kind, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, 'promotion', 'flat_rate', now(), now())"
+        ),
+        format!(
+            "INSERT INTO purchase_promotions (id, store_id, cart_id, promotion_id, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{variant_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO promotion_redemptions (id, store_id, promotion_id, order_id, created_at, updated_at) \
+             VALUES ('{variant_id}'::uuid, '{store}'::uuid, '{variant_id}'::uuid, '{order_id}'::uuid, now(), now())"
         ),
         format!(
             "INSERT INTO stock_locations (id, store_id, name, is_default, created_at, updated_at) \

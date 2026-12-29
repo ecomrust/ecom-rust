@@ -1,0 +1,139 @@
+use axum::Json;
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use ecom_kernel::Tx;
+use ecom_kernel::ports::dto::WorkflowError;
+use ecom_pricing::{Page, Paging, PriceRow, PromotionInput};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::inventory::{Params, commit, read, write, write_with};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+type Reply = Result<Json<Value>, ApiError>;
+
+fn fail(err: WorkflowError) -> ApiError {
+    // The product editor keeps its validation_error contract; price routes name the code.
+    if err.code == "invalid_price" {
+        return ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_price",
+            "Price is invalid",
+        )
+        .with_field(err.field.unwrap_or("price"), err.message);
+    }
+    ApiError::from_workflow(err)
+}
+
+fn paging(params: &Params) -> Result<Paging, ApiError> {
+    let p = params.paging()?;
+    Ok(Paging {
+        cursor: p.cursor,
+        limit: p.limit,
+    })
+}
+
+fn list<T: serde::Serialize>(page: Page<T>) -> Json<Value> {
+    Json(json!({
+        "data": page.data,
+        "meta": {
+            "next_cursor": page.next_cursor.map(|id| id.to_string()),
+            "has_more": page.next_cursor.is_some(),
+        }
+    }))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/prices", params(("filter[variant_id][eq]" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "Base prices")), tag = "admin")]
+pub async fn prices_index(State(state): State<AppState>, req: Request) -> Reply {
+    let params = Params::of(&req);
+    let paging = paging(&params)?;
+    let variant = params.id("filter[variant_id][eq]")?;
+    let tx = read(&state, req).await?;
+    let page = ecom_pricing::list_prices(&tx, &state.kernel.ports, variant, paging)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(list(page))
+}
+
+#[derive(Deserialize)]
+struct BulkPrices {
+    prices: Vec<PriceRow>,
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/prices/bulk_upsert", responses((status = 200, description = "Base prices written")), tag = "admin")]
+pub async fn prices_bulk_upsert(State(state): State<AppState>, req: Request) -> Reply {
+    let (mut tx, bulk): (Tx, BulkPrices) = write_with(&state, req).await?;
+    let count = ecom_pricing::bulk_upsert(&mut tx, &state.kernel.ports, &bulk.prices)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(json!({ "price_count": count })))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/promotions", params(("filter[search][contains]" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "Promotions, newest first")), tag = "admin")]
+pub async fn promotions_index(State(state): State<AppState>, req: Request) -> Reply {
+    let params = Params::of(&req);
+    let paging = paging(&params)?;
+    let tx = read(&state, req).await?;
+    let page = ecom_pricing::list_promotions(&tx, params.search(), paging)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(list(page))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/promotions", responses((status = 201, description = "Promotion created")), tag = "admin")]
+pub async fn promotions_create(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (mut tx, input): (Tx, PromotionInput) = write_with(&state, req).await?;
+    let promotion = ecom_pricing::create_promotion(&mut tx, &state.kernel.ports, input)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok((StatusCode::CREATED, Json(json!(promotion))))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/promotions/{id}", responses((status = 200, description = "Promotion")), tag = "admin")]
+pub async fn promotions_show(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let tx = read(&state, req).await?;
+    let promotion = ecom_pricing::get_promotion(&tx, id).await.map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(json!(promotion)))
+}
+
+#[utoipa::path(patch, path = "/api/v1/admin/promotions/{id}", responses((status = 200, description = "Promotion updated")), tag = "admin")]
+pub async fn promotions_update(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Reply {
+    let (mut tx, input): (Tx, PromotionInput) = write_with(&state, req).await?;
+    let promotion = ecom_pricing::update_promotion(&mut tx, &state.kernel.ports, id, input)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(Json(json!(promotion)))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/promotions/{id}", responses((status = 204, description = "Promotion deleted")), tag = "admin")]
+pub async fn promotions_destroy(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = write(&state, req).await?;
+    ecom_pricing::destroy_promotion(&mut tx, id)
+        .await
+        .map_err(fail)?;
+    commit(tx).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -200,3 +200,28 @@ fn fold_totals_sums_lines() {
     assert_eq!(folded.total, money("21.60", usd()));
     assert_eq!(folded.included_tax, money("0.80", usd()));
 }
+
+#[test]
+fn allocate_splits_very_large_amounts_exactly() {
+    let usd = CurrencyCode::parse("USD").unwrap();
+    let big = Decimal::from_str("400000000000000").unwrap();
+    let total = Money::new(big, usd).unwrap();
+    let parts = total.allocate(&[big, big]).unwrap();
+    assert_eq!(
+        parts[0].amount,
+        Decimal::from_str("200000000000000").unwrap()
+    );
+    assert_eq!(parts[0], parts[1]);
+
+    let odd = Money::new(Decimal::from_str("400000000000000.01").unwrap(), usd).unwrap();
+    let weights = [
+        big,
+        Decimal::from_str("0.01").unwrap(),
+        Decimal::MAX,
+        Decimal::new(1, 28),
+    ];
+    let parts = odd.allocate(&weights).unwrap();
+    let sum: Decimal = parts.iter().map(|p| p.amount).sum();
+    assert_eq!(sum, odd.amount);
+    assert_eq!(parts[0].amount, Decimal::from_str("2.02").unwrap());
+}

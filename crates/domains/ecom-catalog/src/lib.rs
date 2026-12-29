@@ -574,7 +574,7 @@ pub async fn update_variant(
     load_variant(tx, ports, id).await
 }
 
-pub async fn destroy_variant(tx: &mut Tx, product_id: Uuid, id: Uuid) -> Result<(), WorkflowError> {
+pub async fn destroy_variant(tx: &mut Tx, ports: &Ports, product_id: Uuid, id: Uuid) -> Result<(), WorkflowError> {
     lock_product(tx, product_id).await?;
     require_variant(tx, product_id, id).await?;
     let next = one(
@@ -594,6 +594,7 @@ pub async fn destroy_variant(tx: &mut Tx, product_id: Uuid, id: Uuid) -> Result<
     .await?;
     exec(tx, "UPDATE variants SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![id])
         .await?;
+    ports.pricing.replace_base_prices(tx, id, &[]).await?;
     touch_product(tx, product_id).await?;
     index_product(tx, product_id).await?;
     emit(tx, "variant.deleted", serde_json::json!({"variant_id": id, "product_id": product_id})).await
@@ -955,7 +956,7 @@ async fn hide_product(
 }
 
 /// Soft-deletes a product and its variants. Stock levels stay so older orders can still be canceled.
-pub async fn destroy_product(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+pub async fn destroy_product(tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
     lock_product(tx, id).await?;
     exec(tx, "UPDATE products SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![id])
         .await?;
@@ -977,8 +978,10 @@ pub async fn destroy_product(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError>
     .await?;
     exec(tx, "DELETE FROM media_items WHERE store_id = $1 AND product_id = $2", args![id]).await?;
     emit(tx, "product.deleted", serde_json::json!({"product_id": id})).await?;
-    for row in variants {
-        let variant = uid(tx, &row, "id")?;
+    let mut variants = variants.iter().map(|row| uid(tx, row, "id")).collect::<Result<Vec<_>, _>>()?;
+    variants.sort();
+    for variant in variants {
+        ports.pricing.replace_base_prices(tx, variant, &[]).await?;
         emit(tx, "variant.deleted", serde_json::json!({"variant_id": variant, "product_id": id})).await?;
     }
     Ok(())
@@ -1795,34 +1798,23 @@ impl CatalogDomainPort for Catalog {
         ids: &[Uuid],
     ) -> Result<HashMap<Uuid, VariantInfo>, WorkflowError> {
         let mut out = HashMap::new();
-        for id in ids {
-            let sql = match tx.dialect() {
-                Dialect::Postgres => {
-                    "SELECT id, product_id, sku FROM variants WHERE store_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL"
-                }
-                Dialect::Sqlite => {
-                    "SELECT id, product_id, sku FROM variants WHERE store_id = ? AND id = ? AND deleted_at IS NULL"
-                }
-            };
-            if let Some(row) = tx
-                .conn()
-                .query_one_raw(Statement::from_sql_and_values(
-                    backend(tx.dialect()),
-                    sql,
-                    [
-                        uuid_val(tx.dialect(), tx.store_id()),
-                        uuid_val(tx.dialect(), *id),
-                    ],
-                ))
-                .await
-                .map_err(db_err)?
-            {
+        for chunk in ids.chunks(500) {
+            let (list, binds) = in_list(2, chunk);
+            let rows = all(
+                tx,
+                &format!(
+                    "SELECT id, product_id, sku FROM variants WHERE store_id = $1 AND id IN ({list}) AND deleted_at IS NULL"
+                ),
+                binds,
+            )
+            .await?;
+            for row in rows {
+                let id = uid(tx, &row, "id")?;
                 out.insert(
-                    *id,
+                    id,
                     VariantInfo {
-                        id: *id,
-                        product_id: parse_uuid(tx.dialect(), &row, "product_id")
-                            .map_err(|e| WorkflowError::new("internal_error", e))?,
+                        id,
+                        product_id: uid(tx, &row, "product_id")?,
                         sku: row.try_get("", "sku").ok(),
                         purchasable: false,
                     },
@@ -1952,6 +1944,25 @@ impl CatalogDomainPort for Catalog {
             }
             let variants = self.variants(tx, &ids).await?;
             out.insert(*product, variants.into_values().collect());
+        }
+        Ok(out)
+    }
+
+    async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in ids.chunks(500) {
+            let (list, binds) = in_list(2, chunk);
+            let rows = all(
+                tx,
+                &format!(
+                    "SELECT id FROM products WHERE store_id = $1 AND id IN ({list}) AND deleted_at IS NULL"
+                ),
+                binds,
+            )
+            .await?;
+            for row in rows {
+                out.insert(uid(tx, &row, "id")?);
+            }
         }
         Ok(out)
     }

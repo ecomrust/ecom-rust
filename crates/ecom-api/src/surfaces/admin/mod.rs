@@ -3,6 +3,7 @@ mod catalog;
 pub mod delivery;
 pub mod fulfillments;
 mod inventory;
+pub mod pricing;
 mod settings;
 
 pub use catalog::*;

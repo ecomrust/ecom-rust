@@ -119,6 +119,13 @@ struct StoreApiDoc;
         crate::surfaces::admin::stock_transfers_receive,
         crate::surfaces::admin::stock_transfers_close,
         crate::surfaces::admin::stock_transfers_cancel,
+        crate::surfaces::admin::pricing::prices_index,
+        crate::surfaces::admin::pricing::prices_bulk_upsert,
+        crate::surfaces::admin::pricing::promotions_index,
+        crate::surfaces::admin::pricing::promotions_create,
+        crate::surfaces::admin::pricing::promotions_show,
+        crate::surfaces::admin::pricing::promotions_update,
+        crate::surfaces::admin::pricing::promotions_destroy,
     )
 )]
 struct AdminApiDoc;

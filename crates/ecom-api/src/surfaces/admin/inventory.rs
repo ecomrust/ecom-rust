@@ -43,7 +43,7 @@ fn list<T: serde::Serialize>(page: Page<T>) -> Json<Value> {
     }))
 }
 
-async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
+pub(super) async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
     let ctx = admin_tenant(&req)?;
     drop(req);
     state
@@ -54,13 +54,13 @@ async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
 }
 
 /// Begin an inventory write that commits its idempotency claim with the change.
-async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
+pub(super) async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
     let writer = Writer::of(&req)?;
     drop(req);
     writer.begin(state).await
 }
 
-async fn write_with<T: DeserializeOwned>(
+pub(super) async fn write_with<T: DeserializeOwned>(
     state: &AppState,
     req: Request,
 ) -> Result<(Tx, T), ApiError> {
@@ -115,7 +115,7 @@ impl Writer {
     }
 }
 
-async fn commit(tx: Tx) -> Result<(), ApiError> {
+pub(super) async fn commit(tx: Tx) -> Result<(), ApiError> {
     tx.commit().await.map_err(|_| ApiError::internal())
 }
 
@@ -126,20 +126,20 @@ async fn input<T: DeserializeOwned>(req: Request) -> Result<T, ApiError> {
     serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())
 }
 
-struct Params(Vec<(String, String)>);
+pub(super) struct Params(Vec<(String, String)>);
 
 impl Params {
-    fn of(req: &Request) -> Self {
+    pub(super) fn of(req: &Request) -> Self {
         Self(query_pairs(req))
     }
 
-    fn get(&self, key: &str) -> Option<&str> {
+    pub(super) fn get(&self, key: &str) -> Option<&str> {
         query_value(&self.0, key)
             .map(str::trim)
             .filter(|v| !v.is_empty())
     }
 
-    fn id(&self, key: &str) -> Result<Option<Uuid>, ApiError> {
+    pub(super) fn id(&self, key: &str) -> Result<Option<Uuid>, ApiError> {
         self.get(key)
             .map(|raw| {
                 Uuid::parse_str(raw)
@@ -148,11 +148,11 @@ impl Params {
             .transpose()
     }
 
-    fn search(&self) -> &str {
+    pub(super) fn search(&self) -> &str {
         self.get("filter[search][contains]").unwrap_or("")
     }
 
-    fn paging(&self) -> Result<Paging, ApiError> {
+    pub(super) fn paging(&self) -> Result<Paging, ApiError> {
         let limit = match self.get("limit") {
             Some(raw) => raw
                 .parse::<i32>()
