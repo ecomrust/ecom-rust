@@ -1,7 +1,7 @@
 use base64::Engine;
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -11,8 +11,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone)]
 pub struct AuthKeys {
+    kid: String,
     encoding: EncodingKey,
-    decoding: DecodingKey,
+    decoding: Vec<(String, DecodingKey)>,
     pepper: Vec<u8>,
 }
 
@@ -32,15 +33,27 @@ impl AuthKeys {
     pub fn generate() -> Result<Self, String> {
         let mut seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut seed);
-        let signing = SigningKey::from_bytes(&seed);
-        let der = ed25519_pkcs8(&seed);
-        let public = signing.verifying_key().to_bytes();
-        let mut pepper = vec![0u8; 32];
+        let mut pepper = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut pepper);
+        Self::from_config(vec![("dev".into(), seed)], pepper)
+    }
+
+    /// The first key signs; verification selects a key by its `kid`.
+    pub fn from_config(jwt_keys: Vec<(String, [u8; 32])>, pepper: [u8; 32]) -> Result<Self, String> {
+        let (kid, seed) = jwt_keys
+            .first()
+            .ok_or("auth.jwt_keys needs at least one key")?;
         Ok(Self {
-            encoding: EncodingKey::from_ed_der(&der),
-            decoding: DecodingKey::from_ed_der(&public),
-            pepper,
+            kid: kid.clone(),
+            encoding: EncodingKey::from_ed_der(&ed25519_pkcs8(seed)),
+            decoding: jwt_keys
+                .iter()
+                .map(|(kid, seed)| {
+                    let public = SigningKey::from_bytes(seed).verifying_key().to_bytes();
+                    (kid.clone(), DecodingKey::from_ed_der(&public))
+                })
+                .collect(),
+            pepper: pepper.to_vec(),
         })
     }
 
@@ -83,7 +96,7 @@ impl AuthKeys {
             exp: now + ttl_secs,
         };
         let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("dev".into());
+        header.kid = Some(self.kid.clone());
         encode(&header, &claims, &self.encoding).map_err(|e| e.to_string())
     }
 
@@ -92,7 +105,13 @@ impl AuthKeys {
         validation.set_audience(&[audience]);
         validation.set_issuer(&["ecom"]);
         validation.leeway = 30;
-        decode::<AccessClaims>(token, &self.decoding, &validation)
+        let kid = decode_header(token).map_err(|e| e.to_string())?.kid;
+        let (_, key) = self
+            .decoding
+            .iter()
+            .find(|(id, _)| Some(id) == kid.as_ref())
+            .ok_or("unknown kid")?;
+        decode::<AccessClaims>(token, key, &validation)
             .map(|data| data.claims)
             .map_err(|e| e.to_string())
     }

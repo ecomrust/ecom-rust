@@ -35,6 +35,8 @@ struct StoreApiDoc;
     info(title = "Ecom Admin API", version = "0.1.0"),
     paths(
         crate::surfaces::admin::admin_get,
+        crate::surfaces::admin::auth::login,
+        crate::surfaces::admin::auth::me,
         crate::surfaces::admin::products_index,
         crate::surfaces::admin::products_create,
         crate::surfaces::admin::products_show,

@@ -8,11 +8,49 @@ pub struct AppState {
     pub db: Db,
     pub keys: AuthKeys,
     pub kernel: Kernel,
+    pub settings: Arc<ServerSettings>,
+}
+
+#[derive(Clone)]
+pub struct ServerSettings {
+    pub public_url: String,
+    pub development: bool,
+    /// The first key encrypts; the rest only decrypt during rotation.
+    pub secret_keys: Vec<[u8; 32]>,
+    pub signing_key: [u8; 32],
+}
+
+impl ServerSettings {
+    /// Fallback for embedders that pass only `AuthKeys`, so equal keys share secrets.
+    fn derived(keys: &AuthKeys) -> Self {
+        let derive = |label: &str| -> [u8; 32] {
+            keys.digest(label)
+                .try_into()
+                .expect("hmac-sha256 is 32 bytes")
+        };
+        Self {
+            public_url: String::new(),
+            development: false,
+            secret_keys: vec![derive("ecom:idempotency-response-key")],
+            signing_key: derive("ecom:signing-key"),
+        }
+    }
 }
 
 impl AppState {
     pub fn new(db: Db, keys: AuthKeys, kernel: Kernel) -> Self {
-        Self { db, keys, kernel }
+        let settings = Arc::new(ServerSettings::derived(&keys));
+        Self {
+            db,
+            keys,
+            kernel,
+            settings,
+        }
+    }
+
+    pub fn with_settings(mut self, settings: ServerSettings) -> Self {
+        self.settings = Arc::new(settings);
+        self
     }
 
     /// Foundation tests boot without a live plugin host. Ports stay unimplemented.
@@ -21,7 +59,7 @@ impl AppState {
             db.clone(),
             Arc::new(Plugins::new(Arc::new(EmptyPluginHost))),
         );
-        Self { db, keys, kernel }
+        Self::new(db, keys, kernel)
     }
 
     /// Catalog tests and the running server share the first-slice port assembly.
@@ -40,6 +78,6 @@ impl AppState {
         let plugins = Arc::new(Plugins::new(Arc::new(EmptyPluginHost)));
         ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins.clone()));
         let kernel = Kernel::with_ports(db.clone(), plugins, ports);
-        Self { db, keys, kernel }
+        Self::new(db, keys, kernel)
     }
 }

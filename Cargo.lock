@@ -1513,6 +1513,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "ecom-api",
  "ecom-catalog",
  "ecom-checkout",
@@ -1531,10 +1532,12 @@ dependencies = [
  "ecom-test-support",
  "figment",
  "http-body-util",
+ "rand 0.8.8",
  "sea-orm",
  "serde",
  "serde_json",
  "tokio",
+ "toml 0.8.23",
  "tower",
  "uuid",
 ]

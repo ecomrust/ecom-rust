@@ -1,10 +1,14 @@
 mod config;
 mod portals;
+pub mod secrets;
 
 pub use config::PortalsConfig;
 pub use portals::router;
 
-pub use config::{Config, DatabaseConfig, PluginsConfig, ServerConfig, load_config, validate_mode};
+pub use config::{
+    AuthConfig, Config, DatabaseConfig, KeyEntry, PluginsConfig, SecretsConfig, ServerConfig,
+    load_config, validate_mode,
+};
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
@@ -59,8 +63,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = prepare_data_plane(&config).await?;
     let mut api = None;
     if let Some(pool) = pool {
-        // shortcut: process-local JWT keys, persist signing keys when operators need tokens to survive restart
-        let keys = ecom_identity::AuthKeys::generate().map_err(|e| e.to_string())?;
+        let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
@@ -70,7 +73,8 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             commerce_ports(db, std::sync::Arc::new(host.plugins())),
         );
         let _ = kernel.plugins.snapshot();
-        let state = ecom_api::AppState::new(kernel.db.clone(), keys, kernel);
+        let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys, kernel)
+            .with_settings(secrets.settings);
         api = Some(state);
     }
     let app = router(&config, api)?;

@@ -2,6 +2,7 @@ pub mod access;
 pub mod api_keys;
 pub mod credentials;
 pub mod customer;
+pub mod sessions;
 pub mod setup;
 pub mod sql;
 pub mod tokens;

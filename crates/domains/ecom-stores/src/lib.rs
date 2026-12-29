@@ -159,6 +159,26 @@ pub async fn create_store(tx: &mut Tx, input: NewStore) -> Result<CreatedStore, 
     })
 }
 
+/// The name of the transaction's store, or `None` when it is gone.
+pub async fn store_name(tx: &Tx) -> Result<Option<String>, StoreError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => "SELECT name FROM stores WHERE id = $1::uuid AND deleted_at IS NULL",
+        Dialect::Sqlite => "SELECT name FROM stores WHERE id = ? AND deleted_at IS NULL",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            sql::backend(tx.dialect()),
+            sql,
+            [sql::uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(|e| StoreError(e.to_string()))?;
+    row.map(|row| row.try_get("", "name"))
+        .transpose()
+        .map_err(|e| StoreError(e.to_string()))
+}
+
 fn default_currency(country: &str) -> &'static str {
     match country {
         "US" => "USD",

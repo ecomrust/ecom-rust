@@ -12,7 +12,7 @@ use axum::Router;
 use ecom_kernel::permissions::PermissionKey;
 
 pub use error::ApiError;
-pub use state::AppState;
+pub use state::{AppState, ServerSettings};
 
 pub fn build_router(state: AppState) -> Router {
     let store = SurfaceRouter::new(Surface::Store, state.clone())
@@ -76,7 +76,9 @@ pub fn build_router(state: AppState) -> Router {
     let admin = SurfaceRouter::new(Surface::Admin, state)
         .layer_group(Group::Public)
         .get("/openapi.json", Access::Public, openapi::admin_openapi)
-        .post("/auth/login", Access::Public, surfaces::admin::login)
+        .post("/auth/login", Access::Public, surfaces::admin::auth::login)
+        .layer_group(Group::Account)
+        .get("/me", Access::Authenticated, surfaces::admin::auth::me)
         .layer_group(Group::Tenant)
         .get(
             "/",

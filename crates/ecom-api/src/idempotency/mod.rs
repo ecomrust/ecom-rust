@@ -11,7 +11,6 @@ use ecom_kernel::TenantContext;
 use rand::RngCore;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -114,7 +113,7 @@ pub async fn claim(
             .await
             .map_err(|_| ApiError::internal())?;
         if let Some(row) = load_row(&tx, surface, &hash, key).await? {
-            let outcome = decide(&tx, &row, fingerprint).await?;
+            let outcome = decide(&state.settings.secret_keys, &tx, &row, fingerprint).await?;
             match outcome {
                 Decision::Retry => {
                     tx.commit().await.map_err(|_| ApiError::internal())?;
@@ -163,6 +162,7 @@ struct StoredRow {
 }
 
 async fn decide(
+    keys: &[[u8; 32]],
     tx: &ecom_kernel::Tx,
     row: &StoredRow,
     fingerprint: &[u8],
@@ -175,7 +175,7 @@ async fn decide(
         return Ok(Decision::Error(ApiError::idempotency_reused()));
     }
     if row.status == "completed" {
-        return Ok(Decision::Replay(replay_response(row)?));
+        return Ok(Decision::Replay(replay_response(keys, row)?));
     }
     if row.status == "in_progress" && row.lease_live {
         return Ok(Decision::Error(ApiError::idempotency_in_progress()));
@@ -192,13 +192,13 @@ async fn decide(
     Ok(Decision::Error(ApiError::idempotency_in_progress()))
 }
 
-fn replay_response(row: &StoredRow) -> Result<Response, ApiError> {
+fn replay_response(keys: &[[u8; 32]], row: &StoredRow) -> Result<Response, ApiError> {
     let status = row
         .response_status
         .and_then(|code| StatusCode::from_u16(code as u16).ok())
         .unwrap_or(StatusCode::OK);
     let body = match &row.response_body {
-        Some(cipher) => decrypt(cipher)?,
+        Some(cipher) => decrypt(keys, cipher)?,
         None => Vec::new(),
     };
     let mut response = Response::new(Body::from(body));
@@ -246,7 +246,7 @@ pub async fn finish(
         tx.commit().await.map_err(|_| ApiError::internal())?;
         return Ok(());
     }
-    let cipher = encrypt(body)?;
+    let cipher = encrypt(&state.settings.secret_keys, body)?;
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -509,8 +509,9 @@ async fn store_response(
     Ok(())
 }
 
-fn encrypt(plain: &[u8]) -> Result<Vec<u8>, ApiError> {
-    let cipher = Aes256GcmSiv::new_from_slice(secret_key()).map_err(|_| ApiError::internal())?;
+fn encrypt(keys: &[[u8; 32]], plain: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let key = keys.first().ok_or_else(ApiError::internal)?;
+    let cipher = Aes256GcmSiv::new_from_slice(key).map_err(|_| ApiError::internal())?;
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
     let mut out = nonce.to_vec();
@@ -524,74 +525,19 @@ fn encrypt(plain: &[u8]) -> Result<Vec<u8>, ApiError> {
     Ok(out)
 }
 
-fn decrypt(blob: &[u8]) -> Result<Vec<u8>, ApiError> {
+fn decrypt(keys: &[[u8; 32]], blob: &[u8]) -> Result<Vec<u8>, ApiError> {
     if blob.len() < 12 {
         return Err(ApiError::internal());
     }
-    let cipher = Aes256GcmSiv::new_from_slice(secret_key()).map_err(|_| ApiError::internal())?;
-    cipher
-        .decrypt(
-            &Nonce::try_from(&blob[..12]).map_err(|_| ApiError::internal())?,
-            &blob[12..],
-        )
-        .map_err(|_| ApiError::internal())
-}
-
-fn secret_key() -> &'static [u8; 32] {
-    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
-    KEY.get_or_init(|| {
-        if let Ok(raw) = std::env::var("ECOM_SECRETS__KEYS") {
-            if let Some(encoded) = raw
-                .split(',')
-                .next()
-                .and_then(|part| part.split(':').nth(1))
-            {
-                if let Ok(bytes) = base64_decode(encoded) {
-                    if bytes.len() == 32 {
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(&bytes);
-                        return key;
-                    }
-                }
-            }
-        }
-        let mut key = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut key);
-        key
-    })
-}
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
-    // Accept standard base64 without pulling another API surface into the handler.
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| *b != b'=' && !b.is_ascii_whitespace())
-        .collect();
-    let mut out = Vec::new();
-    for chunk in clean.chunks(4) {
-        let mut buf = [0u8; 4];
-        for (i, b) in chunk.iter().enumerate() {
-            buf[i] = val(*b).ok_or(())?;
-        }
-        out.push((buf[0] << 2) | (buf[1] >> 4));
-        if chunk.len() > 2 {
-            out.push((buf[1] << 4) | (buf[2] >> 2));
-        }
-        if chunk.len() > 3 {
-            out.push((buf[2] << 6) | buf[3]);
-        }
-    }
-    Ok(out)
+    let nonce = Nonce::try_from(&blob[..12]).map_err(|_| ApiError::internal())?;
+    keys.iter()
+        .find_map(|key| {
+            Aes256GcmSiv::new_from_slice(key)
+                .ok()?
+                .decrypt(&nonce, &blob[12..])
+                .ok()
+        })
+        .ok_or_else(ApiError::internal)
 }
 
 fn backend(dialect: ecom_db::Dialect) -> DatabaseBackend {
