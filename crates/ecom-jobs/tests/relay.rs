@@ -35,7 +35,7 @@ async fn relay_claims_pending_outbox_row() {
         .expect("emit");
     tx.commit().await.expect("commit");
 
-    let claimed = ecom_jobs::relay_once(db.db(), "foundation-relay")
+    let claimed = ecom_jobs::relay(db.db(), "foundation-relay", 200, |_| async { Ok(()) })
         .await
         .expect("relay");
     assert!(claimed >= 1, "relay must claim the pending outbox row");

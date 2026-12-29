@@ -110,7 +110,6 @@ async fn prepare_data_plane(
         let pool = ecom_db::connect(url).await?;
         ecom_db::assert_app_role(&pool).await?;
         ecom_db::require_migrated(&pool).await?;
-        let _ = ecom_jobs::relay_once(&pool, "ecom-app").await;
         return Ok(Some(pool));
     }
     if config.mode == "production" {

@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 35] = [
+const TENANT_TABLES: [&str; 36] = [
     "channels",
     "markets",
     "outbox_events",
@@ -39,6 +39,7 @@ const TENANT_TABLES: [&str; 35] = [
     "customer_credentials",
     "customer_sessions",
     "number_sequences",
+    "event_deliveries",
 ];
 
 fn require_postgres_isolation() {
@@ -114,6 +115,19 @@ async fn seed_store_rows(db: &TestDb, store_id: Uuid, tag: &str) {
     ))
     .await
     .expect("insert outbox event");
+
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO event_deliveries (store_id, id, event_id, subscriber, completed_at, created_at, updated_at) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, 'isolation.probe', now(), now(), now())",
+        [
+            store_id.to_string().into(),
+            Uuid::now_v7().to_string().into(),
+            Uuid::now_v7().to_string().into(),
+        ],
+    ))
+    .await
+    .expect("insert event delivery");
 
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,

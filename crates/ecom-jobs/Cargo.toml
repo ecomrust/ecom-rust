@@ -17,6 +17,7 @@ ecom-db = { path = "../ecom-db" }
 sea-orm = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "sqlite", "runtime-tokio", "tls-rustls", "migrate"] }
 tokio = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 ecom-kernel = { path = "../ecom-kernel" }

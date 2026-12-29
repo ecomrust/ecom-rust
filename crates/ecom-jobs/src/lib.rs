@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod relay;
+mod sql;
 
 pub use backend::setup;
-pub use relay::{claim_pending, relay_once};
+pub use relay::{OutboxRow, finish_outbox, lease_outbox, relay};

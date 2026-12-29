@@ -1,0 +1,192 @@
+use ecom_db::{Dialect, Pool};
+use ecom_jobs::{finish_outbox, lease_outbox, relay};
+use ecom_kernel::{Db, TenantContext};
+use ecom_test_support::{TestDb, seed_two_stores};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
+use uuid::Uuid;
+
+fn backend(pool: &Pool) -> DatabaseBackend {
+    match pool.dialect() {
+        Dialect::Postgres => DatabaseBackend::Postgres,
+        Dialect::Sqlite => DatabaseBackend::Sqlite,
+    }
+}
+
+fn uuid(pool: &Pool, id: Uuid) -> Value {
+    match pool.dialect() {
+        Dialect::Postgres => id.to_string().into(),
+        Dialect::Sqlite => id.as_bytes().to_vec().into(),
+    }
+}
+
+fn pick<'a>(pool: &Pool, postgres: &'a str, sqlite: &'a str) -> &'a str {
+    match pool.dialect() {
+        Dialect::Postgres => postgres,
+        Dialect::Sqlite => sqlite,
+    }
+}
+
+async fn fixture() -> (TestDb, Db, TenantContext) {
+    let test = TestDb::new().await;
+    let seeded = seed_two_stores(test.db()).await.unwrap();
+    let db = Db::new(test.db().clone());
+    (test, db, TenantContext::new(seeded.store_a, "system:test"))
+}
+
+async fn emit(db: &Db, ctx: &TenantContext, name: &str) -> Uuid {
+    let mut tx = db.begin(ctx).await.unwrap();
+    let id = tx.emit(name, "{}").await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn column(db: &Db, ctx: &TenantContext, id: Uuid, name: &str) -> String {
+    let pool = db.pool();
+    let sql = match pool.dialect() {
+        Dialect::Postgres => format!(
+            "SELECT COALESCE({name}::text, '') AS v FROM outbox_events WHERE store_id = $1::uuid AND id = $2::uuid"
+        ),
+        Dialect::Sqlite => format!(
+            "SELECT COALESCE(CAST({name} AS TEXT), '') AS v FROM outbox_events WHERE store_id = ? AND id = ?"
+        ),
+    };
+    let tx = db.begin_read(ctx).await.unwrap();
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(pool),
+            sql,
+            [uuid(pool, ctx.store_id()), uuid(pool, id)],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    row.try_get("", "v").unwrap()
+}
+
+async fn update(db: &Db, ctx: &TenantContext, postgres: &str, sqlite: &str) {
+    let pool = db.pool();
+    let sql = format!(
+        "UPDATE outbox_events SET {} WHERE store_id = {}",
+        pick(pool, postgres, sqlite),
+        pick(pool, "$1::uuid", "?")
+    );
+    let tx = db.begin(ctx).await.unwrap();
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(pool),
+            sql,
+            [uuid(pool, ctx.store_id())],
+        ))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn lease_two_workers_one_row() {
+    let (test, db, ctx) = fixture().await;
+    let id = emit(&db, &ctx, "store.updated").await;
+    let (a, b) = tokio::join!(
+        lease_outbox(test.db(), "a", 10),
+        lease_outbox(test.db(), "b", 10)
+    );
+    let rows: Vec<_> = a.unwrap().into_iter().chain(b.unwrap()).collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id, rows[0].store_id), (id, ctx.store_id()));
+    assert_eq!(rows[0].kind, "event");
+    assert_eq!(column(&db, &ctx, id, "status").await, "claimed");
+    assert_eq!(column(&db, &ctx, id, "dispatched_at").await, "");
+    assert!(lease_outbox(test.db(), "c", 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn finish_replay_is_noop() {
+    let (test, db, ctx) = fixture().await;
+    let id = emit(&db, &ctx, "store.updated").await;
+    let row = lease_outbox(test.db(), "a", 10).await.unwrap().remove(0);
+    let (first, second) = tokio::join!(
+        finish_outbox(test.db(), &row, None),
+        finish_outbox(test.db(), &row, None)
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let dispatched = column(&db, &ctx, id, "dispatched_at").await;
+    assert!(!finish_outbox(test.db(), &row, Some("late")).await.unwrap());
+    assert_eq!(column(&db, &ctx, id, "status").await, "dispatched");
+    assert_eq!(column(&db, &ctx, id, "dispatched_at").await, dispatched);
+    assert_eq!(column(&db, &ctx, id, "attempts").await, "0");
+}
+
+#[tokio::test]
+async fn expired_lease_moves_to_a_new_worker() {
+    let (test, db, ctx) = fixture().await;
+    let id = emit(&db, &ctx, "store.updated").await;
+    let stale = lease_outbox(test.db(), "a", 10).await.unwrap().remove(0);
+    update(
+        &db,
+        &ctx,
+        "claimed_until = now() - interval '1 second'",
+        "claimed_until = datetime('now', '-1 second')",
+    )
+    .await;
+    let fresh = lease_outbox(test.db(), "a", 10).await.unwrap().remove(0);
+    assert!(!finish_outbox(test.db(), &stale, None).await.unwrap());
+    assert_eq!(column(&db, &ctx, id, "status").await, "claimed");
+    assert!(finish_outbox(test.db(), &fresh, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn failed_delivery_reschedules_then_fails() {
+    let (test, db, ctx) = fixture().await;
+    let id = emit(&db, &ctx, "store.updated").await;
+    let count = relay(test.db(), "a", 10, |_| async { Err("boom".to_string()) })
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(column(&db, &ctx, id, "status").await, "pending");
+    assert_eq!(column(&db, &ctx, id, "attempts").await, "1");
+    assert_eq!(column(&db, &ctx, id, "last_error").await, "boom");
+
+    update(
+        &db,
+        &ctx,
+        "available_at = now() + interval '1 hour'",
+        "available_at = datetime('now', '+1 hour')",
+    )
+    .await;
+    assert!(lease_outbox(test.db(), "a", 10).await.unwrap().is_empty());
+
+    update(
+        &db,
+        &ctx,
+        "attempts = 19, available_at = now()",
+        "attempts = 19, available_at = datetime('now')",
+    )
+    .await;
+    relay(test.db(), "a", 10, |_| async { Err("again".to_string()) })
+        .await
+        .unwrap();
+    assert_eq!(column(&db, &ctx, id, "status").await, "failed");
+}
+
+#[tokio::test]
+async fn enqueue_writes_a_job_with_the_transaction() {
+    let (test, db, ctx) = fixture().await;
+    let mut tx = db.begin(&ctx).await.unwrap();
+    tx.enqueue("orders.settle", "{}").await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(lease_outbox(test.db(), "a", 10).await.unwrap().is_empty());
+
+    let mut tx = db.begin(&ctx).await.unwrap();
+    assert!(tx.enqueue("  ", "{}").await.is_err());
+    let id = tx.enqueue(" orders.settle ", r#"{"n":1}"#).await.unwrap();
+    tx.commit().await.unwrap();
+    let row = lease_outbox(test.db(), "a", 10).await.unwrap().remove(0);
+    assert_eq!(row.id, id);
+    assert_eq!(
+        (row.kind.as_str(), row.name.as_str()),
+        ("job", "orders.settle")
+    );
+    assert!(row.payload.contains("\"n\""));
+}

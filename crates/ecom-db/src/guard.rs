@@ -39,6 +39,7 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "customer_credentials",
         "customer_sessions",
         "number_sequences",
+        "event_deliveries",
     ];
     let touches_tenant = TABLES.iter().any(|table| {
         lower.contains(&format!(" {table} "))

@@ -11,6 +11,7 @@ mod m20261228_000010_commerce_catalog;
 mod m20261228_000011_commerce_purchase;
 mod m20261229_000012_list_store_ids;
 mod m20261229_000013_market_return_window;
+mod m20261229_000014_lease_outbox;
 
 use sea_orm_migration::prelude::*;
 
@@ -33,6 +34,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000011_commerce_purchase::Migration),
             Box::new(m20261229_000012_list_store_ids::Migration),
             Box::new(m20261229_000013_market_return_window::Migration),
+            Box::new(m20261229_000014_lease_outbox::Migration),
         ]
     }
 }
