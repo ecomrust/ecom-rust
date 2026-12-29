@@ -337,6 +337,26 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::orders_payments,
         )
         .post(
+            "/orders/{id}/payments/{payment_id}/capture",
+            Access::Permission(PermissionKey::from_static("write_payments")),
+            surfaces::admin::payments::payments_capture,
+        )
+        .post(
+            "/orders/{id}/payments/{payment_id}/void",
+            Access::Permission(PermissionKey::from_static("write_payments")),
+            surfaces::admin::payments::payments_void,
+        )
+        .get(
+            "/orders/{id}/refunds",
+            Access::Permission(PermissionKey::from_static("read_refunds")),
+            surfaces::admin::payments::refunds_index,
+        )
+        .post(
+            "/orders/{id}/refunds",
+            Access::Permission(PermissionKey::from_static("write_refunds")),
+            surfaces::admin::payments::refunds_create,
+        )
+        .post(
             "/orders/{id}/cancel",
             Access::Permission(PermissionKey::from_static("write_orders")),
             surfaces::admin::orders_cancel,

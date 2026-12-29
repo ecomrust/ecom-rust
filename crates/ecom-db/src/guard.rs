@@ -61,6 +61,8 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "stock_reservations",
         "payment_methods",
         "payments",
+        "payment_captures",
+        "refunds",
         "customer_credentials",
         "customer_sessions",
         "number_sequences",

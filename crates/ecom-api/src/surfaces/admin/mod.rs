@@ -3,6 +3,7 @@ mod catalog;
 pub mod delivery;
 pub mod fulfillments;
 mod inventory;
+pub mod payments;
 pub mod pricing;
 mod settings;
 
@@ -106,12 +107,17 @@ pub async fn orders_payments(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
     let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
-    ecom_orders::admin_order(&tx, &state.kernel.ports, id)
+    let order = ecom_orders::admin_order(&tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
     let payments = ecom_payments::reads::for_order(&tx, id)
         .await
         .map_err(ApiError::from_workflow)?;
+    let actions = ecom_payments::lifecycle::actions(&tx, id, &order.status)
+        .await
+        .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(purchase::list(payments.iter().map(purchase::payment_json).collect())))
+    Ok(Json(purchase::list(
+        payments.iter().map(|p| purchase::admin_payment_json(p, &actions)).collect(),
+    )))
 }

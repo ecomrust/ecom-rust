@@ -974,6 +974,18 @@ pub async fn cart_payment(
     .await
     .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    if payment.status == ecom_payments::NOT_REQUIRED {
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "id": null,
+                "payment_method_id": method_id,
+                "status": payment.status,
+                "amount": payment.amount,
+                "currency": payment.currency,
+            })),
+        ));
+    }
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -1080,7 +1092,7 @@ pub async fn order_cancel(
     ecom_orders::authorize_shopper(&tx, order_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let order = ecom_orders::cancel_order(&mut tx, &state.kernel.ports, order_id)
+    let order = ecom_orders::shopper_cancel_order(&mut tx, &state.kernel.ports, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
     purchase::order_detail(tx, &order, true).await.map(Json)

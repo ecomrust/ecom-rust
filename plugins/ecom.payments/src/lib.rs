@@ -40,6 +40,19 @@ fn outcome_for(request: &ChargeRequest, reference: String) -> PaymentResult {
     succeeded(reference)
 }
 
+/// Offline changes only record what staff did, so they succeed even without a stored reference.
+fn modified(request: ModifyRequest) -> PaymentResult {
+    let reference = if request.reference.is_empty() {
+        format!("offline-{}", request.payment_id)
+    } else {
+        request.reference
+    };
+    PaymentResult {
+        operation_reference: Some(format!("offline-{}", request.operation_id)),
+        ..succeeded(reference)
+    }
+}
+
 fn unsupported<T>() -> Result<T, PluginError> {
     Err(PluginError::Unsupported)
 }
@@ -79,25 +92,25 @@ impl PaymentProvider for Payments {
     fn capture(
         _ctx: CallContext,
         _binding: Binding,
-        _request: ModifyRequest,
+        request: ModifyRequest,
     ) -> Result<PaymentResult, PluginError> {
-        unsupported()
+        Ok(modified(request))
     }
 
     fn void(
         _ctx: CallContext,
         _binding: Binding,
-        _request: ModifyRequest,
+        request: ModifyRequest,
     ) -> Result<PaymentResult, PluginError> {
-        unsupported()
+        Ok(modified(request))
     }
 
     fn refund(
         _ctx: CallContext,
         _binding: Binding,
-        _request: ModifyRequest,
+        request: ModifyRequest,
     ) -> Result<PaymentResult, PluginError> {
-        unsupported()
+        Ok(modified(request))
     }
 
     fn dashboard_url(_ctx: CallContext, _binding: Binding, _reference: String) -> Option<String> {
