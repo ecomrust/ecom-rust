@@ -1472,6 +1472,8 @@ version = "0.1.0"
 dependencies = [
  "ecom-cli",
  "ecom-test-support",
+ "sea-orm",
+ "serde_json",
  "tokio",
 ]
 

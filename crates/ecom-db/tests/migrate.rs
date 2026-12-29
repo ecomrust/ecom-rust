@@ -94,3 +94,32 @@ async fn migrate_postgres_requires_system_grant() {
         ))
         .await;
 }
+
+#[tokio::test]
+async fn list_store_ids_pages_live_stores_without_a_tenant() {
+    let db = TestDb::new().await;
+    let (conn, dialect) = (db.db().conn(), db.db().dialect());
+    let list = |after, limit| ecom_db::system::list_store_ids(conn, dialect, after, limit);
+    assert!(list(None, 2).await.unwrap().is_empty());
+    let seeded = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let mut ids = [seeded.store_a, seeded.store_b];
+    ids.sort();
+    // None and Some share one prepared statement, so alternate them.
+    assert_eq!(list(None, 10).await.unwrap(), ids);
+    assert_eq!(list(Some(ids[0]), 10).await.unwrap(), [ids[1]]);
+    assert_eq!(list(None, 1).await.unwrap(), [ids[0]]);
+
+    let tx = db.db().begin_tenant(ids[1], "test", false).await.unwrap();
+    tx.conn()
+        .execute_unprepared(&match dialect {
+            Dialect::Postgres => format!("UPDATE stores SET deleted_at = now() WHERE id = '{}'", ids[1]),
+            Dialect::Sqlite => format!(
+                "UPDATE stores SET deleted_at = datetime('now') WHERE id = x'{}'",
+                ids[1].simple()
+            ),
+        })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(list(None, 10).await.unwrap(), [ids[0]]);
+}

@@ -17,9 +17,10 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn spawn_server(url: &str, port: u16) -> std::process::Child {
+fn spawn_server(url: &str, port: u16, dir: &std::path::Path) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_ecom"))
         .arg("server")
+        .current_dir(dir)
         .env("ECOM_MODE", "development")
         .env("ECOM_DATABASE__URL", url)
         .env("ECOM_SERVER__BIND", format!("127.0.0.1:{port}"))
@@ -27,6 +28,16 @@ fn spawn_server(url: &str, port: u16) -> std::process::Child {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn ecom server")
+}
+
+fn work_dir() -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ecom-app-role-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 fn wait_exit(
@@ -49,7 +60,8 @@ fn wait_exit(
 
 fn health_ok(port: u16) -> bool {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
+    // The first boot compiles the bundled payments plugin.
+    while start.elapsed() < Duration::from_secs(120) {
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = stream.write_all(
                 b"GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -72,10 +84,12 @@ async fn server_starts_as_ecom_app() {
     }
     let db = TestDb::new().await;
     let port = free_port();
-    let mut child = spawn_server(db.app_url(), port);
+    let dir = work_dir();
+    let mut child = spawn_server(db.app_url(), port, &dir);
     let ok = health_ok(port);
     let _ = child.kill();
     let _ = child.wait();
+    let _ = std::fs::remove_dir_all(dir);
     assert!(ok, "server did not start as ecom_app");
 }
 
@@ -91,9 +105,11 @@ async fn server_refuses_owner_superuser_or_bypassrls() {
         db.bypassrls_url(),
     ] {
         let port = free_port();
-        let mut child = spawn_server(&url, port);
-        let status = wait_exit(&mut child, Duration::from_secs(8))
-            .unwrap_or_else(|| panic!("server kept running for refused URL {url}"));
+        let dir = work_dir();
+        let mut child = spawn_server(&url, port, &dir);
+        let status = wait_exit(&mut child, Duration::from_secs(8));
+        let _ = std::fs::remove_dir_all(dir);
+        let status = status.unwrap_or_else(|| panic!("server kept running for refused URL {url}"));
         assert!(
             !status.success(),
             "server started with a forbidden database role for {url}"

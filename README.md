@@ -52,3 +52,47 @@ admin/
 ```
 
 Every script, stylesheet, WebAssembly module, and font belongs in `assets/` and must be referenced as `/admin/assets/<name>`. Any other path under `/admin/` returns `index.html`. The content security policy allows only external scripts and stylesheets, so put module startup code in an external file such as `assets/boot.js`. Write `ecom_ui::STYLES` from a host build step into `assets/` to use the shared styles. Startup fails if `index.html`, its `<!--ecom-config-->` marker, or the `assets/` directory is missing.
+
+## Secrets
+
+In development, `ecom server` generates any missing keys and keeps them in `.ecom/dev-secrets.toml` in the working directory, readable only by its owner. Run the operator commands from that same directory so they share those keys. `server.public_url` defaults to `http://localhost` on the `server.bind` port.
+
+Production (`ECOM_MODE=production`) requires all five of these. Every key is 32 random bytes in standard base64, for example from `openssl rand -base64 32`.
+
+| Setting | Environment variable |
+| --- | --- |
+| `server.public_url` | `ECOM_SERVER__PUBLIC_URL` |
+| `auth.jwt_keys` | `ECOM_AUTH__JWT_KEYS` |
+| `auth.token_pepper` | `ECOM_AUTH__TOKEN_PEPPER` |
+| `secrets.keys` | `ECOM_SECRETS__KEYS` |
+| `secrets.signing_key` | `ECOM_SECRETS__SIGNING_KEY` |
+
+Key lists take `id:base64,id2:base64` in the environment, or tables in `ecom.toml`:
+
+```toml
+[auth]
+jwt_keys = [{ kid = "2026-12", key = "..." }]
+
+[secrets]
+keys = [{ id = "1", key = "..." }]
+```
+
+The first key in a list signs or encrypts, and later ones remain valid for verification or decryption during rotation. Changing `auth.token_pepper` invalidates existing API keys and refresh tokens.
+
+## First setup and API keys
+
+Until an account exists, `ecom server` prints `Setup URL: <public_url>/admin/setup?token=...`. Open it in the admin portal to create the owner and first store. Each start replaces the previous token. To get a new URL without restarting:
+
+```bash
+ecom setup token
+```
+
+Create the server-side publishable key for a storefront. The token alone goes to stdout:
+
+```bash
+ECOM_PUBLISHABLE_KEY=$(ecom api-keys create --name storefront --kind publishable --server-side)
+```
+
+`--channel CODE` binds a publishable key to a channel other than the default. Secret keys use `--kind secret --scopes read_products,read_orders` and default to read access. When several stores exist, pass `--store ID`. Both commands use `ECOM_DATABASE__URL` and the same secrets as the server.
+
+`ecom server` installs the bundled `ecom.payments` plugin on first boot.

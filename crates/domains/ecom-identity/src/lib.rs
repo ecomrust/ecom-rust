@@ -7,7 +7,9 @@ pub mod setup;
 pub mod sql;
 pub mod tokens;
 
-pub use api_keys::{CreatedApiKey, create as create_secret_key};
+pub use api_keys::{
+    CreatedApiKey, create as create_secret_key, create_publishable as create_publishable_key,
+};
 pub use credentials::{LoginResult, dummy_verify, hash_password, login, verify_password};
 pub use customer::{CustomerLogin, login as customer_login, register as customer_register, session_live};
 pub use setup::{

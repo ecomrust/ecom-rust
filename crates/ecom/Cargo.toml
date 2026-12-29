@@ -14,5 +14,7 @@ path = "src/main.rs"
 ecom-cli = { path = "../ecom-cli" }
 
 [dev-dependencies]
+sea-orm = { workspace = true }
+serde_json = { workspace = true }
 ecom-test-support = { path = "../ecom-test-support" }
 tokio = { workspace = true }

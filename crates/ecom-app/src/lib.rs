@@ -1,4 +1,5 @@
 mod config;
+pub mod operator;
 mod portals;
 pub mod secrets;
 
@@ -65,8 +66,16 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(pool) = pool {
         let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
+        host.ensure_bundled("ecom.payments").await?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
+        if ecom_identity::setup_required(&db).await? {
+            match operator::print_setup_url(&db, &secrets).await {
+                // Another node may finish setup between the check and the issue.
+                Err(_) if !ecom_identity::setup_required(&db).await? => {}
+                result => result?,
+            }
+        }
         let kernel = ecom_kernel::Kernel::with_ports(
             db.clone(),
             std::sync::Arc::new(host.plugins()),
