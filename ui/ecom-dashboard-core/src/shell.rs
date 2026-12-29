@@ -14,7 +14,7 @@ use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::{
     AdminClient, BASE_PATH, ClientError, Matched, NavEntry, PageFn, Permissions, Route, RouteCtx,
-    SessionState, TenantCtx, guard, match_path, navigation, text,
+    SessionState, TenantCtx, guard, match_path, registered_navigation, text,
 };
 
 const LAST_STORE: &str = "ecom.last_tenant.admin";
@@ -273,7 +273,7 @@ fn store_shell(app: App, store: String, stores: usize, pathname: Memo<String>) -
 }
 
 fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
-    let nav = navigation(&tenant.permissions);
+    let nav = registered_navigation(&tenant.permissions, |route| app.pages.contains_key(&route));
     let home = nav.first().map(|entry| tenant.href(entry.path));
     let store_name = tenant.me.current.as_ref().map(|store| store.name.clone());
 
@@ -361,7 +361,7 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
                     },
                     Matched::Page { route, store: Some(store), id } if store == tenant.api.store_id() => {
                         match route.permission() {
-                            Some(key) if !tenant.permissions.can(key) => {
+                            Some(key) if !route.allowed(&tenant.permissions) => {
                                 message(text("shell.forbidden").replace("{permission}", key))
                             }
                             _ => app.page(route, Some(tenant.clone()), id),
@@ -376,12 +376,7 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
 }
 
 fn text_nav(key: &'static str) -> String {
-    text(match key {
-        "products" => "nav.products",
-        "categories" => "nav.categories",
-        "options" => "nav.options",
-        _ => "nav.orders",
-    })
+    text(&format!("nav.{key}"))
 }
 
 fn is_under(path: &str, prefix: &str) -> bool {

@@ -498,10 +498,7 @@ impl StoreClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<T, ClientError> {
-        let route = path.split('?').next().unwrap_or(path);
-        if !path.starts_with('/') || route == "/auth" || route.starts_with("/auth/") {
-            return Err(ClientError::Decode(format!("not a store route: {route}")));
-        }
+        let route = store_route(path)?;
         let mut request = self.base(method, path);
         if let Some(body) = body {
             json_body(&mut request, &body)?;
@@ -512,13 +509,41 @@ impl StoreClient {
         self.client.authorized(request).await
     }
 
-    /// Uploads one file as multipart to `/files`, without an `Idempotency-Key`.
+    /// Uploads one public media file as multipart to `/files`, without an `Idempotency-Key`.
     pub async fn upload<T: DeserializeOwned>(
         &self,
         filename: &str,
         content_type: &str,
         bytes: &[u8],
     ) -> Result<T, ClientError> {
+        self.upload_to("/files", filename, content_type, bytes)
+            .await
+    }
+
+    /// Uploads one file to `/files` with an explicit visibility.
+    pub async fn upload_with_visibility<T: DeserializeOwned>(
+        &self,
+        visibility: Visibility,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<T, ClientError> {
+        let path = match visibility {
+            Visibility::Public => "/files",
+            Visibility::Private => "/files?visibility=private",
+        };
+        self.upload_to(path, filename, content_type, bytes).await
+    }
+
+    /// Uploads one file as the multipart part `file` to a store route such as `/imports/upload`.
+    pub async fn upload_to<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<T, ClientError> {
+        let route = store_route(path)?;
         let boundary = format!("ecom-{}", idempotency_key());
         let clean = |value: &str| value.replace(['\r', '\n', '"', '\\'], "_");
         let mut body = format!(
@@ -529,13 +554,28 @@ impl StoreClient {
         .into_bytes();
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let mut request = self.base("POST", "/files");
+        let mut request = self.base("POST", path);
         request.headers.push((
             "Content-Type",
             format!("multipart/form-data; boundary={boundary}"),
         ));
+        if route != "/files" {
+            request.headers.push(("Idempotency-Key", idempotency_key()));
+        }
         request.body = Some(body);
         self.client.authorized(request).await
+    }
+
+    /// Requests the signed URL and expiry of a file. The file itself is never fetched here.
+    pub async fn download(&self, path: &str) -> Result<Download, ClientError> {
+        let download: Download = self.get(path).await?;
+        let url = download.url.as_str();
+        let local = url.starts_with('/') && !url.starts_with("//");
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !(local || web) || url.chars().any(|ch| ch.is_control() || ch == '\\') {
+            return Err(ClientError::Decode("unsupported download url".into()));
+        }
+        Ok(download)
     }
 
     fn base(&self, method: &'static str, path: &str) -> Request {
@@ -547,6 +587,27 @@ impl StoreClient {
             include_credentials: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Public,
+    Private,
+}
+
+/// A short-lived link to a private file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Download {
+    pub url: String,
+    pub expires_at: String,
+}
+
+fn store_route(path: &str) -> Result<&str, ClientError> {
+    let route = path.split('?').next().unwrap_or(path);
+    if !path.starts_with('/') || route == "/auth" || route.starts_with("/auth/") {
+        return Err(ClientError::Decode(format!("not a store route: {route}")));
+    }
+    Ok(route)
 }
 
 fn json_body(request: &mut Request, body: &Value) -> Result<(), ClientError> {
