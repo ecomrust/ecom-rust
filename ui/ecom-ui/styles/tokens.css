@@ -39,7 +39,6 @@
   --eu-radius: 6px;
   --eu-radius-lg: 8px;
   --eu-sidebar-width: 240px;
-  --eu-sidebar-collapsed-width: 56px;
   --eu-control-height: 36px;
   --eu-row-height: 44px;
   --eu-duration-fast: 120ms;
@@ -278,12 +277,6 @@ th {
   gap: var(--eu-space-3);
   background: var(--eu-sidebar);
   color: var(--eu-sidebar-foreground);
-  transition: inline-size var(--eu-duration);
-}
-
-.eu-sidebar[data-state="collapsed"] {
-  inline-size: var(--eu-sidebar-collapsed-width);
-  padding-inline: var(--eu-space-2);
 }
 
 .eu-sidebar-content {
@@ -334,8 +327,7 @@ th {
 }
 
 @media (max-width: 767px) {
-  .eu-sidebar,
-  .eu-sidebar[data-state="collapsed"] {
+  .eu-sidebar {
     inline-size: 100%;
     min-block-size: 0;
     padding: var(--eu-space-2) var(--eu-space-3);

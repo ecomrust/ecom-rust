@@ -163,7 +163,6 @@ pub fn ErrorState(#[prop(into)] message: TextProp, on_retry: Callback<()>) -> im
 /// Sidebar that becomes a top-bar drawer below 768px.
 #[component]
 pub fn Sidebar(
-    #[prop(optional, into)] collapsed: Signal<bool>,
     #[prop(optional)] header: Option<AnyView>,
     #[prop(optional)] footer: Option<AnyView>,
     children: Children,
@@ -172,7 +171,6 @@ pub fn Sidebar(
     view! {
         <aside
             class="eu-sidebar"
-            data-state=move || if collapsed.get() { "collapsed" } else { "expanded" }
             data-open=move || open.get().to_string()
             on:keydown=move |event| {
                 if event.key() == "Escape" {
