@@ -12,6 +12,8 @@ pub struct Config {
     pub database: DatabaseConfig,
     #[serde(default)]
     pub plugins: PluginsConfig,
+    #[serde(default)]
+    pub portals: PortalsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +33,11 @@ pub struct PluginsConfig {
     pub allow_unsigned: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalsConfig {
+    pub admin_dir: Option<String>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -40,6 +47,7 @@ impl Default for Config {
             },
             database: DatabaseConfig::default(),
             plugins: PluginsConfig::default(),
+            portals: PortalsConfig::default(),
         }
     }
 }

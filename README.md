@@ -37,3 +37,18 @@ cargo run -p ecom -- server
 ```
 
 A development `ecom server` still serves `GET /health/live` on `0.0.0.0:8080` when no database URL is set. A data-plane start needs a migrated database and the `ecom_app` URL.
+
+## Admin portal
+
+Set `portals.admin_dir` in `ecom.toml`, or `ECOM_PORTALS__ADMIN_DIR`, to a built admin portal directory to serve it at `/admin/`. Without it, `/admin/` answers 503. The directory is read once at startup and must look like this:
+
+```text
+admin/
+├── index.html        # contains <!--ecom-config-->
+└── assets/
+    ├── boot.js
+    ├── app.wasm
+    └── tokens.css
+```
+
+Every script, stylesheet, WebAssembly module, and font belongs in `assets/` and must be referenced as `/admin/assets/<name>`. Any other path under `/admin/` returns `index.html`. The content security policy allows only external scripts and stylesheets, so put module startup code in an external file such as `assets/boot.js`. Write `ecom_ui::STYLES` from a host build step into `assets/` to use the shared styles. Startup fails if `index.html`, its `<!--ecom-config-->` marker, or the `assets/` directory is missing.

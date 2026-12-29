@@ -1,0 +1,17 @@
+{
+  "shell.loading": "Loading",
+  "shell.skip": "Skip to content",
+  "shell.account": "Account",
+  "shell.sign_out": "Sign out",
+  "shell.switch_store": "Switch store",
+  "shell.load_error": "Could not load this page. Retry, or sign in again if the session expired.",
+  "shell.not_found": "This page does not exist.",
+  "shell.no_access": "You do not have access to this store.",
+  "shell.forbidden": "You need the {permission} permission to open this page.",
+  "shell.nothing_available": "No sections are available to your account in this store.",
+  "shell.stores": "Choose store",
+  "nav.products": "Products",
+  "nav.categories": "Categories",
+  "nav.options": "Options",
+  "nav.orders": "Orders"
+}

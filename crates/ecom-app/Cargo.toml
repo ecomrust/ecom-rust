@@ -28,6 +28,7 @@ ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
 figment = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
@@ -35,7 +36,6 @@ async-trait = { workspace = true }
 ecom-test-support = { path = "../ecom-test-support" }
 http-body-util = { workspace = true }
 sea-orm = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tower = { workspace = true }
 uuid = { workspace = true }
