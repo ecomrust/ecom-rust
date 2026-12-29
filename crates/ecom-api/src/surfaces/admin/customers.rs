@@ -155,3 +155,14 @@ pub async fn customer_addresses_destroy(State(state): State<AppState>, Path((id,
     done(tx, deleted).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[utoipa::path(get, path = "/api/v1/admin/customers/{id}/store_credits", params(("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "Customer store credits")), tag = "admin")]
+pub async fn customer_store_credits_index(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Reply {
+    let paging = Params::of(&req).paging()?;
+    let tx = read(&state, req).await?;
+    ecom_customers::show(&tx, id).await.map_err(ApiError::from_workflow)?;
+    let page = ecom_pricing::list_store_credits(&tx, Some(id), super::loyalty::paging(paging.cursor, paging.limit))
+        .await
+        .map_err(ApiError::from_workflow)?;
+    super::loyalty::credits(tx, page).await
+}

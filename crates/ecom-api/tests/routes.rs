@@ -302,6 +302,7 @@ fn loyalty_routes_declare_their_access() {
         (".post(", "/gift_cards/{id}/cancel", "write_gift_cards"),
         (".delete(", "/gift_cards/{id}", "write_gift_cards"),
         (".get(", "/store_credits", "read_store_credits"),
+        (".get(", "/customers/{id}/store_credits", "read_store_credits"),
         (".post(", "/customers/{id}/store_credits", "write_store_credits"),
         (".delete(", "/customers/{id}/store_credits/{credit_id}", "write_store_credits"),
     ] {

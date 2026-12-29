@@ -104,6 +104,16 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::account::customer_me_orders_show,
         )
         .get(
+            "/customers/me/gift_cards",
+            Access::Customer,
+            surfaces::store::account::customer_me_gift_cards_index,
+        )
+        .get(
+            "/customers/me/store_credits",
+            Access::Customer,
+            surfaces::store::account::customer_me_store_credits_index,
+        )
+        .get(
             "/delivery_methods",
             Access::Storefront,
             surfaces::store::delivery_methods_index,
@@ -543,6 +553,11 @@ pub fn build_router(state: AppState) -> Router {
             "/store_credits",
             Access::Permission(PermissionKey::from_static("read_store_credits")),
             surfaces::admin::loyalty::store_credits_index,
+        )
+        .get(
+            "/customers/{id}/store_credits",
+            Access::Permission(PermissionKey::from_static("read_store_credits")),
+            surfaces::admin::customers::customer_store_credits_index,
         )
         .post(
             "/customers/{id}/store_credits",

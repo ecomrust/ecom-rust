@@ -277,3 +277,59 @@ async fn other_store_cannot_read_gift_cards() {
     }
     assert_eq!(shop.admin("GET", &path, Value::Null).await["amount"], "20.00");
 }
+
+#[tokio::test]
+async fn customer_balance_reads() {
+    let shop = Shop::new("JP").await;
+    let (ada, ada_auth) = shop.register("ada@example.com").await;
+    let (bob, bob_auth) = shop.register("bob@example.com").await;
+    let card = shop.admin("POST", "/gift_cards", json!({"amount": "2000", "customer_id": ada, "expires_at": "2099-12-31"})).await;
+    shop.admin("POST", "/gift_cards", json!({"amount": "500"})).await;
+    shop.admin("POST", "/gift_cards", json!({"amount": "700", "customer_id": bob})).await;
+    let credit = shop.admin("POST", &format!("/customers/{ada}/store_credits"), json!({"amount": "900", "memo": "internal"})).await;
+    shop.admin("POST", &format!("/customers/{bob}/store_credits"), json!({"amount": "100"})).await;
+
+    let me = [("authorization", ada_auth.as_str())];
+    let (status, cards) = shop.store("GET", "/customers/me/gift_cards", &me, Value::Null).await;
+    assert_eq!(status, 200, "{cards}");
+    assert_eq!(rows(&cards).len(), 1);
+    assert_eq!((&rows(&cards)[0]["code"], &rows(&cards)[0]["amount_remaining"]), (&card["code"], &json!("2000")));
+    assert_eq!(rows(&cards)[0]["expires_at"], "2099-12-31T00:00:00.000Z");
+    let (status, mine) = shop.store("GET", "/customers/me/store_credits", &me, Value::Null).await;
+    assert_eq!(status, 200, "{mine}");
+    assert_eq!(rows(&mine).len(), 1);
+    assert_eq!((&rows(&mine)[0]["id"], &rows(&mine)[0]["amount_remaining"]), (&credit["id"], &json!("900")));
+    assert!(rows(&mine)[0].get("memo").is_none());
+    let (_, theirs) = shop.store("GET", "/customers/me/store_credits", &[("authorization", &bob_auth)], Value::Null).await;
+    assert_eq!(rows(&theirs)[0]["amount"], "100");
+    for path in ["/customers/me/gift_cards", "/customers/me/store_credits"] {
+        assert_eq!(shop.store("GET", path, &[], Value::Null).await.0, 401);
+    }
+
+    let path = format!("/customers/{ada}/store_credits");
+    let reader = shop.key(shop.store_id, &["read_store_credits"]).await;
+    let (status, listed) = shop.keyed(&reader, "GET", &path, Value::Null).await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(rows(&listed).len(), 1);
+    assert_eq!(rows(&listed)[0]["memo"], "internal");
+    let other = shop.key(shop.store_id, &["read_customers"]).await;
+    assert_eq!(shop.keyed(&other, "GET", &path, Value::Null).await.0, 403);
+    assert_eq!(shop.staff("GET", &format!("/customers/{}/store_credits", Uuid::now_v7()), Value::Null).await.0, 404);
+
+    // Spending a gift card in a zero-decimal currency keeps whole amounts.
+    let product = shop.admin("POST", "/products", json!({"name": "Mug", "price": {"amount": "3000", "currency": "JPY"}, "stock": 5})).await;
+    shop.admin("POST", &format!("/products/{}/activate", id(&product)), json!({})).await;
+    let (_, cart) = shop.store("POST", "/carts", &[], json!({})).await;
+    let token = cart["token"].as_str().unwrap();
+    let headers = [("x-ecom-cart-token", token), ("authorization", ada_auth.as_str())];
+    let at = format!("/carts/{}", id(&cart));
+    shop.store("POST", &format!("{at}/items"), &headers, json!({"variant_id": product["default_variant_id"], "quantity": 1})).await;
+    assert_eq!(shop.store("POST", &format!("{at}/associate"), &headers, json!({})).await.0, 200);
+    let (status, applied) = shop.store("POST", &format!("{at}/discount_codes"), &headers, json!({"code": card["code"]})).await;
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!((&applied["gift_card_total"], &applied["store_credit_total"], &applied["amount_due"]), (&json!("2000"), &json!("0"), &json!("1000")));
+    let (_, cards) = shop.store("GET", "/customers/me/gift_cards", &me, Value::Null).await;
+    assert_eq!(rows(&cards)[0]["amount_remaining"], "0");
+    let (_, mine) = shop.store("GET", "/customers/me/store_credits", &me, Value::Null).await;
+    assert_eq!(rows(&mine).len(), 1);
+}
