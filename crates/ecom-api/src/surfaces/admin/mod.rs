@@ -1,5 +1,6 @@
 pub mod auth;
 mod catalog;
+pub mod delivery;
 mod inventory;
 mod settings;
 

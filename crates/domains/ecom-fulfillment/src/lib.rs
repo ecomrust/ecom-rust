@@ -1,0 +1,81 @@
+//! Delivery setup and the rates quoted for carts.
+
+mod calculator;
+mod config;
+mod quoting;
+mod sql;
+
+use std::sync::Arc;
+
+use ecom_kernel::ports::FulfillmentPort;
+use ecom_kernel::ports::dto::{
+    DeliveryPlan, DeliveryRateView, FulfillmentView, PurchaseView, Requirement, StockLine,
+};
+use ecom_kernel::{Db, Plugins, TenantContext, Tx};
+use uuid::Uuid;
+
+pub use config::*;
+use sql::Result;
+
+#[derive(Clone)]
+pub struct Fulfillment {
+    db: Db,
+    plugins: Arc<Plugins>,
+}
+
+impl Fulfillment {
+    pub fn new(db: Db, plugins: Arc<Plugins>) -> Self {
+        Self { db, plugins }
+    }
+}
+
+#[async_trait::async_trait]
+impl FulfillmentPort for Fulfillment {
+    async fn quote(&self, tenant: &TenantContext, purchase: &PurchaseView) -> Result<DeliveryPlan> {
+        quoting::quote(self, tenant, purchase).await
+    }
+
+    async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>> {
+        quoting::requirements(tx, owner).await
+    }
+
+    async fn finalize(&self, tx: &mut Tx, order: Uuid) -> Result<()> {
+        quoting::finalize(tx, order).await
+    }
+
+    async fn stock_lines(&self, tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {
+        quoting::stock_lines(tx, owner).await
+    }
+
+    async fn plan(
+        &self,
+        tx: &mut Tx,
+        cart: Uuid,
+        plan: &DeliveryPlan,
+        method: Option<Uuid>,
+    ) -> Result<Option<DeliveryRateView>> {
+        quoting::plan(tx, cart, plan, method).await
+    }
+
+    async fn is_stale(&self, tx: &Tx, cart: Uuid) -> Result<bool> {
+        quoting::is_stale(tx, cart).await
+    }
+
+    async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {
+        quoting::require_method(tx, cart, method).await
+    }
+
+    async fn select_rate(
+        &self,
+        tx: &mut Tx,
+        cart: Uuid,
+        fulfillment: Uuid,
+        rate: Uuid,
+    ) -> Result<DeliveryRateView> {
+        quoting::select_rate(tx, cart, fulfillment, rate).await
+    }
+
+    async fn fulfillments(&self, tx: &Tx, owner: Uuid) -> Result<Vec<FulfillmentView>> {
+        quoting::fulfillments(tx, owner).await
+    }
+}

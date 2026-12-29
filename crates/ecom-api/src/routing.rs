@@ -17,6 +17,7 @@ pub enum Access {
     Public,
     Authenticated,
     Permission(PermissionKey),
+    AnyPermission(&'static [&'static str]),
     Storefront,
     Customer,
     Purchase,

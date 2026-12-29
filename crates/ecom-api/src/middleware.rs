@@ -1201,6 +1201,12 @@ fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
             .permissions
             .require(key)
             .map_err(|_| ApiError::access_denied()),
+        Access::AnyPermission(keys) => {
+            let held = keys
+                .iter()
+                .any(|key| auth.permissions.contains(&ecom_kernel::permissions::PermissionKey::from_static(key)));
+            if held { Ok(()) } else { Err(ApiError::access_denied()) }
+        }
     }
 }
 

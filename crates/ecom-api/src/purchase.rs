@@ -44,6 +44,29 @@ fn line_json(item: &LineBody) -> Value {
     })
 }
 
+fn fulfillment_json(fulfillment: &ecom_kernel::ports::dto::FulfillmentView) -> Value {
+    let rates = fulfillment.delivery_rates.iter().map(|rate| {
+        json!({
+            "id": rate.id,
+            "delivery_method_id": rate.delivery_method_id,
+            "name": rate.name,
+            "cost": rate.cost,
+            "total": rate.cost,
+            "selected": rate.selected,
+            "estimated_delivery_date": rate.estimated_delivery_date,
+        })
+    });
+    json!({
+        "id": fulfillment.id,
+        "fulfillment_type": fulfillment.fulfillment_type,
+        "currency": fulfillment.currency,
+        "cost": fulfillment.cost,
+        "total": fulfillment.cost,
+        "selected_delivery_rate_id": fulfillment.selected_delivery_rate_id,
+        "delivery_rates": rates.collect::<Vec<_>>(),
+    })
+}
+
 /// Commit `tx` and return the cart with its payments, read on that same transaction.
 pub async fn cart_response(
     tx: Tx,
@@ -87,6 +110,7 @@ pub async fn cart_response(
         "requirements": requirements_json(&cart.requirements),
         "items": cart.items.iter().map(line_json).collect::<Vec<_>>(),
         "payments": payments.iter().map(payment_json).collect::<Vec<_>>(),
+        "fulfillments": cart.fulfillments.iter().map(fulfillment_json).collect::<Vec<_>>(),
     })))
 }
 

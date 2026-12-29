@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 41] = [
+const TENANT_TABLES: [&str; 45] = [
     "channels",
     "markets",
     "outbox_events",
@@ -36,6 +36,10 @@ const TENANT_TABLES: [&str; 41] = [
     "customers",
     "addresses",
     "delivery_methods",
+    "delivery_profiles",
+    "delivery_zones",
+    "delivery_zone_members",
+    "delivery_rates",
     "orders",
     "line_items",
     "stock_reservations",
@@ -317,6 +321,22 @@ async fn seed_commerce_rows(
         format!(
             "INSERT INTO delivery_methods (id, store_id, name, is_default, created_at, updated_at) \
              VALUES ('{method_id}'::uuid, '{store}'::uuid, 'Standard', true, now(), now())"
+        ),
+        format!(
+            "INSERT INTO delivery_profiles (id, store_id, name, is_default, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, 'Shipping', true, now(), now())"
+        ),
+        format!(
+            "INSERT INTO delivery_zones (id, store_id, delivery_profile_id, name, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, '{method_id}'::uuid, 'Zone {tag}', now(), now())"
+        ),
+        format!(
+            "INSERT INTO delivery_zone_members (id, store_id, delivery_zone_id, country_code, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, '{method_id}'::uuid, 'US', now(), now())"
+        ),
+        format!(
+            "INSERT INTO delivery_rates (id, store_id, cart_id, fulfillment_id, delivery_method_id, name, currency, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{method_id}'::uuid, '{method_id}'::uuid, 'Standard', 'USD', now(), now())"
         ),
         format!(
             "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, created_at, updated_at) \

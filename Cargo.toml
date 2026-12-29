@@ -17,6 +17,7 @@ members = [
     "crates/domains/ecom-payments",
     "crates/domains/ecom-customers",
     "crates/domains/ecom-platform",
+    "crates/domains/ecom-fulfillment",
     "crates/ecom-api",
     "crates/ecom-plugin-host",
     "crates/ecom-plugin-sdk",

@@ -15,6 +15,7 @@ ecom-catalog = { path = "../domains/ecom-catalog" }
 ecom-checkout = { path = "../domains/ecom-checkout" }
 ecom-customers = { path = "../domains/ecom-customers" }
 ecom-db = { path = "../ecom-db" }
+ecom-fulfillment = { path = "../domains/ecom-fulfillment" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-kernel = { path = "../ecom-kernel" }
