@@ -2048,6 +2048,59 @@ async fn expired_cart_holds_free_their_stock() {
 }
 
 #[tokio::test]
+async fn checkout_counts_only_default_location_stock() {
+    let (shop, _) = fake_shop("locations@example.com", "Locations Shop").await;
+    let variant = live_variant(&shop, "Located Tote", 1).await;
+    let (status, other) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/stock_locations",
+        &admin(&shop),
+        Some(serde_json::json!({ "name": "Annex" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{other}");
+    let (status, body) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/stock_levels/bulk_upsert",
+        &admin(&shop),
+        Some(serde_json::json!({ "stock_levels": [
+            { "variant_id": variant, "stock_location_id": other["id"], "count_on_hand": 10 }
+        ] })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let (cart_id, token) = create_cart(&shop).await;
+    let (status, refused) = add_item(&shop, &cart_id, &token, variant, 2).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "out_of_stock");
+
+    // Stock leaving the default location after checkout began stops completion before payment.
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let mut tx = begin(&shop).await;
+    let location = shop.ports.inventory.ensure_default_location(&mut tx).await.unwrap();
+    shop.ports
+        .inventory
+        .upsert_levels(
+            &mut tx,
+            &[ecom_kernel::ports::dto::LevelUpsert {
+                variant_id: variant,
+                location_id: location,
+                count_on_hand: 0,
+            }],
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (status, short) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 422, "{short}");
+    assert_eq!(count(&shop, "orders", "status = 'placed'").await, 0);
+}
+
+#[tokio::test]
 async fn untracked_variants_check_out_without_holds() {
     let (shop, _) = fake_shop("untracked@example.com", "Untracked Shop").await;
     let variant = live_variant(&shop, "Untracked Tote", 0).await;

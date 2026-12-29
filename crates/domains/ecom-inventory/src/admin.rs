@@ -303,11 +303,20 @@ fn patch_location(current: &Location, patch: &Map<String, Value>) -> Result<Loca
     }
     let mut next: Location = serde_json::from_value(merged)
         .map_err(|e| WorkflowError::new("validation_error", e.to_string()))?;
-    next.name = next.name.split_whitespace().collect::<Vec<_>>().join(" ");
-    if next.name.is_empty() || next.name.chars().count() > 255 || next.name.contains('\0') {
-        return Err(WorkflowError::invalid(
-            "name",
-            "must be 1 to 255 characters",
+    // The seeded default location carries the store name, which has no length limit.
+    if patch.contains_key("name") || current.name.is_empty() {
+        next.name = next.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if next.name.is_empty() || next.name.chars().count() > 255 || next.name.contains('\0') {
+            return Err(WorkflowError::invalid(
+                "name",
+                "must be 1 to 255 characters",
+            ));
+        }
+    }
+    if next.is_default && !next.active {
+        return Err(WorkflowError::new(
+            "inactive_default_location",
+            "the default stock location must be active",
         ));
     }
     next.kind = next.kind.trim().to_ascii_lowercase();
@@ -598,10 +607,54 @@ pub async fn list_levels(
         let n = q.bind(location);
         q.sql.push_str(&format!(" AND l.stock_location_id = {n}"));
     }
-    page(tx, q, "l.id", paging, false, |row| {
+    let mut page = page(tx, q, "l.id", paging, false, |row| {
         level(tx, row).map(|l| (l.id, l))
     })
-    .await
+    .await?;
+    let ids: Vec<Uuid> = page.data.iter().map(|l| l.variant_id).collect();
+    let options = options_texts(tx, &ids).await?;
+    for level in &mut page.data {
+        level.options_text = options.get(&level.variant_id).cloned().unwrap_or_default();
+    }
+    Ok(page)
+}
+
+/// Each variant's options as `Type: Value` pairs, in the catalog's order.
+async fn options_texts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+    let mut out: HashMap<Uuid, String> = HashMap::new();
+    if variants.is_empty() {
+        return Ok(out);
+    }
+    let mut q = Query::new("");
+    let list = q.ids(variants);
+    let rows = all(
+        tx,
+        &format!(
+            "SELECT vo.variant_id, t.label AS type_label, o.label FROM variant_option_values vo \
+             JOIN variants v ON v.store_id = vo.store_id AND v.id = vo.variant_id \
+             JOIN option_values o ON o.store_id = vo.store_id AND o.id = vo.option_value_id \
+             JOIN option_types t ON t.store_id = o.store_id AND t.id = o.option_type_id \
+             LEFT JOIN product_option_types l ON l.store_id = t.store_id AND l.option_type_id = t.id \
+               AND l.product_id = v.product_id \
+             WHERE vo.store_id = $1 AND vo.variant_id IN ({list}) \
+             ORDER BY vo.variant_id, l.id, t.position, t.id, o.position, o.id"
+        ),
+        q.args,
+    )
+    .await?;
+    for row in rows {
+        let pair = format!(
+            "{}: {}",
+            get::<String>(&row, "type_label")?,
+            get::<String>(&row, "label")?
+        );
+        let text = out.entry(uid(tx, &row, "variant_id")?).or_default();
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(&pair);
+    }
+    Ok(out)
 }
 
 pub async fn get_level(tx: &Tx, id: Uuid) -> Result<Level> {
@@ -612,7 +665,12 @@ pub async fn get_level(tx: &Tx, id: Uuid) -> Result<Level> {
     )
     .await?
     .ok_or_else(|| not_found("stock level"))?;
-    level(tx, &row)
+    let mut level = level(tx, &row)?;
+    level.options_text = options_texts(tx, &[level.variant_id])
+        .await?
+        .remove(&level.variant_id)
+        .unwrap_or_default();
+    Ok(level)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -740,16 +798,20 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
     let mut locations: Vec<Uuid> = latest.keys().map(|(_, l)| *l).collect();
     locations.sort();
     locations.dedup();
+    // Shared with other upserts and exclusive with location writers, so no location
+    // is deleted or switched under the new levels.
+    if tx.dialect() == Dialect::Postgres {
+        exec(
+            tx,
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('stock_locations:' || $1::text, 0))",
+            vec![],
+        )
+        .await?;
+    }
     for location in locations {
-        // Held until commit so the location cannot be deleted under the new levels.
-        let lock = if tx.dialect() == Dialect::Postgres {
-            " FOR SHARE"
-        } else {
-            ""
-        };
         one(
             tx,
-            &format!("SELECT id FROM stock_locations WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL{lock}"),
+            "SELECT id FROM stock_locations WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL",
             args![location],
         )
         .await?
@@ -936,7 +998,7 @@ pub async fn search_variants(tx: &Tx, search: &str, paging: Paging) -> Result<Pa
          WHERE v.store_id = $1 AND v.deleted_at IS NULL AND p.deleted_at IS NULL",
     );
     variant_search(&mut q, search)?;
-    page(tx, q, "v.id", paging, false, |row| {
+    let mut page = page(tx, q, "v.id", paging, false, |row| {
         let id = uid(tx, row, "id")?;
         Ok((
             id,
@@ -949,5 +1011,11 @@ pub async fn search_variants(tx: &Tx, search: &str, paging: Paging) -> Result<Pa
             },
         ))
     })
-    .await
+    .await?;
+    let ids: Vec<Uuid> = page.data.iter().map(|v| v.id).collect();
+    let mut options = options_texts(tx, &ids).await?;
+    for variant in &mut page.data {
+        variant.options_text = options.remove(&variant.id).unwrap_or_default();
+    }
+    Ok(page)
 }

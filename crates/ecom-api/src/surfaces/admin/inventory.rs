@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
-use ecom_inventory::admin::{self, BulkRow, Correction, Level, Page, Paging};
+use ecom_inventory::admin::{self, BulkRow, Correction, Page, Paging};
 use ecom_kernel::Tx;
 use ecom_kernel::ports::dto::WorkflowError;
 use serde::Deserialize;
@@ -44,10 +44,49 @@ async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
         .map_err(|_| ApiError::internal())
 }
 
+/// Begin an inventory write that commits its idempotency claim with the change.
 async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
-    let ctx = admin_tenant(&req)?;
+    let writer = Writer::of(&req)?;
     drop(req);
-    state.db.begin(&ctx).await.map_err(|_| ApiError::internal())
+    writer.begin(state).await
+}
+
+async fn write_with<T: DeserializeOwned>(
+    state: &AppState,
+    req: Request,
+) -> Result<(Tx, T), ApiError> {
+    let writer = Writer::of(&req)?;
+    let body = input(req).await?;
+    Ok((writer.begin(state).await?, body))
+}
+
+struct Writer {
+    ctx: ecom_kernel::TenantContext,
+    claim: Option<Uuid>,
+}
+
+impl Writer {
+    fn of(req: &Request) -> Result<Self, ApiError> {
+        Ok(Self {
+            ctx: admin_tenant(req)?,
+            claim: req
+                .extensions()
+                .get::<crate::idempotency::IdempotencyClaim>()
+                .map(|claim| claim.id),
+        })
+    }
+
+    async fn begin(self, state: &AppState) -> Result<Tx, ApiError> {
+        let tx = state
+            .db
+            .begin(&self.ctx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        if let Some(claim) = self.claim {
+            crate::idempotency::mark_committed(&tx, claim).await?;
+        }
+        Ok(tx)
+    }
 }
 
 async fn commit(tx: Tx) -> Result<(), ApiError> {
@@ -103,32 +142,14 @@ impl Params {
     }
 }
 
-async fn options(state: &AppState, tx: &Tx, variant: Uuid) -> Result<String, ApiError> {
-    state
-        .kernel
-        .ports
-        .catalog_domain
-        .options_text(tx, variant)
-        .await
-        .map_err(fail)
-}
-
-async fn with_options(state: &AppState, tx: &Tx, mut level: Level) -> Result<Level, ApiError> {
-    level.options_text = options(state, tx, level.variant_id).await?;
-    Ok(level)
-}
-
 #[utoipa::path(get, path = "/api/v1/admin/variants", params(("filter[search][contains]" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "Variant search")), tag = "admin")]
 pub async fn variants_index(State(state): State<AppState>, req: Request) -> Reply {
     let params = Params::of(&req);
     let paging = params.paging()?;
     let tx = read(&state, req).await?;
-    let mut page = admin::search_variants(&tx, params.search(), paging)
+    let page = admin::search_variants(&tx, params.search(), paging)
         .await
         .map_err(fail)?;
-    for variant in &mut page.data {
-        variant.options_text = options(&state, &tx, variant.id).await?;
-    }
     commit(tx).await?;
     Ok(list(page))
 }
@@ -162,13 +183,7 @@ pub async fn stock_locations_create(
     State(state): State<AppState>,
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let ctx = admin_tenant(&req)?;
-    let fields: Map<String, Value> = input(req).await?;
-    let mut tx = state
-        .db
-        .begin(&ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let (mut tx, fields): (Tx, Map<String, Value>) = write_with(&state, req).await?;
     let location = admin::create_location(&mut tx, &fields)
         .await
         .map_err(fail)?;
@@ -182,13 +197,7 @@ pub async fn stock_locations_update(
     Path(id): Path<Uuid>,
     req: Request,
 ) -> Reply {
-    let ctx = admin_tenant(&req)?;
-    let fields: Map<String, Value> = input(req).await?;
-    let mut tx = state
-        .db
-        .begin(&ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let (mut tx, fields): (Tx, Map<String, Value>) = write_with(&state, req).await?;
     let location = admin::update_location(&mut tx, id, &fields)
         .await
         .map_err(fail)?;
@@ -214,12 +223,9 @@ pub async fn stock_levels_index(State(state): State<AppState>, req: Request) -> 
     let paging = params.paging()?;
     let location = params.id("filter[stock_location_id][eq]")?;
     let tx = read(&state, req).await?;
-    let mut page = admin::list_levels(&tx, params.search(), location, paging)
+    let page = admin::list_levels(&tx, params.search(), location, paging)
         .await
         .map_err(fail)?;
-    for level in &mut page.data {
-        level.options_text = options(&state, &tx, level.variant_id).await?;
-    }
     commit(tx).await?;
     Ok(list(page))
 }
@@ -232,7 +238,6 @@ pub async fn stock_levels_show(
 ) -> Reply {
     let tx = read(&state, req).await?;
     let level = admin::get_level(&tx, id).await.map_err(fail)?;
-    let level = with_options(&state, &tx, level).await?;
     commit(tx).await?;
     Ok(body(level))
 }
@@ -243,17 +248,10 @@ pub async fn stock_levels_update(
     Path(id): Path<Uuid>,
     req: Request,
 ) -> Reply {
-    let ctx = admin_tenant(&req)?;
-    let correction: Correction = input(req).await?;
-    let mut tx = state
-        .db
-        .begin(&ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let (mut tx, correction): (Tx, Correction) = write_with(&state, req).await?;
     let level = admin::update_level(&mut tx, id, &correction)
         .await
         .map_err(fail)?;
-    let level = with_options(&state, &tx, level).await?;
     commit(tx).await?;
     Ok(body(level))
 }
@@ -277,13 +275,7 @@ struct BulkBody {
 
 #[utoipa::path(post, path = "/api/v1/admin/stock_levels/bulk_upsert", responses((status = 200, description = "Stock levels written")), tag = "admin")]
 pub async fn stock_levels_bulk_upsert(State(state): State<AppState>, req: Request) -> Reply {
-    let ctx = admin_tenant(&req)?;
-    let bulk: BulkBody = input(req).await?;
-    let mut tx = state
-        .db
-        .begin(&ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let (mut tx, bulk): (Tx, BulkBody) = write_with(&state, req).await?;
     let count = admin::bulk_upsert(&mut tx, &bulk.stock_levels)
         .await
         .map_err(fail)?;

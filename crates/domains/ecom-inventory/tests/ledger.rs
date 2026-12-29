@@ -640,3 +640,326 @@ async fn concurrent_adjustments_and_location_writes_serialize() {
         "not_found"
     );
 }
+
+async fn annex(shop: &Shop, name: &str) -> Uuid {
+    let mut tx = shop.tx().await;
+    let created = admin::create_location(&mut tx, &fields(json!({ "name": name })))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    created.id
+}
+
+async fn level_at(
+    shop: &Shop,
+    variant: Uuid,
+    location: Uuid,
+) -> ecom_kernel::ports::dto::LevelInfo {
+    let tx = shop.tx().await;
+    let levels = shop
+        .inventory
+        .levels(&tx, &[variant])
+        .await
+        .unwrap()
+        .remove(&variant)
+        .unwrap();
+    levels
+        .into_iter()
+        .find(|l| l.stock_location_id == location)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn availability_counts_only_the_default_location() {
+    let shop = Shop::new().await;
+    let variant = shop.variant(Some(5)).await;
+    let other = annex(&shop, "Annex").await;
+    shop.upsert(variant, other, 10).await;
+    let elsewhere = shop.variant(None).await;
+    shop.upsert(elsewhere, other, 4).await;
+    let tx = shop.tx().await;
+    let counts = shop
+        .inventory
+        .stock(&tx, &[variant, elsewhere])
+        .await
+        .unwrap();
+    assert_eq!(
+        (counts[&variant].on_hand, counts[&variant].available),
+        (5, 5)
+    );
+    assert_eq!(counts[&elsewhere].available, 0);
+    tx.rollback().await.unwrap();
+    let query = [ecom_kernel::ports::dto::StockQuery {
+        variant_id: variant,
+        quantity: 1,
+    }];
+    assert_eq!(
+        shop.inventory
+            .availability(&shop.ctx, &query)
+            .await
+            .unwrap()[0]
+            .available,
+        5
+    );
+}
+
+#[tokio::test]
+async fn allocation_releases_every_cart_hold() {
+    let shop = Shop::new().await;
+    let variant = shop.variant(Some(5)).await;
+    let other = annex(&shop, "Annex").await;
+    shop.upsert(variant, other, 10).await;
+    let old = shop.level(variant).await.id;
+
+    // The default location moves while the cart is in checkout.
+    let cart = shop.cart(&[variant]).await;
+    shop.reserve(cart, &[line(variant, 2)]).await;
+    let mut tx = shop.tx().await;
+    admin::update_location(&mut tx, other, &fields(json!({ "is_default": true })))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let order = shop.order(cart, &[variant]).await;
+    shop.allocate(order, &[line(variant, 2)]).await;
+    assert_eq!(shop.level(variant).await.reserved_count, 0);
+    assert_eq!(level_at(&shop, variant, other).await.allocated_count, 2);
+    assert_eq!(
+        shop.moves(old).await.last().unwrap(),
+        &("unreserved".to_string(), 2)
+    );
+    let linked = format!(
+        "stock_movements WHERE store_id = {} AND kind = 'unreserved' AND order_id = {}",
+        shop.store(),
+        id(order)
+    );
+    assert_eq!(shop.count(&linked).await, 1);
+
+    // A variant that stops being tracked after its hold.
+    let cart = shop.cart(&[variant]).await;
+    shop.reserve(cart, &[line(variant, 3)]).await;
+    shop.sql(&format!(
+        "UPDATE variants SET track_inventory = {} WHERE store_id = {}",
+        if test_dialect() == Dialect::Postgres {
+            "FALSE"
+        } else {
+            "0"
+        },
+        shop.store()
+    ))
+    .await;
+    let order = shop.order(cart, &[variant]).await;
+    shop.allocate(order, &[line(variant, 3)]).await;
+    assert_eq!(level_at(&shop, variant, other).await.reserved_count, 0);
+    assert_eq!(
+        shop.count(&format!(
+            "stock_reservations WHERE store_id = {} AND cart_id IS NOT NULL",
+            shop.store()
+        ))
+        .await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn levels_of_one_variant_lock_by_id() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(None).await;
+    // The other location's level gets the lower id.
+    shop.upsert(variant, other, 50).await;
+    shop.upsert(variant, shop.location, 50).await;
+    let low = level_at(&shop, variant, other).await.id;
+    let high = shop.level(variant).await.id;
+    assert!(low < high);
+    let both = vec![
+        line(variant, 1),
+        StockLine {
+            variant_id: variant,
+            quantity: 1,
+            location_id: Some(other),
+        },
+    ];
+
+    let mut running = Vec::new();
+    for _ in 0..4 {
+        let cart = shop.cart(&[variant]).await;
+        shop.reserve(cart, &both).await;
+        let order = shop.order(cart, &[variant]).await;
+        shop.allocate(order, &both).await;
+        let held = shop.cart(&[variant]).await;
+        shop.reserve(held, &both).await;
+        let (shop, both) = (shop.clone(), both.clone());
+        running.push(tokio::spawn(async move {
+            let mut tx = shop.tx().await;
+            if test_dialect() == Dialect::Sqlite {
+                tx.conn()
+                    .execute_unprepared("UPDATE stock_levels SET updated_at = updated_at WHERE 0")
+                    .await
+                    .unwrap();
+            }
+            shop.inventory.release(&mut tx, order).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = shop.tx().await;
+            if test_dialect() == Dialect::Sqlite {
+                tx.conn()
+                    .execute_unprepared("UPDATE stock_levels SET updated_at = updated_at WHERE 0")
+                    .await
+                    .unwrap();
+            }
+            shop.inventory.reserve(&mut tx, held, &both).await.unwrap();
+            tx.commit().await.unwrap();
+        }));
+    }
+    for task in running {
+        task.await.unwrap();
+    }
+    assert_eq!(shop.level(variant).await.reserved_count, 4);
+
+    if test_dialect() == Dialect::Postgres {
+        let cart = shop.cart(&[variant]).await;
+        for upsert in [false, true] {
+            let holder = shop.tx().await;
+            holder
+                .conn()
+                .execute_unprepared(&format!(
+                    "SELECT id FROM stock_levels WHERE store_id = {} AND id = {} FOR UPDATE",
+                    shop.store(),
+                    id(low)
+                ))
+                .await
+                .unwrap();
+            let mut tx = shop.tx().await;
+            let (writer, both) = (shop.clone(), both.clone());
+            let waiting = tokio::spawn(async move {
+                if upsert {
+                    let rows = [writer.location, other].map(|location_id| LevelUpsert {
+                        variant_id: variant,
+                        location_id,
+                        count_on_hand: 50,
+                    });
+                    writer
+                        .inventory
+                        .upsert_levels(&mut tx, &rows)
+                        .await
+                        .unwrap();
+                } else {
+                    writer
+                        .inventory
+                        .reserve(&mut tx, cart, &both)
+                        .await
+                        .unwrap();
+                }
+                tx.rollback().await.unwrap();
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!waiting.is_finished());
+            holder
+                .conn()
+                .execute_unprepared(&format!(
+                    "SELECT id FROM stock_levels WHERE store_id = {} AND id = {} FOR UPDATE NOWAIT",
+                    shop.store(),
+                    id(high)
+                ))
+                .await
+                .expect("the higher level stays unlocked");
+            holder.rollback().await.unwrap();
+            waiting.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn default_location_stays_active_and_editable() {
+    let shop = Shop::new().await;
+    let mut tx = shop.tx().await;
+    let err = admin::update_location(&mut tx, shop.location, &fields(json!({ "active": false })))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "inactive_default_location");
+    let err = admin::create_location(
+        &mut tx,
+        &fields(json!({ "name": "Off", "is_default": true, "active": false })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "inactive_default_location");
+    let off = admin::create_location(&mut tx, &fields(json!({ "name": "Off", "active": false })))
+        .await
+        .unwrap()
+        .id;
+    let err = admin::update_location(&mut tx, off, &fields(json!({ "is_default": true })))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "inactive_default_location");
+    tx.commit().await.unwrap();
+
+    let variant = shop.variant(Some(1)).await;
+    shop.upsert(variant, off, 5).await;
+    let cart = shop.cart(&[variant]).await;
+    let mut tx = shop.tx().await;
+    let at = [StockLine {
+        variant_id: variant,
+        quantity: 1,
+        location_id: Some(off),
+    }];
+    assert_eq!(
+        shop.inventory
+            .reserve(&mut tx, cart, &at)
+            .await
+            .unwrap_err()
+            .code,
+        "insufficient_stock"
+    );
+    tx.rollback().await.unwrap();
+
+    let long = "n".repeat(300);
+    shop.sql(&format!(
+        "UPDATE stock_locations SET name = '{long}' WHERE store_id = {} AND id = {}",
+        shop.store(),
+        id(shop.location)
+    ))
+    .await;
+    let mut tx = shop.tx().await;
+    let edited = admin::update_location(&mut tx, shop.location, &fields(json!({ "city": "Pune" })))
+        .await
+        .unwrap();
+    assert_eq!(edited.name, long);
+    let err = admin::update_location(&mut tx, shop.location, &fields(json!({ "name": long })))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "validation_error");
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_switch_and_bulk_upsert_do_not_deadlock() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(1)).await;
+    for round in 0..6 {
+        let target = if round % 2 == 0 { other } else { shop.location };
+        let switch = {
+            let shop = shop.clone();
+            tokio::spawn(async move {
+                let mut tx = shop.tx().await;
+                admin::update_location(&mut tx, target, &fields(json!({ "is_default": true })))
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            })
+        };
+        let rows = [shop.location, other].map(|stock_location_id| BulkRow {
+            variant_id: variant,
+            stock_location_id,
+            correction: Correction {
+                adjustment: Some(1),
+                ..Default::default()
+            },
+        });
+        let mut tx = shop.tx().await;
+        admin::bulk_upsert(&mut tx, &rows).await.unwrap();
+        tx.commit().await.unwrap();
+        switch.await.unwrap();
+    }
+    assert_eq!(shop.level(variant).await.count_on_hand, 7);
+}

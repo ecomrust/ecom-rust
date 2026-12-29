@@ -1321,6 +1321,7 @@ async fn stock_short(
 ) -> Result<bool, WorkflowError> {
     // One statement, so expired and live holds are judged against the same timestamp.
     // Expired cart holds stay counted in reserved_count until their level is next locked.
+    // Only the default location counts, since reserve and allocate take stock there.
     let sql = "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
                SELECT SUM(r.quantity) FROM stock_reservations r \
                WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
@@ -1329,7 +1330,10 @@ async fn stock_short(
              ), 0)), 0)::bigint AS available, \
              (SELECT COUNT(*) FROM variants v WHERE v.store_id = $1 AND v.id = $2 \
                AND NOT v.track_inventory)::bigint AS untracked \
-             FROM stock_levels l WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL";
+             FROM stock_levels l JOIN stock_locations s \
+             ON s.store_id = l.store_id AND s.id = l.stock_location_id \
+             WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL \
+             AND s.is_default AND s.seller_id IS NULL AND s.deleted_at IS NULL";
     let row = tx
         .conn()
         .query_one_raw(sql::query(tx, sql, vec![variant_id.into(), cart_id.into()]))

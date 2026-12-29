@@ -621,3 +621,188 @@ async fn other_store_cannot_read_levels() {
     }
     assert_eq!(shop.level_of(&variant).await["count_on_hand"], 5);
 }
+
+#[tokio::test]
+async fn inventory_writes_mark_their_idempotency_claim_committed() {
+    let shop = shop().await;
+    let variant = shop.variant("Tee", "TEE-1", 5).await;
+    let level = shop.level_of(&variant).await;
+    let lid = id(&level);
+    let owner = sea_orm::Database::connect(shop._db.owner_url())
+        .await
+        .unwrap();
+    let trigger = match ecom_test_support::test_dialect() {
+        Dialect::Postgres => {
+            "CREATE FUNCTION keep_committed() RETURNS trigger AS $$ BEGIN \
+             RAISE EXCEPTION 'claim was not committed'; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER keep_committed BEFORE UPDATE ON idempotency_keys FOR EACH ROW \
+             WHEN (NEW.status = 'completed' AND OLD.status = 'in_progress') \
+             EXECUTE FUNCTION keep_committed();"
+        }
+        Dialect::Sqlite => {
+            "CREATE TRIGGER keep_committed BEFORE UPDATE ON idempotency_keys \
+             WHEN NEW.status = 'completed' AND OLD.status = 'in_progress' \
+             BEGIN SELECT RAISE(ABORT, 'claim was not committed'); END;"
+        }
+    };
+    owner.execute_unprepared(trigger).await.unwrap();
+    owner.close().await.unwrap();
+
+    let keyed = |method: &'static str, path: String, key: &'static str, body: Value| {
+        let (app, token, store) = (shop.app.clone(), shop.token.clone(), shop.store_id);
+        async move {
+            let (status, body) = send(&app, &token, store, method, &path, Some(key), body).await;
+            assert!(
+                (200..300).contains(&status),
+                "{method} {path}: {status} {body}"
+            );
+            body
+        }
+    };
+    let created = keyed(
+        "POST",
+        "/stock_locations".into(),
+        "k1",
+        json!({"name": "Annex"}),
+    )
+    .await;
+    let loc = format!("/stock_locations/{}", id(&created));
+    keyed("PATCH", loc.clone(), "k2", json!({"city": "Pune"})).await;
+    keyed(
+        "POST",
+        "/stock_levels/bulk_upsert".into(),
+        "k3",
+        json!({"stock_levels": [
+            {"variant_id": variant, "stock_location_id": id(&created), "count_on_hand": 2}
+        ]}),
+    )
+    .await;
+    keyed(
+        "PATCH",
+        format!("/stock_levels/{lid}"),
+        "k4",
+        json!({"adjustment": 1}),
+    )
+    .await;
+    keyed("DELETE", format!("/stock_levels/{lid}"), "k5", Value::Null).await;
+    keyed("DELETE", loc, "k6", Value::Null).await;
+
+    let tx = shop
+        .state
+        .db
+        .begin(&TenantContext::new(shop.store_id, "test"))
+        .await
+        .unwrap();
+    let done = tx
+        .conn()
+        .execute_unprepared(
+            "UPDATE idempotency_keys SET updated_at = updated_at WHERE status = 'completed'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 6);
+}
+
+#[tokio::test]
+async fn listed_levels_and_variants_carry_their_options() {
+    let shop = shop().await;
+    let size = shop
+        .ok(
+            "POST",
+            "/option_types",
+            json!({"label": "Size", "values": ["S", "M"]}),
+        )
+        .await;
+    let color = shop
+        .ok(
+            "POST",
+            "/option_types",
+            json!({"label": "Color", "values": ["Red"]}),
+        )
+        .await;
+    let product = shop
+        .ok(
+            "POST",
+            "/products",
+            json!({"name": "Tee", "sku": "TEE-1", "price": {"amount": "10.00"}, "stock": 3}),
+        )
+        .await;
+    let pid = id(&product);
+    let vid = id(&product["variants"][0]);
+    shop.ok(
+        "PATCH",
+        &format!("/products/{pid}/variants/{vid}"),
+        json!({"options": [
+            {"option_type_id": id(&size), "option_value_id": id(&size["values"][0])},
+            {"option_type_id": id(&color), "option_value_id": id(&color["values"][0])},
+        ]}),
+    )
+    .await;
+    let plain = shop.variant("Hat", "HAT-1", 1).await;
+
+    let variant = Uuid::parse_str(&vid).unwrap();
+    let tx = shop
+        .state
+        .db
+        .begin_read(&TenantContext::new(shop.store_id, "test"))
+        .await
+        .unwrap();
+    let expected = shop
+        .state
+        .kernel
+        .ports
+        .catalog_domain
+        .options_text(&tx, variant)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(expected.contains(", "), "{expected}");
+
+    let level = shop.level_of(&vid).await;
+    assert_eq!(level["options_text"], expected.as_str());
+    assert_eq!(
+        shop.get(&format!("/stock_levels/{}", id(&level))).await["options_text"],
+        expected.as_str()
+    );
+    assert_eq!(shop.level_of(&plain).await["options_text"], "");
+    let picks = shop.get("/variants").await;
+    let pick = rows(&picks)
+        .iter()
+        .find(|v| v["id"] == vid.as_str())
+        .unwrap();
+    assert_eq!(pick["options_text"], expected.as_str());
+}
+
+#[tokio::test]
+async fn product_stock_follows_the_default_location() {
+    let shop = shop().await;
+    let variant = shop.variant("Tee", "TEE-1", 5).await;
+    let level = shop.level_of(&variant).await;
+    let annex = shop
+        .ok("POST", "/stock_locations", json!({"name": "Annex"}))
+        .await;
+    shop.ok(
+        "POST",
+        "/stock_levels/bulk_upsert",
+        json!({"stock_levels": [
+            {"variant_id": variant, "stock_location_id": id(&annex), "count_on_hand": 10}
+        ]}),
+    )
+    .await;
+    let pid = level["product_id"].as_str().unwrap();
+    let product = shop.get(&format!("/products/{pid}")).await;
+    assert_eq!(product["variants"][0]["stock"], 5);
+
+    let default = level["stock_location_id"].as_str().unwrap();
+    let (status, err) = shop
+        .call(
+            "PATCH",
+            &format!("/stock_locations/{default}"),
+            json!({"active": false}),
+        )
+        .await;
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (409, Some("inactive_default_location"))
+    );
+}
