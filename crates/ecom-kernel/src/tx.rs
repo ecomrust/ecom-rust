@@ -184,6 +184,24 @@ impl Tx {
 
     /// Insert an outbox event in the caller transaction.
     pub async fn emit(&mut self, name: &str, payload: &str) -> Result<Uuid, DbError> {
+        self.insert_outbox("event", name, payload).await
+    }
+
+    /// Insert a job in the caller transaction; it runs only once that transaction commits.
+    pub async fn enqueue(&mut self, name: &str, payload: &str) -> Result<Uuid, DbError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(DbError("job name is required".into()));
+        }
+        self.insert_outbox("job", name, payload).await
+    }
+
+    async fn insert_outbox(
+        &mut self,
+        kind: &str,
+        name: &str,
+        payload: &str,
+    ) -> Result<Uuid, DbError> {
         if self.read_only {
             return Err(DbError("cannot emit on a read-only transaction".into()));
         }
@@ -201,13 +219,14 @@ impl Tx {
                         DatabaseBackend::Postgres,
                         "INSERT INTO outbox_events \
                          (id, store_id, kind, name, version, payload, actor, context, status, attempts, available_at) \
-                         VALUES ($1::uuid, $2::uuid, 'event', $3, 1, $4::jsonb, $5::jsonb, '{}'::jsonb, 'pending', 0, now())",
+                         VALUES ($1::uuid, $2::uuid, $6, $3, 1, $4::jsonb, $5::jsonb, '{}'::jsonb, 'pending', 0, now())",
                         [
                             id.to_string().into(),
                             store_id.to_string().into(),
                             name.to_string().into(),
                             payload.to_string().into(),
                             actor.into(),
+                            kind.to_string().into(),
                         ],
                     ))
                     .await
@@ -220,10 +239,11 @@ impl Tx {
                         DatabaseBackend::Sqlite,
                         "INSERT INTO outbox_events \
                          (id, store_id, kind, name, version, payload, actor, context, status, attempts, available_at) \
-                         VALUES (?, ?, 'event', ?, 1, ?, ?, '{}', 'pending', 0, datetime('now'))",
+                         VALUES (?, ?, ?, ?, 1, ?, ?, '{}', 'pending', 0, datetime('now'))",
                         [
                             id.as_bytes().to_vec().into(),
                             store_id.as_bytes().to_vec().into(),
+                            kind.to_string().into(),
                             name.to_string().into(),
                             payload.to_string().into(),
                             actor.into(),

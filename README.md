@@ -38,6 +38,18 @@ cargo run -p ecom -- server
 
 A development `ecom server` still serves `GET /health/live` on `0.0.0.0:8080` when no database URL is set. A data-plane start needs a migrated database and the `ecom_app` URL.
 
+## Jobs
+
+`ecom server` runs the outbox relay, scheduled jobs, and job workers by default. `ecom migrate` creates the job tables they use. To run only the API on a node, turn jobs off:
+
+```toml
+[jobs]
+enabled = false
+outbox_retention_days = 7
+```
+
+The environment form is `ECOM_JOBS__ENABLED=false`. `jobs.outbox_retention_days` sets how many days dispatched outbox rows are kept before they are deleted.
+
 ## Client addresses
 
 Rate limits on sign-in, registration, and other sensitive routes are counted per client address, which is the address of the TCP connection by default. Behind a reverse proxy, list the proxy's addresses or CIDR ranges in `server.trusted_proxies`, which is empty by default:
