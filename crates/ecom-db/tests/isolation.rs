@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 37] = [
+const TENANT_TABLES: [&str; 41] = [
     "channels",
     "markets",
     "outbox_events",
@@ -29,6 +29,10 @@ const TENANT_TABLES: [&str; 37] = [
     "stock_locations",
     "stock_levels",
     "stock_movements",
+    "stock_transfers",
+    "stock_transfer_items",
+    "stock_receipts",
+    "stock_receipt_items",
     "customers",
     "addresses",
     "delivery_methods",
@@ -282,6 +286,24 @@ async fn seed_commerce_rows(
         format!(
             "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, reason, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, '{level_id}'::uuid, 'adjusted', 3, 'count', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO stock_transfers (id, store_id, number, source_location_id, destination_location_id, created_at, updated_at) \
+             VALUES ('{location_id}'::uuid, '{store}'::uuid, 'T1', '{location_id}'::uuid, '{}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO stock_transfer_items (id, store_id, stock_transfer_id, variant_id, quantity_shipped, created_at, updated_at) \
+             VALUES ('{level_id}'::uuid, '{store}'::uuid, '{location_id}'::uuid, '{variant_id}'::uuid, 1, now(), now())"
+        ),
+        format!(
+            "INSERT INTO stock_receipts (id, store_id, number, stock_transfer_id, received_at, created_at, updated_at) \
+             VALUES ('{level_id}'::uuid, '{store}'::uuid, 'SR1', '{location_id}'::uuid, now(), now(), now())"
+        ),
+        format!(
+            "INSERT INTO stock_receipt_items (id, store_id, stock_receipt_id, stock_transfer_item_id, quantity_accepted, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{level_id}'::uuid, '{level_id}'::uuid, 1, now(), now())",
             Uuid::now_v7()
         ),
         format!(

@@ -963,3 +963,478 @@ async fn default_switch_and_bulk_upsert_do_not_deadlock() {
     }
     assert_eq!(shop.level(variant).await.count_on_hand, 7);
 }
+
+use ecom_inventory::transfers::{
+    self, CancelInput, CloseInput, ReceiptInput, ReceiptLine, Transfer,
+};
+
+async fn draft(shop: &Shop, to: Uuid, items: &[(Uuid, i32)]) -> Transfer {
+    let items: Vec<_> = items
+        .iter()
+        .map(|(variant_id, quantity_shipped)| json!({ "variant_id": variant_id, "quantity_shipped": quantity_shipped }))
+        .collect();
+    let mut tx = shop.tx().await;
+    let created = transfers::create(
+        &mut tx,
+        &fields(json!({
+            "source_location_id": shop.location,
+            "destination_location_id": to,
+            "reference": "  Dock 4 ",
+            "items": items,
+        })),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    created
+}
+
+async fn ship(shop: &Shop, transfer: Uuid) -> Result<Transfer, &'static str> {
+    let mut tx = shop.tx().await;
+    let shipped = transfers::mark_in_transit(&mut tx, transfer)
+        .await
+        .map_err(|e| e.code)?;
+    tx.commit().await.unwrap();
+    Ok(shipped)
+}
+
+fn accept(transfer: &Transfer, quantity_accepted: i32) -> ReceiptInput {
+    ReceiptInput {
+        items: Some(vec![ReceiptLine {
+            line_id: transfer.items.as_ref().unwrap()[0].id,
+            quantity_accepted,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }
+}
+
+async fn receive(
+    shop: &Shop,
+    transfer: Uuid,
+    input: ReceiptInput,
+) -> Result<Transfer, &'static str> {
+    let mut tx = shop.tx().await;
+    let receipt = transfers::receive(&mut tx, transfer, input)
+        .await
+        .map_err(|e| e.code)?;
+    tx.commit().await.unwrap();
+    Ok(receipt.stock_transfer)
+}
+
+async fn cancel(
+    shop: &Shop,
+    transfer: Uuid,
+    outcome: Option<&str>,
+) -> Result<Transfer, &'static str> {
+    let mut tx = shop.tx().await;
+    let input = CancelInput {
+        on_in_transit: outcome.map(str::to_string),
+        reason: None,
+    };
+    let canceled = transfers::cancel(&mut tx, transfer, input)
+        .await
+        .map_err(|e| e.code)?;
+    tx.commit().await.unwrap();
+    Ok(canceled)
+}
+
+async fn counters(shop: &Shop, variant: Uuid, location: Uuid) -> (i32, i32) {
+    let level = level_at(shop, variant, location).await;
+    (level.count_on_hand, level.incoming_count)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_ship_once() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(10)).await;
+    let transfer = draft(&shop, other, &[(variant, 4)]).await;
+    assert_eq!(transfer.number, "T1");
+    assert_eq!(transfer.reference.as_deref(), Some("Dock 4"));
+    assert!(transfer.editable);
+
+    let running: Vec<_> = (0..4)
+        .map(|_| {
+            let shop = shop.clone();
+            tokio::spawn(async move { ship(&shop, transfer.id).await })
+        })
+        .collect();
+    let mut shipped = 0;
+    for task in running {
+        match task.await.unwrap() {
+            Ok(done) => {
+                assert_eq!(done.status, "in_transit");
+                assert!(done.shipped_at.is_some());
+                shipped += 1;
+            }
+            Err(code) => assert_eq!(code, "invalid_transition"),
+        }
+    }
+    assert_eq!(shipped, 1);
+    assert_eq!(counters(&shop, variant, shop.location).await, (6, 0));
+    assert_eq!(counters(&shop, variant, other).await, (0, 4));
+    let source = shop.level(variant).await.id;
+    assert_eq!(
+        shop.moves(source).await,
+        kinds(&[("adjusted", 10), ("shipped", 4)])
+    );
+    let linked = format!(
+        "stock_movements WHERE store_id = {} AND stock_transfer_id = {}",
+        shop.store(),
+        id(transfer.id)
+    );
+    assert_eq!(shop.count(&linked).await, 1);
+
+    // Two transfers racing for the same units: only one ships.
+    let a = draft(&shop, other, &[(variant, 5)]).await;
+    let b = draft(&shop, other, &[(variant, 5)]).await;
+    let (first, second) = tokio::join!(ship(&shop, a.id), ship(&shop, b.id));
+    assert_eq!(u8::from(first.is_ok()) + u8::from(second.is_ok()), 1);
+    assert_eq!(first.err().or(second.err()), Some("insufficient_stock"));
+    assert_eq!(counters(&shop, variant, shop.location).await, (1, 0));
+    assert_eq!(counters(&shop, variant, other).await, (0, 9));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_receive_replay() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(10)).await;
+    let transfer = draft(&shop, other, &[(variant, 6)]).await;
+    assert_eq!(
+        receive(&shop, transfer.id, accept(&transfer, 1))
+            .await
+            .unwrap_err(),
+        "invalid_transition"
+    );
+    ship(&shop, transfer.id).await.unwrap();
+
+    let partial = receive(&shop, transfer.id, accept(&transfer, 2))
+        .await
+        .unwrap();
+    assert_eq!(partial.status, "partially_received");
+    assert_eq!(partial.items.as_ref().unwrap()[0].outstanding, 4);
+    assert_eq!(counters(&shop, variant, other).await, (2, 4));
+
+    let running: Vec<_> = (0..3)
+        .map(|_| {
+            let shop = shop.clone();
+            tokio::spawn(async move { receive(&shop, transfer.id, ReceiptInput::default()).await })
+        })
+        .collect();
+    let mut done = 0;
+    for task in running {
+        match task.await.unwrap() {
+            Ok(finished) => {
+                assert_eq!(finished.status, "received");
+                assert!(finished.received_at.is_some());
+                done += 1;
+            }
+            Err(code) => assert_eq!(code, "invalid_transition"),
+        }
+    }
+    assert_eq!(done, 1);
+    assert_eq!(
+        receive(&shop, transfer.id, accept(&transfer, 1))
+            .await
+            .unwrap_err(),
+        "invalid_transition"
+    );
+    assert_eq!(counters(&shop, variant, other).await, (6, 0));
+    let destination = level_at(&shop, variant, other).await.id;
+    assert_eq!(
+        shop.moves(destination).await,
+        kinds(&[("received", 2), ("received", 4)])
+    );
+    assert_eq!(
+        shop.count(&format!("stock_receipts WHERE store_id = {}", shop.store()))
+            .await,
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_cancel_replay() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let variant = shop.variant(Some(10)).await;
+    let transfer = draft(&shop, other, &[(variant, 6)]).await;
+    ship(&shop, transfer.id).await.unwrap();
+    receive(&shop, transfer.id, accept(&transfer, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel(&shop, transfer.id, None).await.unwrap_err(),
+        "in_transit_resolution_required"
+    );
+
+    let (first, second) = tokio::join!(
+        cancel(&shop, transfer.id, Some("restock")),
+        cancel(&shop, transfer.id, Some("restock"))
+    );
+    assert_eq!(u8::from(first.is_ok()) + u8::from(second.is_ok()), 1);
+    assert_eq!(first.err().or(second.err()), Some("invalid_transition"));
+    assert_eq!(
+        cancel(&shop, transfer.id, Some("write_off"))
+            .await
+            .unwrap_err(),
+        "invalid_transition"
+    );
+    assert_eq!(counters(&shop, variant, shop.location).await, (8, 0));
+    assert_eq!(counters(&shop, variant, other).await, (2, 0));
+    let source = shop.level(variant).await.id;
+    assert_eq!(
+        shop.moves(source).await,
+        kinds(&[("adjusted", 10), ("shipped", 6), ("received", 4)])
+    );
+
+    let lost = draft(&shop, other, &[(variant, 3)]).await;
+    ship(&shop, lost.id).await.unwrap();
+    let written = cancel(&shop, lost.id, Some(" Write_Off ")).await.unwrap();
+    assert_eq!(written.status, "canceled");
+    assert_eq!(written.close_reason.as_deref(), Some("lost_in_transit"));
+    assert_eq!(counters(&shop, variant, shop.location).await, (5, 0));
+    assert_eq!(counters(&shop, variant, other).await, (2, 0));
+
+    let idle = draft(&shop, other, &[(variant, 1)]).await;
+    assert_eq!(
+        cancel(&shop, idle.id, None).await.unwrap().status,
+        "canceled"
+    );
+    assert_eq!(counters(&shop, variant, shop.location).await, (5, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_rules_close_and_over_receipt() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let tee = shop.variant(Some(10)).await;
+    let hat = shop.variant(Some(10)).await;
+    let mut tx = shop.tx().await;
+    let same = fields(
+        json!({ "source_location_id": shop.location, "destination_location_id": shop.location }),
+    );
+    assert_eq!(
+        transfers::create(&mut tx, &same).await.unwrap_err().code,
+        "same_location"
+    );
+    let twice = json!([
+        { "variant_id": tee, "quantity_shipped": 1 },
+        { "variant_id": tee, "quantity_shipped": 2 },
+    ]);
+    let dup = fields(
+        json!({ "source_location_id": shop.location, "destination_location_id": other, "items": twice }),
+    );
+    assert_eq!(
+        transfers::create(&mut tx, &dup).await.unwrap_err().code,
+        "duplicate_variant"
+    );
+    tx.rollback().await.unwrap();
+
+    let empty = draft(&shop, other, &[]).await;
+    assert_eq!(ship(&shop, empty.id).await.unwrap_err(), "items_required");
+    let mut tx = shop.tx().await;
+    transfers::destroy(&mut tx, empty.id).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let short = draft(&shop, other, &[(tee, 11)]).await;
+    assert_eq!(
+        ship(&shop, short.id).await.unwrap_err(),
+        "insufficient_stock"
+    );
+    let mut tx = shop.tx().await;
+    let patch = fields(json!({ "items": [
+        { "variant_id": tee, "quantity_shipped": 4 },
+        { "variant_id": hat, "quantity_shipped": 4 },
+    ]}));
+    let short = transfers::update(&mut tx, short.id, &patch).await.unwrap();
+    assert_eq!(short.items_count, 2);
+    tx.commit().await.unwrap();
+    ship(&shop, short.id).await.unwrap();
+    let mut tx = shop.tx().await;
+    assert_eq!(
+        transfers::update(&mut tx, short.id, &patch)
+            .await
+            .unwrap_err()
+            .code,
+        "not_editable"
+    );
+    assert_eq!(
+        transfers::destroy(&mut tx, short.id)
+            .await
+            .unwrap_err()
+            .code,
+        "not_editable"
+    );
+    assert_eq!(
+        transfers::close(&mut tx, short.id, CloseInput::default())
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_transition"
+    );
+    tx.rollback().await.unwrap();
+
+    assert_eq!(
+        receive(&shop, short.id, accept(&short, 0))
+            .await
+            .unwrap_err(),
+        "no_items_received"
+    );
+    assert_eq!(
+        receive(&shop, short.id, accept(&short, -1))
+            .await
+            .unwrap_err(),
+        "invalid_receipt_quantity"
+    );
+    let mut foreign = accept(&short, 1);
+    foreign.items.as_mut().unwrap()[0].line_id = Uuid::now_v7();
+    assert_eq!(
+        receive(&shop, short.id, foreign).await.unwrap_err(),
+        "item_not_on_document"
+    );
+    let mut rejected = accept(&short, 1);
+    rejected.items.as_mut().unwrap()[0].quantity_rejected = 1;
+    assert_eq!(
+        receive(&shop, short.id, rejected.clone())
+            .await
+            .unwrap_err(),
+        "rejection_reason_required"
+    );
+    rejected.items.as_mut().unwrap()[0].rejection_reason = Some("damaged".into());
+    let partial = receive(&shop, short.id, rejected).await.unwrap();
+    assert_eq!(
+        (partial.quantity_received, partial.quantity_rejected),
+        (1, 1)
+    );
+
+    let closers: Vec<_> = (0..2)
+        .map(|_| {
+            let shop = shop.clone();
+            tokio::spawn(async move {
+                let mut tx = shop.tx().await;
+                let closed = transfers::close(
+                    &mut tx,
+                    short.id,
+                    CloseInput {
+                        reason: Some("late".into()),
+                    },
+                )
+                .await
+                .map_err(|e| e.code)?;
+                tx.commit().await.unwrap();
+                Ok::<_, &'static str>(closed)
+            })
+        })
+        .collect();
+    let mut closed = 0;
+    for task in closers {
+        match task.await.unwrap() {
+            Ok(done) => {
+                assert!(done.closed_short && done.status == "received");
+                closed += 1;
+            }
+            Err(code) => assert_eq!(code, "invalid_transition"),
+        }
+    }
+    assert_eq!(closed, 1);
+    assert_eq!(counters(&shop, tee, other).await, (1, 0));
+    assert_eq!(counters(&shop, hat, other).await, (0, 0));
+
+    let over = draft(&shop, other, &[(tee, 2), (hat, 2)]).await;
+    ship(&shop, over.id).await.unwrap();
+    assert_eq!(
+        receive(&shop, over.id, accept(&over, 3))
+            .await
+            .unwrap()
+            .status,
+        "over_received"
+    );
+    assert_eq!(counters(&shop, tee, other).await, (4, 0));
+    assert_eq!(counters(&shop, hat, other).await, (0, 0));
+
+    // Another store cannot see the transfer.
+    let stores = ecom_db::system::list_store_ids(shop.db.pool().conn(), test_dialect(), None, 10)
+        .await
+        .unwrap();
+    let stranger = stores
+        .into_iter()
+        .find(|s| *s != shop.ctx.store_id())
+        .unwrap();
+    let mut tx = shop
+        .db
+        .begin(&TenantContext::new(stranger, "system:test"))
+        .await
+        .unwrap();
+    assert_eq!(
+        transfers::show(&tx, over.id).await.unwrap_err().code,
+        "not_found"
+    );
+    let listed = transfers::list(
+        &tx,
+        "",
+        Paging {
+            cursor: None,
+            limit: 10,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(listed.data.is_empty());
+    assert_eq!(
+        transfers::mark_in_transit(&mut tx, over.id)
+            .await
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opposing_transfers_keep_lock_order() {
+    let shop = std::sync::Arc::new(Shop::new().await);
+    let other = annex(&shop, "Annex").await;
+    let a = shop.variant(Some(100)).await;
+    let b = shop.variant(Some(100)).await;
+    shop.upsert(a, other, 100).await;
+    shop.upsert(b, other, 100).await;
+    let mut running = Vec::new();
+    for i in 0..6 {
+        let (from, to) = if i % 2 == 0 {
+            (shop.location, other)
+        } else {
+            (other, shop.location)
+        };
+        let mut tx = shop.tx().await;
+        let created = transfers::create(
+            &mut tx,
+            &fields(json!({
+                "source_location_id": from,
+                "destination_location_id": to,
+                "items": [
+                    { "variant_id": b, "quantity_shipped": 1 },
+                    { "variant_id": a, "quantity_shipped": 1 },
+                ],
+            })),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let shop = shop.clone();
+        running.push(tokio::spawn(async move {
+            ship(&shop, created.id).await.unwrap();
+            receive(&shop, created.id, ReceiptInput::default())
+                .await
+                .unwrap();
+        }));
+    }
+    for task in running {
+        task.await.unwrap();
+    }
+    for variant in [a, b] {
+        assert_eq!(counters(&shop, variant, shop.location).await, (100, 0));
+        assert_eq!(counters(&shop, variant, other).await, (100, 0));
+    }
+}

@@ -14,11 +14,11 @@ use uuid::Uuid;
 use crate::sql::{
     Arg, Query, all, args, begin_write, contains, exec, flag, for_update, get, one, opt_uid, uid,
 };
-use crate::{bump_reserved, ledger, lock_level, lock_level_id, lock_or_create};
+use crate::{bump_reserved, ledger, lock_level_id, lock_or_create, relock};
 
-type Result<T> = std::result::Result<T, WorkflowError>;
+pub(crate) type Result<T> = std::result::Result<T, WorkflowError>;
 
-fn not_found(what: &str) -> WorkflowError {
+pub(crate) fn not_found(what: &str) -> WorkflowError {
     WorkflowError::new("not_found", format!("{what} was not found"))
 }
 
@@ -34,7 +34,7 @@ pub struct Page<T> {
 }
 
 /// Finish a filtered query with keyset paging on `id`.
-async fn page<T>(
+pub(crate) async fn page<T>(
     tx: &Tx,
     mut q: Query,
     id: &str,
@@ -64,11 +64,11 @@ async fn page<T>(
     })
 }
 
-fn ts(tx: &Tx, column: &str, alias: &str) -> String {
+pub(crate) fn ts(tx: &Tx, column: &str, alias: &str) -> String {
     format!("{} AS {alias}", rfc3339_expr(tx.dialect(), column))
 }
 
-fn text(field: &'static str, raw: Option<String>, max: usize) -> Result<Option<String>> {
+pub(crate) fn text(field: &'static str, raw: Option<String>, max: usize) -> Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
     let value = raw.trim();
     if value.is_empty() {
@@ -263,6 +263,18 @@ async fn lock_locations(tx: &Tx) -> Result<()> {
         exec(
             tx,
             "SELECT pg_advisory_xact_lock(hashtextextended('stock_locations:' || $1::text, 0))",
+            vec![],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn share_locations(tx: &Tx) -> Result<()> {
+    if tx.dialect() == Dialect::Postgres {
+        exec(
+            tx,
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('stock_locations:' || $1::text, 0))",
             vec![],
         )
         .await?;
@@ -620,7 +632,7 @@ pub async fn list_levels(
 }
 
 /// Each variant's options as `Type: Value` pairs, in the catalog's order.
-async fn options_texts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+pub(crate) async fn options_texts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, String>> {
     let mut out: HashMap<Uuid, String> = HashMap::new();
     if variants.is_empty() {
         return Ok(out);
@@ -800,14 +812,7 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
     locations.dedup();
     // Shared with other upserts and exclusive with location writers, so no location
     // is deleted or switched under the new levels.
-    if tx.dialect() == Dialect::Postgres {
-        exec(
-            tx,
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended('stock_locations:' || $1::text, 0))",
-            vec![],
-        )
-        .await?;
-    }
+    share_locations(tx).await?;
     for location in locations {
         one(
             tx,
@@ -819,6 +824,37 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
     }
     let mut variants: Vec<Uuid> = latest.keys().map(|(v, _)| *v).collect();
     variants.dedup();
+    live_variants(tx, &variants).await?;
+    let pairs: Vec<_> = latest.keys().copied().collect();
+    let mut existing = std::collections::HashSet::new();
+    for &(variant, location) in &pairs {
+        let found = one(
+            tx,
+            "SELECT id FROM stock_levels WHERE store_id = $1 AND variant_id = $2 AND stock_location_id = $3 \
+             AND deleted_at IS NULL",
+            args![variant, location],
+        )
+        .await?;
+        if found.is_some() {
+            existing.insert((variant, location));
+        }
+    }
+    let locked = lock_or_create(tx, &pairs).await?;
+    let mut changed = 0;
+    for ((variant, location), correction) in latest {
+        let level = relock(tx, &locked, variant, location).await?;
+        let moved = correction
+            .apply(tx, level.id, level.count_on_hand, "inventory_feed")
+            .await?;
+        if moved || !existing.contains(&(variant, location)) {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Require every distinct variant in `variants` to be live in this store.
+pub(crate) async fn live_variants(tx: &Tx, variants: &[Uuid]) -> Result<()> {
     for chunk in variants.chunks(500) {
         let mut q = Query::new("");
         let list = q.ids(chunk);
@@ -835,32 +871,7 @@ pub async fn bulk_upsert(tx: &mut Tx, rows: &[BulkRow]) -> Result<u32> {
             return Err(not_found("variant"));
         }
     }
-    let pairs: Vec<_> = latest.keys().copied().collect();
-    let mut existing = std::collections::HashSet::new();
-    for &(variant, location) in &pairs {
-        let found = one(
-            tx,
-            "SELECT id FROM stock_levels WHERE store_id = $1 AND variant_id = $2 AND stock_location_id = $3 \
-             AND deleted_at IS NULL",
-            args![variant, location],
-        )
-        .await?;
-        if found.is_some() {
-            existing.insert((variant, location));
-        }
-    }
-    lock_or_create(tx, &pairs).await?;
-    let mut changed = 0;
-    for ((variant, location), correction) in latest {
-        let level = lock_level(tx, variant, location).await?;
-        let moved = correction
-            .apply(tx, level.id, level.count_on_hand, "inventory_feed")
-            .await?;
-        if moved || !existing.contains(&(variant, location)) {
-            changed += 1;
-        }
-    }
-    Ok(changed)
+    Ok(())
 }
 
 // Movements and reservations

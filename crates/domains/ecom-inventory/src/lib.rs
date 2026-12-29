@@ -3,6 +3,7 @@
 pub mod admin;
 mod ledger;
 mod sql;
+pub mod transfers;
 
 use ecom_db::Dialect;
 use ecom_kernel::ports::dto::{
@@ -126,9 +127,9 @@ pub async fn upsert_levels(tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, Wor
         ));
     }
     let pairs: Vec<_> = rows.iter().map(|row| (row.variant_id, row.location_id)).collect();
-    lock_or_create(tx, &pairs).await?;
+    let locked = lock_or_create(tx, &pairs).await?;
     for row in rows {
-        let level = lock_level(tx, row.variant_id, row.location_id).await?;
+        let level = relock(tx, &locked, row.variant_id, row.location_id).await?;
         let delta = row.count_on_hand.checked_sub(level.count_on_hand).ok_or_else(|| {
             WorkflowError::new("validation_error", "count_on_hand is out of range")
         })?;
@@ -138,19 +139,23 @@ pub async fn upsert_levels(tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, Wor
 }
 
 /// Create missing levels and lock every (variant, location) pair in lock order.
-async fn lock_or_create(tx: &mut Tx, pairs: &[(Uuid, Uuid)]) -> Result<(), WorkflowError> {
+async fn lock_or_create(
+    tx: &mut Tx,
+    pairs: &[(Uuid, Uuid)],
+) -> Result<HashMap<(Uuid, Uuid), Uuid>, WorkflowError> {
     let mut pairs = pairs.to_vec();
     pairs.sort();
     pairs.dedup();
-    let mut order = Vec::with_capacity(pairs.len());
+    let mut locked = HashMap::with_capacity(pairs.len());
     for (variant, location) in pairs {
         create_level(tx, variant, location).await?;
         let id = level_id(tx, variant, location)
             .await?
             .ok_or_else(|| WorkflowError::new("concurrent_update", "stock level changed"))?;
-        order.push((variant, id));
+        locked.insert((variant, location), id);
     }
-    lock_in_order(tx, order).await
+    lock_in_order(tx, locked.iter().map(|(&(variant, _), &id)| (variant, id)).collect()).await?;
+    Ok(locked)
 }
 
 async fn level_id(tx: &Tx, variant: Uuid, location: Uuid) -> Result<Option<Uuid>, WorkflowError> {
@@ -824,59 +829,6 @@ struct LevelRow {
     count_on_hand: i32,
     allocated_count: i32,
     reserved_count: i32,
-}
-
-async fn lock_level(tx: &mut Tx, variant: Uuid, location: Uuid) -> Result<LevelRow, WorkflowError> {
-    if tx.dialect() == Dialect::Sqlite {
-        // SQLite SELECT does not serialize writers. Touch the row before reading counts.
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                "UPDATE stock_levels SET updated_at = updated_at \
-                 WHERE store_id = ? AND variant_id = ? AND stock_location_id = ? AND deleted_at IS NULL",
-                [
-                    uuid_val(tx.dialect(), tx.store_id()),
-                    uuid_val(tx.dialect(), variant),
-                    uuid_val(tx.dialect(), location),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-    }
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, count_on_hand, allocated_count, reserved_count FROM stock_levels \
-             WHERE store_id = $1::uuid AND variant_id = $2::uuid AND stock_location_id = $3::uuid \
-             AND deleted_at IS NULL FOR UPDATE"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, count_on_hand, allocated_count, reserved_count FROM stock_levels \
-             WHERE store_id = ? AND variant_id = ? AND stock_location_id = ? AND deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), variant),
-                uuid_val(tx.dialect(), location),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("insufficient_stock", "stock level was not found"))?;
-    let id = parse_uuid(tx.dialect(), &row, "id")
-        .map_err(|e| WorkflowError::new("internal_error", e))?;
-    let reserved: i32 = row.try_get("", "reserved_count").map_err(db_err)?;
-    Ok(LevelRow {
-        id,
-        count_on_hand: row.try_get("", "count_on_hand").map_err(db_err)?,
-        allocated_count: row.try_get("", "allocated_count").map_err(db_err)?,
-        reserved_count: reserved - expire_cart_holds(tx, id).await?,
-    })
 }
 
 async fn lock_level_id(tx: &mut Tx, level_id: Uuid) -> Result<(), WorkflowError> {

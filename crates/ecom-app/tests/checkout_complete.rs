@@ -2097,6 +2097,7 @@ async fn checkout_counts_only_default_location_stock() {
     tx.commit().await.unwrap();
     let (status, short) = complete(&shop, &cart_id, &token).await;
     assert_eq!(status, 422, "{short}");
+    assert_eq!(short["error"]["code"], "checkout_incomplete", "{short}");
     assert_eq!(count(&shop, "orders", "status = 'placed'").await, 0);
 }
 
