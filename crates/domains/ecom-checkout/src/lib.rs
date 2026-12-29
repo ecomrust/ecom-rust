@@ -1494,7 +1494,8 @@ impl CartPort for Checkout {
         let body = load_body(tx, ports, id, true).await?;
         // A paid cart keeps the delivery it was priced with when its quote went stale.
         let requoted = body.requirements.iter().any(|r| r.code == "delivery_unavailable")
-            && delivery::delivery_stale(tx, ports, id).await?;
+            && ports.fulfillment.is_stale(tx, id).await?
+            && delivery::editable(tx, ports, id).await?;
         let mut out: Vec<Requirement> = body
             .requirements
             .into_iter()
@@ -1584,7 +1585,8 @@ async fn complete_as(
     )
     .await?;
     tx.commit().await.map_err(internal)?;
-    if open && let Err(err) = refresh_totals(db, ports, ctx, cart_id).await {
+    // A session payment pays the total its session was opened with.
+    if open && payment.is_none() && let Err(err) = refresh_totals(db, ports, ctx, cart_id).await {
         let tx = db.begin(ctx).await.map_err(internal)?;
         let settled = !matches!(replay_complete(&tx, ports, cart_id).await, Ok(Replay::None));
         tx.commit().await.map_err(internal)?;

@@ -461,3 +461,45 @@ async fn storefront_url_must_be_a_web_address() {
     let resent = shop.admin("PATCH", "/store", json!({"storefront_url": "legacy.example", "lock_version": kept["lock_version"]})).await;
     assert_eq!(resent["storefront_url"], "legacy.example");
 }
+
+#[tokio::test]
+async fn discounted_and_taxed_carts_complete_through_a_session() {
+    let shop = Shop::new().await;
+    let ports = &shop.state.kernel.ports;
+    let payments = ecom_payments::Payments::new(shop.state.db.clone(), shop.state.kernel.plugins.clone());
+    let cart = shop.cart().await;
+    let cart_id = Uuid::parse_str(&cart.id).unwrap();
+    let off = |percent: &str| json!([{"kind": "order_discount", "calculator": {"kind": "flat_percent_item_total", "config": {"percent": percent}}}]);
+    let promo = shop.admin("POST", "/promotions", json!({"name": "Half", "kind": "automatic", "actions": off("50")})).await;
+    let rate = shop.admin("POST", "/tax_rates", json!({"name": "Sales", "rate": "0.1"})).await;
+
+    // Opening the session prices the cart with the settings added since.
+    let session = shop.session(&cart).await;
+    assert_eq!(session["amount"], "9.90", "{session}");
+
+    // A settlement during a pending recalculation sees the finished total.
+    shop.exec("UPDATE carts SET totals_stale = TRUE WHERE store_id = $1", &[]).await;
+    shop.gateway.pay(&session);
+    let done = shop.complete(&cart, &session).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let payment = Uuid::parse_str(done["payment"]["id"].as_str().unwrap()).unwrap();
+    assert!(!payments.release_blocked(&shop.ctx(), ports, cart_id, Some(payment)).await.unwrap());
+
+    shop.admin("PATCH", &format!("/promotions/{}", promo["id"].as_str().unwrap()), json!({"actions": off("10")})).await;
+    shop.admin("DELETE", &format!("/tax_rates/{}", rate["id"].as_str().unwrap()), Value::Null).await;
+    ports.cart.complete_with_payment(&shop.state.db, ports, &shop.ctx(), cart_id, payment).await.unwrap();
+
+    let paid = shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await;
+    let order = shop.admin("GET", &format!("/orders/{}", paid["order_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(order["status"], "placed", "{order}");
+    assert_eq!(order["payment_status"], "paid");
+    assert_eq!((&order["discount_total"], &order["additional_tax_total"], &order["total"]), (&json!("9.00"), &json!("0.90"), &json!("9.90")), "{order}");
+    assert_eq!(paid["payment"]["amount"], "9.90");
+    assert_eq!(shop.count("promotion_redemptions", "status = 'consumed'").await, 1);
+
+    // A cart that just became free needs no session.
+    let free = shop.cart().await;
+    shop.admin("PATCH", &format!("/promotions/{}", promo["id"].as_str().unwrap()), json!({"actions": off("100")})).await;
+    let (status, out) = shop.call(&free, "POST", &format!("{}/payments", free.path()), json!({"payment_method_id": shop.method})).await;
+    assert_eq!((status, &out["status"]), (200, &json!("not_required")), "{out}");
+}

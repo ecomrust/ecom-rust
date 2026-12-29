@@ -2120,8 +2120,8 @@ async fn concurrent_first_orders_of_a_store_get_distinct_numbers() {
 
 /// Orders that can interfere with one `for_cart` lookup of a completion.
 /// The `for_cart` lookup under the cart lock of an open cart's completion.
-/// Refreshing totals looks six times and preflight once.
-const LOCKED_LOOKUP: usize = 7;
+/// Refreshing totals looks seven times and preflight once.
+const LOCKED_LOOKUP: usize = 8;
 
 struct InterferingOrders {
     lookups: std::sync::atomic::AtomicUsize,
@@ -3812,7 +3812,9 @@ async fn overlapping_recalculations_keep_tax_on_current_inputs() {
     assert_eq!(status, 200, "{out}");
     let second = start();
     held(2).await;
-    assert_eq!(count(&shop, "fees", "1 = 1").await, 0);
+    // The cart keeps its finished totals while both quotes are out.
+    assert_eq!(count(&shop, "fees", "1 = 1").await, 1);
+    assert_eq!(count(&shop, "tax_lines", "fee_id IS NOT NULL").await, 1);
 
     // The first quote was priced on the old discount and the removed fee.
     releases.remove(0).send(()).unwrap();

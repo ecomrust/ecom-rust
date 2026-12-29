@@ -238,7 +238,6 @@ async fn fold(
     cart_id: Uuid,
     c: CurrencyCode,
     rows: &Adjustments,
-    done: bool,
 ) -> Result<()> {
     let r = row(
         tx,
@@ -281,19 +280,11 @@ async fn fold(
         included: folded.included_tax,
         additional: sum(c, exclusive)?,
     };
-    // Only the finished fold moves the version, so overlapping recalculations of one version coexist.
-    let state = if done {
-        "totals_stale = FALSE, lock_version = lock_version + 1"
-    } else {
-        "totals_stale = TRUE"
-    };
     exec(
         tx,
-        &format!(
-            "UPDATE carts SET discount_total = $3, fee_total = $4, included_tax_total = $5, additional_tax_total = $6, \
-             adjustment_total = $7, total = $8, {state}, updated_at = now() \
-             WHERE store_id = $1 AND id = $2"
-        ),
+        "UPDATE carts SET discount_total = $3, fee_total = $4, included_tax_total = $5, additional_tax_total = $6, \
+             adjustment_total = $7, total = $8, totals_stale = FALSE, lock_version = lock_version + 1, updated_at = now() \
+         WHERE store_id = $1 AND id = $2",
         vec![
             cart_id.into(),
             parts.discount.into(),
@@ -308,7 +299,7 @@ async fn fold(
 }
 
 /// Everything a tax quote was computed from.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct TaxInputs {
     request: TaxRequest,
     categories: Vec<(Uuid, Option<Uuid>)>,
@@ -416,6 +407,48 @@ async fn tax_inputs(
     })
 }
 
+impl TaxInputs {
+    /// The ids `now` gives this quote's fees, or `None` when any input changed.
+    fn fees_in(&self, now: &TaxInputs) -> Option<HashMap<Uuid, Uuid>> {
+        let fees: HashMap<Uuid, Uuid> = self
+            .fees
+            .iter()
+            .zip(&now.fees)
+            .map(|(old, new)| (old.id, new.id))
+            .collect();
+        let mut moved = self.clone();
+        for fee in &mut moved.fees {
+            fee.id = *fees.get(&fee.id)?;
+        }
+        for item in &mut moved.request.items {
+            if let TaxTarget::Fee(id) = item.target {
+                item.target = TaxTarget::Fee(*fees.get(&id)?);
+            }
+        }
+        (moved == *now).then_some(fees)
+    }
+}
+
+/// Store the cart's discounts and fees and return what its tax is computed from.
+async fn adjust(
+    tx: &mut Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    c: CurrencyCode,
+) -> Result<(PromotionPurchase, TaxInputs)> {
+    let owner = PurchaseRef::Cart(cart_id);
+    let purchase = promotion_purchase(tx, ports, cart_id, c.as_str()).await?;
+    let discounts = ports.pricing.promotions(tx, &purchase).await?;
+    ports
+        .pricing
+        .store_discounts(tx, owner, c.as_str(), &discounts)
+        .await?;
+    ports.pricing.fees(tx, &purchase).await?;
+    let rows = ports.pricing.adjustments(tx, owner).await?;
+    let inputs = tax_inputs(tx, ports, cart_id, &purchase, &rows, c).await?;
+    Ok((purchase, inputs))
+}
+
 /// Recalculate a cart whose totals are stale. Callers hold no transaction.
 pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: Uuid) -> Result<()> {
     for _ in 0..3 {
@@ -453,40 +486,26 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
             if ports.order.for_cart(&tx, cart_id).await?.is_some() {
                 return tx.rollback().await.map_err(internal);
             }
+            tx.commit().await.map_err(internal)?;
+            tx = db.begin(ctx).await.map_err(internal)?;
+            lock_cart(&mut tx, cart_id).await?;
+            if !is_stale(&tx, cart_id).await?
+                || !crate::delivery::editable(&tx, ports, cart_id).await?
+            {
+                return tx.commit().await.map_err(internal);
+            }
         }
         let cart = load_access(&tx, cart_id)
             .await?
             .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
         let c = CurrencyCode::parse(&cart.currency).map_err(invalid)?;
         let owner = PurchaseRef::Cart(cart_id);
-        let purchase = promotion_purchase(&tx, ports, cart_id, &cart.currency).await?;
-        let discounts = ports.pricing.promotions(&mut tx, &purchase).await?;
-        ports
-            .pricing
-            .store_discounts(&mut tx, owner, &cart.currency, &discounts)
-            .await?;
-        ports.pricing.fees(&mut tx, &purchase).await?;
-        // Earlier tax lines describe the old amounts.
-        ports
-            .pricing
-            .store_taxes(&mut tx, owner, &cart.currency, &[])
-            .await?;
-        let rows = ports.pricing.adjustments(&tx, owner).await?;
-        fold(&tx, cart_id, c, &rows, false).await?;
-
-        let inputs = tax_inputs(&tx, ports, cart_id, &purchase, &rows, c).await?;
-        for (line, category) in &inputs.categories {
-            exec(
-                &tx,
-                "UPDATE line_items SET tax_category_id = $3 WHERE store_id = $1 AND id = $2",
-                vec![(*line).into(), (*category).into()],
-            )
-            .await?;
-        }
+        let (_, inputs) = adjust(&mut tx, ports, cart_id, c).await?;
         let held = version(&tx, cart_id).await?;
-        tx.commit().await.map_err(internal)?;
+        // The cart keeps its finished totals while tax is quoted, so a payment settling now sees them.
+        tx.rollback().await.map_err(internal)?;
 
-        let quotes = ports.pricing.taxes(ctx, &inputs.request).await?;
+        let mut quotes = ports.pricing.taxes(ctx, &inputs.request).await?;
 
         let mut tx = db.begin(ctx).await.map_err(internal)?;
         lock_cart(&mut tx, cart_id).await?;
@@ -509,19 +528,37 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
                 "delivery quote is out of date",
             ));
         }
-        // An overlapping recalculation of this version may have stored other discounts or fees.
-        let now = promotion_purchase(&tx, ports, cart_id, &cart.currency).await?;
-        let current = ports.pricing.adjustments(&tx, owner).await?;
-        if tax_inputs(&tx, ports, cart_id, &now, &current, c).await? != inputs {
+        if ports.order.for_cart(&tx, cart_id).await?.is_some() {
             tx.rollback().await.map_err(internal)?;
             continue;
+        }
+        let (purchase, now) = adjust(&mut tx, ports, cart_id, c).await?;
+        let Some(fees) = inputs.fees_in(&now) else {
+            tx.rollback().await.map_err(internal)?;
+            continue;
+        };
+        for quote in &mut quotes {
+            if let TaxTarget::Fee(id) = quote.target {
+                let fee = fees.get(&id).ok_or_else(|| {
+                    WorkflowError::new("tax_calculation_refused", "tax could not be calculated")
+                })?;
+                quote.target = TaxTarget::Fee(*fee);
+            }
+        }
+        for (line, category) in &now.categories {
+            exec(
+                &tx,
+                "UPDATE line_items SET tax_category_id = $3 WHERE store_id = $1 AND id = $2",
+                vec![(*line).into(), (*category).into()],
+            )
+            .await?;
         }
         ports
             .pricing
             .store_taxes(&mut tx, owner, &cart.currency, &quotes)
             .await?;
         let rows = ports.pricing.adjustments(&tx, owner).await?;
-        fold(&tx, cart_id, c, &rows, true).await?;
+        fold(&tx, cart_id, c, &rows).await?;
         write_lines(&tx, &purchase, c, &rows, &quotes).await?;
         return tx.commit().await.map_err(internal);
     }

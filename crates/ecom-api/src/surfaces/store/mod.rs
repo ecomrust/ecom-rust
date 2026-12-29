@@ -938,11 +938,14 @@ pub async fn cart_payment(
         .map_err(|_| ApiError::validation())?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
+    refresh_for(&state, &ctx, &auth, cart_id).await?;
     sessions::refuse_session_method(&state, &ctx, &auth, cart_id, method_id).await?;
     let mut attempts = 0;
     let mut tx = loop {
         attempts += 1;
-        refresh_for(&state, &ctx, &auth, cart_id).await?;
+        if attempts > 1 {
+            refresh_for(&state, &ctx, &auth, cart_id).await?;
+        }
         let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
         if let Some(claim) = &claim {
             idempotency::mark_committed(&tx, claim.id).await?;
