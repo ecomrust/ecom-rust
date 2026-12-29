@@ -913,9 +913,20 @@ pub trait CartPort: Send + Sync {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
     }
-    /// Detach a customer's carts, locking them in id order. Fails while one is completing.
+    /// Detach a customer's carts, locking them in id order and discarding abandoned drafts.
+    /// Fails with `customer_has_orders` while a checkout is live.
     async fn detach_customer(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, customer);
+        Err(missing("CartPort"))
+    }
+    /// Whether any cart still belongs to the customer.
+    async fn has_customer_carts(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, customer);
+        Err(missing("CartPort"))
+    }
+    /// The customers among `customers` with a live checkout.
+    async fn live_checkouts(&self, tx: &Tx, customers: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
+        let _ = (tx, customers);
         Err(missing("CartPort"))
     }
     /// Recalculate totals the cart owes after an edit. Callers hold no transaction.
@@ -950,8 +961,14 @@ pub trait OrderPort: Send + Sync {
         let _ = (tx, id);
         Err(missing("OrderPort"))
     }
+    /// Whether any order row, drafts included, belongs to the customer.
     async fn has_customer_orders(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
         let _ = (tx, customer);
+        Err(missing("OrderPort"))
+    }
+    /// The customers among `customers` with a placed or canceled order.
+    async fn customers_with_orders(&self, tx: &Tx, customers: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
+        let _ = (tx, customers);
         Err(missing("OrderPort"))
     }
     async fn customer_totals(&self, tx: &Tx, customer: Uuid, currency: &str) -> Result<CustomerTotals, WorkflowError> {

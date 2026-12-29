@@ -778,15 +778,7 @@ pub async fn cart_associate(
     ecom_checkout::authorize(&tx, cart_id, Some(token), None)
         .await
         .map_err(ApiError::from_workflow)?;
-    let email = state
-        .kernel
-        .ports
-        .customer
-        .customer(&tx, customer_id)
-        .await
-        .map_err(ApiError::from_workflow)?
-        .email;
-    let cart = ecom_checkout::associate(&mut tx, &state.kernel.ports, cart_id, customer_id, &email)
+    let cart = ecom_checkout::associate(&mut tx, &state.kernel.ports, cart_id, customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
     edited_cart(&state, &ctx, tx, cart, false).await

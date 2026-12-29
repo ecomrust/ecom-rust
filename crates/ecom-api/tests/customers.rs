@@ -581,3 +581,199 @@ async fn customer_has_orders_blocks_delete() {
     assert_eq!(shop.admin("GET", "/orders", Value::Null).await["data"].as_array().unwrap().len(), 2);
     assert_eq!(shop.staff("GET", "/orders?filter[customer_id][eq]=nope", Value::Null).await.0, 422);
 }
+
+fn uid(v: &Value) -> Uuid {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+impl Shop {
+    async fn member_cart(&self, session: &Value) -> Uuid {
+        let (path, token) = self.cart("USD").await;
+        let bearer = format!("Bearer {}", session["access_token"].as_str().unwrap());
+        let headers = [("authorization", bearer.as_str()), ("x-ecom-cart-token", token.as_str())];
+        let (status, out) = self.store("POST", &format!("{path}/associate"), &headers, json!({})).await;
+        assert_eq!(status, 200, "{out}");
+        path.trim_start_matches("/carts/").parse().unwrap()
+    }
+
+    async fn deletable(&self, id: Uuid) -> Value {
+        self.admin("GET", &format!("/customers/{id}"), Value::Null).await["can_be_deleted"].clone()
+    }
+}
+
+use ecom_kernel::Ports;
+use ecom_kernel::ports::dto::{CustomerInfo, NewCustomer, PurchaseView, Requirement, WorkflowError};
+use ecom_kernel::ports::{CartPort, CustomerPort};
+use std::sync::Arc;
+
+type Workflow<T> = Result<T, WorkflowError>;
+
+/// Changes the customer's email just before the customer lock is taken.
+struct EmailChange {
+    inner: Arc<dyn CustomerPort>,
+}
+
+#[async_trait::async_trait]
+impl CustomerPort for EmailChange {
+    async fn customer(&self, tx: &Tx, id: Uuid) -> Workflow<CustomerInfo> {
+        self.inner.customer(tx, id).await
+    }
+    async fn find_by_email(&self, tx: &Tx, email: &str) -> Workflow<Option<CustomerInfo>> {
+        self.inner.find_by_email(tx, email).await
+    }
+    async fn register(&self, tx: &mut Tx, input: NewCustomer) -> Workflow<Uuid> {
+        self.inner.register(tx, input).await
+    }
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Workflow<CustomerInfo> {
+        let patch = ecom_customers::CustomerPatch { email: Some("moved@example.com".into()), ..Default::default() };
+        ecom_customers::update(tx, id, patch).await?;
+        self.inner.lock(tx, id).await
+    }
+}
+
+/// Attaches a cart right after the detach pass, as a concurrent associate would.
+struct LateAttach {
+    inner: Arc<dyn CartPort>,
+}
+
+#[async_trait::async_trait]
+impl CartPort for LateAttach {
+    async fn cart(&self, tx: &Tx, id: Uuid) -> Workflow<PurchaseView> {
+        self.inner.cart(tx, id).await
+    }
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Workflow<PurchaseView> {
+        self.inner.lock(tx, id).await
+    }
+    async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Workflow<PurchaseView> {
+        self.inner.lock_for_edit(tx, id).await
+    }
+    async fn requirements(&self, tx: &Tx, ports: &Ports, purchase: &PurchaseView, completing: bool) -> Workflow<Vec<Requirement>> {
+        self.inner.requirements(tx, ports, purchase, completing).await
+    }
+    async fn complete_after_payment(&self, db: &Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Workflow<()> {
+        self.inner.complete_after_payment(db, ports, ctx, id).await
+    }
+    async fn detach_customer(&self, tx: &mut Tx, customer: Uuid) -> Workflow<()> {
+        self.inner.detach_customer(tx, customer).await?;
+        tx.conn()
+            .execute_raw(stmt(tx, "UPDATE carts SET customer_id = (SELECT id FROM customers WHERE store_id = $1) WHERE store_id = $1"))
+            .await
+            .unwrap();
+        Ok(())
+    }
+    async fn has_customer_carts(&self, tx: &Tx, customer: Uuid) -> Workflow<bool> {
+        self.inner.has_customer_carts(tx, customer).await
+    }
+}
+
+#[tokio::test]
+async fn sign_in_racing_an_email_change_is_refused() {
+    let shop = Shop::new().await;
+    shop.register("ada@example.com").await;
+    let racing = EmailChange { inner: shop.state.kernel.ports.customer.clone() };
+    let login = customer::login(&shop.state.db, &shop.state.keys, &racing, shop.store_id, "ada@example.com", "correct-horse").await;
+    assert_eq!(login.err().unwrap().code, "invalid_credentials");
+    assert_eq!(shop.rows("SELECT id FROM customer_sessions WHERE store_id = $1").await.len(), 1);
+    assert_eq!(shop.auth("login", json!({"email": "ada@example.com", "password": "correct-horse"})).await.0, 200);
+}
+
+#[tokio::test]
+async fn customer_lockout_clears_on_reset() {
+    let shop = Shop::new().await;
+    shop.register("ada@example.com").await;
+    let ports = &shop.state.kernel.ports;
+    let login = async |password: &str| {
+        customer::login(&shop.state.db, &shop.state.keys, &*ports.customer, shop.store_id, "ada@example.com", password).await
+    };
+    for _ in 0..4 {
+        assert!(login("wrong-password").await.is_err());
+    }
+    assert!(login("correct-horse").await.is_ok());
+    for _ in 0..5 {
+        assert!(login("wrong-password").await.is_err());
+    }
+    assert_eq!(login("correct-horse").await.err().unwrap().code, "invalid_credentials");
+    let token = shop.reset_token("ada@example.com").await;
+    assert_eq!(shop.auth("password_resets/complete", json!({"token": token, "password": "new-password-1"})).await.0, 200);
+    assert!(login("new-password-1").await.is_ok());
+}
+
+#[tokio::test]
+async fn deleted_customer_cannot_be_attached() {
+    let shop = Shop::new().await;
+    let ada = shop.register("ada@example.com").await;
+    let id = uid(&ada["customer_id"]);
+    let ports = &shop.state.kernel.ports;
+    let (path, _) = shop.cart("USD").await;
+    let cart: Uuid = path.trim_start_matches("/carts/").parse().unwrap();
+
+    // A cart attached after the detach pass stops the delete.
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let mut racing = ports.clone();
+    racing.cart = Arc::new(LateAttach { inner: ports.cart.clone() });
+    let err = ecom_customers::delete(&mut tx, &racing, id).await.unwrap_err();
+    assert_eq!(err.code, "conflict");
+    tx.rollback().await.unwrap();
+
+    assert_eq!(shop.staff("DELETE", &format!("/customers/{id}"), Value::Null).await.0, 204);
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let err = ecom_checkout::associate(&mut tx, ports, cart, id).await.err().unwrap();
+    assert_eq!(err.code, "not_found");
+    tx.rollback().await.unwrap();
+    assert!(shop.rows("SELECT id FROM carts WHERE store_id = $1 AND customer_id IS NOT NULL").await.is_empty());
+}
+
+#[tokio::test]
+async fn abandoned_checkout_does_not_block_delete() {
+    let shop = Shop::new().await;
+    let ada = shop.register("ada@example.com").await;
+    let id = uid(&ada["customer_id"]);
+    let cart = shop.member_cart(&ada).await;
+    let path = format!("/customers/{id}");
+    assert_eq!(shop.deletable(id).await, true);
+
+    shop.exec("UPDATE carts SET completing_at = now() WHERE store_id = $1").await;
+    assert_eq!(shop.deletable(id).await, false);
+    assert_eq!(shop.staff("DELETE", &path, Value::Null).await.0, 422);
+
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    ecom_orders::create_from_cart(&mut tx, cart).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(shop.deletable(id).await, false);
+    let (status, out) = shop.staff("DELETE", &path, Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("customer_has_orders")));
+
+    shop.exec("UPDATE carts SET completing_at = '2000-01-01 00:00:00' WHERE store_id = $1").await;
+    assert_eq!(shop.deletable(id).await, true);
+    assert_eq!(shop.admin("GET", "/customers", Value::Null).await["data"][0]["can_be_deleted"], true);
+    assert_eq!(shop.staff("DELETE", &path, Value::Null).await.0, 204);
+    assert!(shop.rows("SELECT id FROM orders WHERE store_id = $1").await.is_empty());
+    assert_eq!(shop.rows("SELECT id FROM carts WHERE store_id = $1 AND customer_id IS NULL AND completing_at IS NULL").await.len(), 1);
+
+    let bob = shop.register("bob@example.com").await;
+    let bob_id = uid(&bob["customer_id"]);
+    shop.member_cart(&bob).await;
+    shop.exec("UPDATE carts SET completing_at = '2000-01-01 00:00:00' WHERE store_id = $1 AND customer_id IS NOT NULL").await;
+    assert_eq!(shop.staff("DELETE", &format!("/customers/{bob_id}"), Value::Null).await.0, 204);
+}
+
+#[tokio::test]
+async fn can_be_deleted_follows_canceled_orders() {
+    let shop = Shop::new().await;
+    let created = shop.admin("POST", "/customers", json!({"email": "new@example.com"})).await;
+    assert_eq!(created["can_be_deleted"], true);
+    let ada = shop.register("ada@example.com").await;
+    let id = uid(&ada["customer_id"]);
+    let order = shop.place(Some(&ada), "USD").await;
+    assert_eq!(shop.deletable(id).await, false);
+    shop.admin("POST", &format!("/orders/{}/cancel", order["id"].as_str().unwrap()), json!({})).await;
+    let ports = &shop.state.kernel.ports;
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    ports.customer.refresh_metrics(&mut tx, &*ports.order, uid(&order["id"])).await.unwrap();
+    tx.commit().await.unwrap();
+    let shown = shop.admin("PATCH", &format!("/customers/{id}"), json!({"phone": "1"})).await;
+    assert_eq!((&shown["orders_count"], &shown["can_be_deleted"]), (&json!(0), &json!(false)));
+    let list = shop.admin("GET", "/customers", Value::Null).await;
+    assert_eq!((&list["data"][0]["can_be_deleted"], &list["data"][1]["can_be_deleted"]), (&json!(false), &json!(true)));
+    assert_eq!(shop.staff("DELETE", &format!("/customers/{id}"), Value::Null).await.0, 422);
+}

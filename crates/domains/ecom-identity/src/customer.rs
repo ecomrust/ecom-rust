@@ -120,11 +120,11 @@ pub async fn login(
     let ctx = TenantContext::new(store_id, "customer-login");
     let tx = db.begin_read(&ctx).await.map_err(sql::internal)?;
     let found = match customers.find_by_email(&tx, email).await.map_err(workflow)? {
-        Some(c) => credentials(&tx, c.id).await?.map(|cred| (c.id, cred)),
+        Some(c) => credentials(&tx, c.id).await?.map(|cred| (c.id, c.email, cred)),
         None => None,
     };
     sql::commit(tx).await?;
-    let Some((customer_id, cred)) = found else {
+    let Some((customer_id, email, cred)) = found else {
         dummy_verify(password);
         return Err(invalid_credentials());
     };
@@ -150,8 +150,12 @@ pub async fn login(
         return Err(invalid_credentials());
     }
     let mut tx = write(db, store_id, "customer-login").await?;
-    if !lock_customer(&mut tx, customers, customer_id).await? {
-        return Err(invalid_credentials());
+    match customers.lock(&mut tx, customer_id).await {
+        // An email change while the password was checked ends this sign-in too.
+        Ok(current) if current.email == email => {}
+        Ok(_) => return Err(invalid_credentials()),
+        Err(err) if err.code == "not_found" => return Err(invalid_credentials()),
+        Err(err) => return Err(workflow(err)),
     }
     let reset = exec(
         &tx,

@@ -296,10 +296,22 @@ pub async fn delete(tx: &mut Tx, ports: &ecom_kernel::Ports, id: Uuid) -> Res<()
     // Carts are locked before the customer, as checkout does.
     ports.cart.detach_customer(tx, id).await?;
     lock_row(tx, id).await?;
+    // A cart attached while this waited for the customer lock needs another pass.
+    if ports.cart.has_customer_carts(tx, id).await? {
+        return Err(WorkflowError::new("conflict", "a cart was attached to this customer"));
+    }
     if ports.order.has_customer_orders(tx, id).await? {
         return Err(WorkflowError::new("customer_has_orders", "customer has orders"));
     }
     exec(tx, "DELETE FROM addresses WHERE store_id = $1 AND customer_id = $2", args![id]).await?;
     exec(tx, "DELETE FROM customers WHERE store_id = $1 AND id = $2", args![id]).await?;
     emit(tx, "deleted", id).await
+}
+
+/// The customers among `ids` that `delete` would refuse.
+pub async fn undeletable(tx: &Tx, ports: &ecom_kernel::Ports, ids: &[Uuid]) -> Res<std::collections::HashSet<Uuid>> {
+    let mut held = ports.order.customers_with_orders(tx, ids).await?;
+    let rest: Vec<Uuid> = ids.iter().copied().filter(|id| !held.contains(id)).collect();
+    held.extend(ports.cart.live_checkouts(tx, &rest).await?);
+    Ok(held)
 }

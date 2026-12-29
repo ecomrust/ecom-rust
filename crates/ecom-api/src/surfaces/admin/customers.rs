@@ -34,8 +34,15 @@ pub struct CustomerBody {
     pub phone: Option<Option<String>>,
 }
 
-fn body(c: &Customer) -> Json<Value> {
-    Json(json!(c))
+fn body(c: &Customer, held: &std::collections::HashSet<Uuid>) -> Value {
+    let mut out = json!(c);
+    out["can_be_deleted"] = json!(!held.contains(&c.id));
+    out
+}
+
+async fn one(state: &AppState, tx: Tx, c: Customer) -> Reply {
+    let held = ecom_customers::undeletable(&tx, &state.kernel.ports, &[c.id]).await;
+    Ok(Json(body(&c, &done(tx, held).await?)))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/customers", params(("filter[search][contains]" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "Customers")), tag = "admin")]
@@ -43,10 +50,14 @@ pub async fn customers_index(State(state): State<AppState>, req: Request) -> Rep
     let params = Params::of(&req);
     let paging = params.paging()?;
     let tx = read(&state, req).await?;
-    let page = ecom_customers::list(&tx, params.search(), paging.cursor, paging.limit).await;
-    let (data, next) = done(tx, page).await?;
+    let (data, next) = ecom_customers::list(&tx, params.search(), paging.cursor, paging.limit)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let ids: Vec<Uuid> = data.iter().map(|c| c.id).collect();
+    let held = ecom_customers::undeletable(&tx, &state.kernel.ports, &ids).await;
+    let held = done(tx, held).await?;
     Ok(Json(json!({
-        "data": data,
+        "data": data.iter().map(|c| body(c, &held)).collect::<Vec<_>>(),
         "meta": { "next_cursor": next.map(|id| id.to_string()), "has_more": next.is_some() },
     })))
 }
@@ -62,15 +73,15 @@ pub async fn customers_create(State(state): State<AppState>, req: Request) -> Re
         phone: input.phone.flatten(),
     };
     let id = state.kernel.ports.customer.register(&mut tx, new).await.map_err(ApiError::from_workflow)?;
-    let created = ecom_customers::show(&tx, id).await;
-    Ok((StatusCode::CREATED, body(&done(tx, created).await?)))
+    let created = ecom_customers::show(&tx, id).await.map_err(ApiError::from_workflow)?;
+    Ok((StatusCode::CREATED, one(&state, tx, created).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/customers/{id}", responses((status = 200, description = "Customer")), tag = "admin")]
 pub async fn customers_show(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Reply {
     let tx = read(&state, req).await?;
-    let found = ecom_customers::show(&tx, id).await;
-    Ok(body(&done(tx, found).await?))
+    let found = ecom_customers::show(&tx, id).await.map_err(ApiError::from_workflow)?;
+    one(&state, tx, found).await
 }
 
 #[utoipa::path(patch, path = "/api/v1/admin/customers/{id}", request_body = CustomerBody, responses((status = 200, description = "Customer updated")), tag = "admin")]
@@ -81,17 +92,32 @@ pub async fn customers_update(State(state): State<AppState>, Path(id): Path<Uuid
     if moved {
         identity::revoke_all(&tx, id, "admin_revoked").await.map_err(ApiError::from_identity)?;
     }
-    done(tx, Ok(())).await?;
-    Ok(body(&updated))
+    one(&state, tx, updated).await
 }
 
 #[utoipa::path(delete, path = "/api/v1/admin/customers/{id}", responses((status = 204, description = "Customer deleted")), tag = "admin")]
 pub async fn customers_destroy(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Result<StatusCode, ApiError> {
-    let mut tx = write(&state, req).await?;
-    ecom_customers::delete(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
-    identity::erase(&tx, id).await.map_err(ApiError::from_identity)?;
-    done(tx, Ok(())).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let ctx = super::admin_tenant(&req)?;
+    let claim = req.extensions().get::<crate::idempotency::IdempotencyClaim>().map(|c| c.id);
+    drop(req);
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+        if let Some(claim) = claim {
+            crate::idempotency::mark_committed(&tx, claim).await?;
+        }
+        match ecom_customers::delete(&mut tx, &state.kernel.ports, id).await {
+            Err(err) if err.code == "conflict" && attempts < 3 => {
+                tx.rollback().await.map_err(|_| ApiError::internal())?;
+                continue;
+            }
+            result => result.map_err(ApiError::from_workflow)?,
+        }
+        identity::erase(&tx, id).await.map_err(ApiError::from_identity)?;
+        done(tx, Ok(())).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/customers/{id}/addresses", responses((status = 200, description = "Customer addresses")), tag = "admin")]

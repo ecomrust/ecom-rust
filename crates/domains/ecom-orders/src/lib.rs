@@ -1050,6 +1050,23 @@ impl OrderPort for Orders {
         Ok(row.is_some())
     }
 
+    async fn customers_with_orders(&self, tx: &Tx, customers: &[Uuid]) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+        if customers.is_empty() {
+            return Ok(Default::default());
+        }
+        let dialect = tx.dialect();
+        let cast = if dialect == Dialect::Postgres { "::uuid" } else { "" };
+        let mark = if dialect == Dialect::Postgres { "$" } else { "?" };
+        let list: Vec<String> = (0..customers.len()).map(|i| format!("{mark}{}{cast}", i + 2)).collect();
+        let sql = format!(
+            "SELECT DISTINCT customer_id FROM orders WHERE store_id = {mark}1{cast} AND (status <> 'draft' OR cart_id IS NULL) AND customer_id IN ({})",
+            list.join(", ")
+        );
+        let values: Vec<sea_orm::Value> = std::iter::once(tx.store_id()).chain(customers.iter().copied()).map(|id| uuid_val(dialect, id)).collect();
+        let rows = tx.conn().query_all_raw(Statement::from_sql_and_values(backend(dialect), sql, values)).await.map_err(db_err)?;
+        rows.iter().map(|row| parse_uuid(dialect, row, "customer_id").map_err(parse_err)).collect()
+    }
+
     async fn customer_totals(
         &self,
         tx: &Tx,
