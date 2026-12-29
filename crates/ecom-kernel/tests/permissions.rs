@@ -29,7 +29,7 @@ fn admin_role_includes_foundation_keys() {
 }
 
 #[test]
-fn phase3_owner_keys() {
+fn commerce_owner_keys() {
     let admin = admin_role_permissions();
     for key in [
         "read_stock",

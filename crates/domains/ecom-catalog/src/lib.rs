@@ -121,7 +121,7 @@ async fn emit(tx: &mut Tx, name: &str, payload: serde_json::Value) -> Result<(),
 }
 
 fn product_name(name: &str) -> Result<String, WorkflowError> {
-    require_name(name).map_err(|e| WorkflowError::new("invalid_name", e.message))
+    require_name(name).map_err(|_| WorkflowError::new("invalid_name", "name is required"))
 }
 
 /// SQLite cannot upgrade a transaction that already read, so writers take the lock first.
@@ -203,9 +203,13 @@ fn slugify(name: &str) -> String {
 }
 
 fn require_name(name: &str) -> Result<String, WorkflowError> {
+    require_text("name", name)
+}
+
+fn require_text(field: &'static str, name: &str) -> Result<String, WorkflowError> {
     let name = name.trim();
     if name.is_empty() {
-        Err(WorkflowError::new("validation_error", "name is required"))
+        Err(WorkflowError::invalid(field, "is required"))
     } else {
         Ok(name.to_string())
     }
@@ -1350,7 +1354,7 @@ pub async fn create_option_type(
     label: &str,
     values: &[String],
 ) -> Result<OptionTypeView, WorkflowError> {
-    let label = require_name(label)?;
+    let label = require_text("label", label)?;
     let name = slugify(&label);
     let id = Uuid::now_v7();
     let sql = match tx.dialect() {
@@ -1375,7 +1379,7 @@ pub async fn create_option_type(
             ],
         ))
         .await
-        .map_err(|_| WorkflowError::new("validation_error", "option type name is already used"))?;
+        .map_err(|_| WorkflowError::invalid("label", "option type name is already used"))?;
     for (position, value_label) in values.iter().enumerate() {
         create_option_value(tx, id, value_label, None, position as i32).await?;
     }
@@ -1410,7 +1414,7 @@ pub async fn update_option_type(
         .ok_or_else(|| WorkflowError::new("not_found", "option type was not found"))?;
     let current = load_option_type(tx, id).await?;
     let label = match patch.label {
-        Some(label) => require_name(&label)?,
+        Some(label) => require_text("label", &label)?,
         None => current.label.clone(),
     };
     if let Some(values) = patch.option_values {
@@ -1418,7 +1422,7 @@ pub async fn update_option_type(
         let mut names = std::collections::HashSet::new();
         let mut labels = std::collections::HashSet::new();
         for (value_id, value_label) in &values {
-            let value_label = require_name(value_label)?;
+            let value_label = require_text("values", value_label)?;
             if let Some(value_id) = value_id {
                 let existing = current
                     .values
@@ -1427,11 +1431,11 @@ pub async fn update_option_type(
                     .ok_or_else(|| WorkflowError::new("not_found", "option value was not found"))?;
                 names.insert(existing.name.clone());
                 if !kept.insert(*value_id) {
-                    return Err(WorkflowError::new("validation_error", "option value is duplicated"));
+                    return Err(WorkflowError::invalid("values", "option value is duplicated"));
                 }
             }
             if !labels.insert(value_label.to_lowercase()) {
-                return Err(WorkflowError::new("validation_error", "option value is duplicated"));
+                return Err(WorkflowError::invalid("values", "option value is duplicated"));
             }
         }
         for removed in current.values.iter().filter(|v| !kept.contains(&v.id)) {
@@ -1489,7 +1493,7 @@ async fn create_option_value(
     name: Option<String>,
     position: i32,
 ) -> Result<(), WorkflowError> {
-    let label = require_name(label)?;
+    let label = require_text("values", label)?;
     let name = name.unwrap_or_else(|| slugify(&label));
     let sql = match tx.dialect() {
         Dialect::Postgres => {
@@ -1515,7 +1519,7 @@ async fn create_option_value(
             ],
         ))
         .await
-        .map_err(|_| WorkflowError::new("validation_error", "option value is duplicated"))?;
+        .map_err(|_| WorkflowError::invalid("values", "option value is duplicated"))?;
     Ok(())
 }
 
@@ -1647,7 +1651,7 @@ pub async fn create_category(
             ],
         ))
         .await
-        .map_err(|_| WorkflowError::new("validation_error", "category permalink is already used"))?;
+        .map_err(|_| WorkflowError::invalid("name", "category permalink is already used"))?;
     write_category_paths(tx, id, parent_id).await?;
     browse::publish_category_row(tx, id).await?;
     tx.emit(

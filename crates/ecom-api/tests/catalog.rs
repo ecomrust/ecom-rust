@@ -615,3 +615,29 @@ fn validation_error_includes_fields() {
     assert_eq!(unknown.code, "internal_error");
     assert!(unknown.fields.is_empty());
 }
+
+async fn rejected_field(path: &str, body: serde_json::Value, field: &str) {
+    let shop = shop("fields@example.com", "Field Store").await;
+    let (status, out) = call(
+        shop.app.clone(),
+        "POST",
+        path,
+        &admin(&shop),
+        Some(serde_json::to_vec(&body).unwrap()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, 422, "{out}");
+    assert_eq!(out["error"]["code"], "validation_error");
+    assert!(out["error"]["fields"][field].is_array(), "{out}");
+}
+
+#[tokio::test]
+async fn category_blank_name_has_field() {
+    rejected_field("/api/v1/admin/categories", serde_json::json!({ "name": "  " }), "name").await;
+}
+
+#[tokio::test]
+async fn option_type_blank_label_has_field() {
+    rejected_field("/api/v1/admin/option_types", serde_json::json!({ "label": "  " }), "label").await;
+}
