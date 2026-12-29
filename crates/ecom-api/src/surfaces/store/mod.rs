@@ -1,6 +1,7 @@
 use crate::error::ApiError;
 use crate::idempotency::{self, IdempotencyClaim};
 use crate::middleware::{LocaleContext, RequestAuth};
+use crate::query::{query_pairs, query_value};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -167,62 +168,6 @@ fn store_product_json(product: &ecom_catalog::ProductView) -> serde_json::Value 
             "currency": price.currency,
         })),
     })
-}
-
-fn query_pairs(req: &axum::extract::Request) -> Vec<(String, String)> {
-    req.uri()
-        .query()
-        .map(|query| {
-            url_decode_pairs(query)
-        })
-        .unwrap_or_default()
-}
-
-fn url_decode_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            (percent_decode(key), percent_decode(value))
-        })
-        .collect()
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hex = &raw[i + 1..i + 3];
-                if let Ok(value) = u8::from_str_radix(hex, 16) {
-                    out.push(value);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    pairs
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
 }
 
 fn request_scope(req: &axum::extract::Request) -> Result<(Uuid, Uuid), ApiError> {

@@ -8,7 +8,7 @@ use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
 
 use crate::sql::{backend, parse_uuid, uuid_val};
-use crate::{db_err, load_product, ProductView};
+use crate::{ProductView, db_err, load_products};
 
 pub const STORE_PAGE_SIZE: usize = 24;
 
@@ -58,10 +58,7 @@ pub async fn store_products(
     } else {
         None
     };
-    let mut products = Vec::with_capacity(visible.len());
-    for id in visible {
-        products.push(load_product(tx, ports, id).await?);
-    }
+    let products = load_products(tx, ports, &visible).await?;
     Ok(StoreProductPage {
         products,
         next_cursor,
@@ -247,6 +244,21 @@ pub async fn index_product(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
             .await
             .map_err(db_err)?;
     }
+    Ok(())
+}
+
+pub(crate) async fn unindex_product(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+    use crate::sql::{args, exec};
+    if tx.dialect() == Dialect::Sqlite {
+        exec(
+            tx,
+            "DELETE FROM search_documents_fts WHERE store_id = $1 AND document_id IN \
+             (SELECT id FROM search_documents WHERE store_id = $1 AND product_id = $2)",
+            args![id],
+        )
+        .await?;
+    }
+    exec(tx, "DELETE FROM search_documents WHERE store_id = $1 AND product_id = $2", args![id]).await?;
     Ok(())
 }
 

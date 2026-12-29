@@ -5,7 +5,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use crate::query::{query_pairs, query_value};
 use ecom_catalog::{
+    UpdateOptionType, archive_product, destroy_product, draft_product, update_option_type,
     activate_product, attach_media, create_category, create_option_type, create_product,
     create_variant, destroy_variant, get_product, list_categories, list_option_types,
     list_products, update_product, update_variant, CreateProduct, CreateVariant, UpdateProduct,
@@ -83,6 +85,9 @@ pub struct ProductBody {
     pub default_variant_id: Option<Uuid>,
     pub category_ids: Vec<Uuid>,
     pub purchasable: bool,
+    pub price: Option<MoneyBody>,
+    pub created_at: String,
+    pub updated_at: String,
     pub variants: Vec<VariantBody>,
 }
 
@@ -132,6 +137,9 @@ fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
         default_variant_id: view.default_variant_id,
         category_ids: view.category_ids,
         purchasable: view.purchasable,
+        price: view.price.map(money_body),
+        created_at: view.created_at,
+        updated_at: view.updated_at,
         variants: view.variants.into_iter().map(variant_body).collect(),
     }
 }
@@ -191,7 +199,7 @@ fn option_pairs(picks: Vec<OptionPick>) -> Vec<(Uuid, Uuid)> {
         .collect()
 }
 
-#[utoipa::path(get, path = "/api/v1/admin/products", responses((status = 200, description = "Product list")), tag = "admin")]
+#[utoipa::path(get, path = "/api/v1/admin/products", params(("filter[search][contains]" = Option<String>, Query, description = "Name or SKU contains this text")), responses((status = 200, description = "Product list")), tag = "admin")]
 pub async fn products_index(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -202,7 +210,9 @@ pub async fn products_index(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let rows = list_products(&tx, &state.kernel.ports)
+    let pairs = query_pairs(&req);
+    let search = query_value(&pairs, "filter[search][contains]");
+    let rows = list_products(&tx, &state.kernel.ports, search)
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
@@ -362,6 +372,91 @@ pub async fn products_activate(
     Ok(Json(product_body(product)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/products/{id}/archive", responses((status = 200, description = "Product archived")), tag = "admin")]
+pub async fn products_archive(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<ProductBody>, ApiError> {
+    let ctx = tenant(&req)?;
+    let mut tx = begin(&state, &ctx).await?;
+    let product = archive_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(Json(product_body(product)))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/products/{id}/draft", responses((status = 200, description = "Product drafted")), tag = "admin")]
+pub async fn products_draft(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<ProductBody>, ApiError> {
+    let ctx = tenant(&req)?;
+    let mut tx = begin(&state, &ctx).await?;
+    let product = draft_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(Json(product_body(product)))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/products/{id}", responses((status = 204, description = "Product deleted")), tag = "admin")]
+pub async fn products_destroy(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<StatusCode, ApiError> {
+    let ctx = tenant(&req)?;
+    let mut tx = begin(&state, &ctx).await?;
+    destroy_product(&mut tx, id).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct OptionTypePatch {
+    pub label: Option<String>,
+    #[serde(alias = "values")]
+    pub option_values: Option<Vec<OptionValueInput>>,
+}
+
+#[derive(Deserialize)]
+pub struct OptionValueInput {
+    pub id: Option<Uuid>,
+    pub label: String,
+}
+
+pub(crate) fn option_type_json(row: &ecom_catalog::OptionTypeView) -> serde_json::Value {
+    serde_json::json!({
+        "id": row.id,
+        "name": row.name,
+        "label": row.label,
+        "values": row.values.iter().map(|value| serde_json::json!({
+            "id": value.id,
+            "name": value.name,
+            "label": value.label,
+        })).collect::<Vec<_>>()
+    })
+}
+
+#[utoipa::path(patch, path = "/api/v1/admin/option_types/{id}", responses((status = 200, description = "Option type updated")), tag = "admin")]
+pub async fn option_types_update(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = tenant(&req)?;
+    let input: OptionTypePatch = read_body(req).await?;
+    let patch = UpdateOptionType {
+        label: input.label,
+        option_values: input
+            .option_values
+            .map(|values| values.into_iter().map(|v| (v.id, v.label)).collect()),
+    };
+    let mut tx = begin(&state, &ctx).await?;
+    let updated = update_option_type(&mut tx, id, patch).await.map_err(ApiError::from_workflow)?;
+    commit(tx).await?;
+    Ok(Json(option_type_json(&updated)))
+}
+
 #[utoipa::path(get, path = "/api/v1/admin/option_types", responses((status = 200, description = "Option types")), tag = "admin")]
 pub async fn option_types_index(
     State(state): State<AppState>,
@@ -377,16 +472,7 @@ pub async fn option_types_index(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(serde_json::json!({ "data": rows.iter().map(|row| serde_json::json!({
-        "id": row.id,
-        "name": row.name,
-        "label": row.label,
-        "values": row.values.iter().map(|value| serde_json::json!({
-            "id": value.id,
-            "name": value.name,
-            "label": value.label,
-        })).collect::<Vec<_>>()
-    })).collect::<Vec<_>>() })))
+    Ok(Json(serde_json::json!({ "data": rows.iter().map(option_type_json).collect::<Vec<_>>() })))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/option_types", responses((status = 201, description = "Option type created")), tag = "admin")]
@@ -405,19 +491,7 @@ pub async fn option_types_create(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "id": created.id,
-            "name": created.name,
-            "label": created.label,
-            "values": created.values.iter().map(|value| serde_json::json!({
-                "id": value.id,
-                "name": value.name,
-                "label": value.label,
-            })).collect::<Vec<_>>()
-        })),
-    ))
+    Ok((StatusCode::CREATED, Json(option_type_json(&created))))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/categories", responses((status = 200, description = "Categories")), tag = "admin")]

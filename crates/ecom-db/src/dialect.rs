@@ -94,3 +94,13 @@ pub fn money_currency_column(dialect: Dialect) -> &'static str {
         Dialect::Sqlite => "TEXT CHECK (length(currency) = 3)",
     }
 }
+
+/// SQL expression rendering a timestamp column as an RFC 3339 UTC string.
+pub fn rfc3339_expr(dialect: Dialect, column: &str) -> String {
+    match dialect {
+        Dialect::Postgres => {
+            format!("to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
+        }
+        Dialect::Sqlite => format!("strftime('%Y-%m-%dT%H:%M:%fZ', {column})"),
+    }
+}

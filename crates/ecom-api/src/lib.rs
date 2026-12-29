@@ -2,6 +2,7 @@ mod error;
 mod idempotency;
 mod middleware;
 mod openapi;
+mod query;
 mod routing;
 mod state;
 mod surfaces;
@@ -120,6 +121,21 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::products_update,
         )
+        .delete(
+            "/products/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::products_destroy,
+        )
+        .post(
+            "/products/{id}/archive",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::products_archive,
+        )
+        .post(
+            "/products/{id}/draft",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::products_draft,
+        )
         .post(
             "/products/{id}/variants",
             Access::Permission(PermissionKey::from_static("write_products")),
@@ -149,6 +165,11 @@ pub fn build_router(state: AppState) -> Router {
             "/option_types",
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::option_types_create,
+        )
+        .patch(
+            "/option_types/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::option_types_update,
         )
         .get(
             "/categories",

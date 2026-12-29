@@ -416,3 +416,189 @@ async fn concurrent_variant_edits_and_deletes_keep_one_variant() {
     assert_eq!(left.len(), 1);
     assert_eq!(shown["default_variant_id"], left[0]["id"]);
 }
+
+#[tokio::test]
+async fn archive_and_draft_hide_products_and_repeat_as_no_ops() {
+    let shop = shop().await;
+    let product = shop.product(tee()).await;
+    let pid = id(&product);
+    for (action, status_name, event) in [
+        ("archive", "archived", "product.archived"),
+        ("draft", "draft", "product.drafted"),
+    ] {
+        shop.ok("POST", &format!("/products/{pid}/activate"), Value::Null).await;
+        assert_eq!(shop.store(&format!("/products/{pid}")).await.0, 200);
+        for _ in 0..2 {
+            let moved = shop.ok("POST", &format!("/products/{pid}/{action}"), Value::Null).await;
+            assert_eq!(moved["status"], status_name);
+        }
+        assert_eq!(shop.events(event).await, 1);
+        assert_eq!(shop.store(&format!("/products/{pid}")).await.0, 404);
+    }
+}
+
+#[tokio::test]
+async fn product_delete_removes_it_from_reads_and_search() {
+    let shop = shop().await;
+    let category = shop.ok("POST", "/categories", json!({"name": "Shirts"})).await;
+    let mut input = tee();
+    input["category_ids"] = json!([id(&category)]);
+    let product = shop.product(input).await;
+    let pid = id(&product);
+    shop.ok("POST", &format!("/products/{pid}/activate"), Value::Null).await;
+    let docs = "SELECT title FROM search_documents WHERE store_id = $1";
+    assert_eq!(shop.sql(docs, &[], Some("title")).await.len(), 1);
+
+    assert_eq!(shop.call("DELETE", &format!("/products/{pid}"), Value::Null).await.0, 204);
+    assert_eq!(shop.call("DELETE", &format!("/products/{pid}"), Value::Null).await.0, 404);
+    assert_eq!(shop.call("GET", &format!("/products/{pid}"), Value::Null).await.0, 404);
+    let list = shop.ok("GET", "/products", Value::Null).await;
+    assert!(list["data"].as_array().unwrap().is_empty());
+    assert_eq!(shop.store(&format!("/products/{pid}")).await.0, 404);
+    let (_, hits) = shop.store("/products?filter[search][contains]=tee").await;
+    assert!(hits["data"].as_array().unwrap().is_empty());
+    assert!(shop.sql(docs, &[], Some("title")).await.is_empty());
+    if shop.state.db.pool().dialect() == Dialect::Sqlite {
+        let fts = shop.sql("SELECT title FROM search_documents_fts WHERE store_id = $1", &[], Some("title"));
+        assert!(fts.await.is_empty());
+    }
+    let links = "SELECT 'x' AS v FROM product_categories WHERE store_id = $1";
+    assert!(shop.sql(links, &[], Some("v")).await.is_empty());
+    let live = "SELECT 'x' AS v FROM variants WHERE store_id = $1 AND deleted_at IS NULL";
+    assert!(shop.sql(live, &[], Some("v")).await.is_empty());
+    let levels = "SELECT 'x' AS v FROM stock_levels WHERE store_id = $1 AND deleted_at IS NULL";
+    assert_eq!(shop.sql(levels, &[], Some("v")).await.len(), 1, "stock levels remain");
+    assert_eq!(shop.events("product.deleted").await, 1);
+}
+
+#[tokio::test]
+async fn admin_search_matches_name_or_sku_literally() {
+    let shop = shop().await;
+    let a = shop.product(json!({"name": "Blue Mug", "sku": "MUG-01", "price": {"amount": "4.00"}})).await;
+    let b = shop.product(json!({"name": "100% Cotton"})).await;
+    let c = shop.product(json!({"name": "Gone", "sku": "X1"})).await;
+    let extra = shop.ok("POST", &format!("/products/{}/variants", id(&c)), json!({"sku": "OLDIE"})).await;
+    shop.ok("DELETE", &format!("/products/{}/variants/{}", id(&c), id(&extra)), Value::Null).await;
+
+    for (query, expected) in [
+        ("", vec![id(&c), id(&b), id(&a)]),
+        ("blue", vec![id(&a)]),
+        ("mug-01", vec![id(&a)]),
+        ("%25", vec![id(&b)]),
+        ("_", vec![]),
+        ("oldie", vec![]),
+    ] {
+        let list = shop.ok("GET", &format!("/products?filter[search][contains]={query}"), Value::Null).await;
+        let found: Vec<String> = list["data"].as_array().unwrap().iter().map(id).collect();
+        assert_eq!(found, expected, "search {query:?}");
+    }
+    let long = "a".repeat(257);
+    let (status, _) = shop.call("GET", &format!("/products?filter[search][contains]={long}"), Value::Null).await;
+    assert_eq!(status, 422);
+    let (status, _) = shop.call("GET", "/products?filter[search][contains]=%%E2%82", Value::Null).await;
+    assert_eq!(status, 200);
+
+    assert_eq!(a["price"]["amount"], "4.00");
+    assert!(b["price"].is_null());
+    for key in ["created_at", "updated_at"] {
+        let stamp = a[key].as_str().unwrap();
+        assert!(stamp.len() >= 20 && stamp.as_bytes()[10] == b'T' && stamp.ends_with('Z'), "{stamp}");
+    }
+    let unpriced = shop.product(json!({"name": "Fallback"})).await;
+    shop.ok("POST", &format!("/products/{}/variants", id(&unpriced)), json!({"price": {"amount": "2.00"}})).await;
+    let shown = shop.ok("GET", &format!("/products/{}", id(&unpriced)), Value::Null).await;
+    assert_eq!(shown["price"]["amount"], "2.00");
+}
+
+#[tokio::test]
+async fn option_types_rename_and_replace_values() {
+    let shop = shop().await;
+    let size = shop.ok("POST", "/option_types", json!({"label": "Size", "values": ["S", "M", "L"]})).await;
+    let tid = id(&size);
+    let path = format!("/option_types/{tid}");
+    let s = id(&size["values"][0]);
+    let m = id(&size["values"][1]);
+
+    let edited = shop
+        .ok(
+            "PATCH",
+            &path,
+            json!({"label": "Fit", "option_values": [{"id": m, "label": "Medium"}, {"id": s, "label": "S"}, {"label": "XL"}]}),
+        )
+        .await;
+    assert_eq!(edited["label"], "Fit");
+    assert_eq!(edited["name"], "size");
+    let labels: Vec<_> = edited["values"].as_array().unwrap().iter().map(|v| v["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Medium", "S", "XL"]);
+    assert_eq!(edited["values"][0]["name"], "m");
+    let xl = id(&edited["values"][2]);
+
+    let (status, body) = shop.call("PATCH", &path, json!({"values": [{"id": s, "label": "S"}, {"label": "s"}]})).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    let product = shop.product(tee()).await;
+    shop.ok(
+        "PATCH",
+        &format!("/products/{}/variants/{}", id(&product), id(&product["variants"][0])),
+        json!({"options": [{"option_type_id": tid, "option_value_id": xl}]}),
+    )
+    .await;
+    let (status, body) = shop.call("PATCH", &path, json!({"label": "Nope", "values": [{"id": s, "label": "S"}]})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "option_value_in_use");
+    let list = shop.ok("GET", "/option_types", Value::Null).await;
+    assert_eq!(list["data"][0], edited);
+
+    shop.ok("DELETE", &format!("/products/{}", id(&product)), Value::Null).await;
+    let cleared = shop.ok("PATCH", &path, json!({"values": [{"id": s, "label": "S"}]})).await;
+    assert_eq!(cleared["values"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_delete_and_option_removal_race_safely() {
+    let shop = std::sync::Arc::new(shop().await);
+    for round in 0..4 {
+        let product = shop.product(json!({"name": format!("Race {round}")})).await;
+        let pid = id(&product);
+        let vid = id(&product["variants"][0]);
+        let mut tasks = Vec::new();
+        for (method, path, body) in [
+            ("DELETE", format!("/products/{pid}"), Value::Null),
+            ("PATCH", format!("/products/{pid}"), json!({"description": "x"})),
+            ("POST", format!("/products/{pid}/activate"), Value::Null),
+            ("POST", format!("/products/{pid}/archive"), Value::Null),
+            ("POST", format!("/products/{pid}/variants"), json!({})),
+            ("PATCH", format!("/products/{pid}/variants/{vid}"), json!({"stock": 1})),
+        ] {
+            let s = shop.clone();
+            tasks.push(tokio::spawn(async move { s.call(method, &path, body).await.0 }));
+        }
+        for task in tasks {
+            let status = task.await.unwrap();
+            assert!(matches!(status, 200 | 201 | 204 | 404), "unexpected {status}");
+        }
+        let live = "SELECT 'x' AS v FROM variants WHERE store_id = $1 AND product_id = $2 AND deleted_at IS NULL";
+        assert!(shop.sql(live, &[uuid(&pid)], Some("v")).await.is_empty());
+        let docs = "SELECT title FROM search_documents WHERE store_id = $1 AND product_id = $2";
+        assert!(shop.sql(docs, &[uuid(&pid)], Some("title")).await.is_empty());
+
+        let option = shop.ok("POST", "/option_types", json!({"label": format!("Opt {round}"), "values": ["A", "B"]})).await;
+        let product = shop.product(json!({"name": format!("Holder {round}")})).await;
+        let keep = id(&option["values"][0]);
+        let gone = id(&option["values"][1]);
+        let s = shop.clone();
+        let remove = format!("/option_types/{}", id(&option));
+        let remover = tokio::spawn(async move {
+            s.call("PATCH", &remove, json!({"option_values": [{"id": keep, "label": "A"}]})).await.0
+        });
+        let attach = json!({"options": [{"option_type_id": id(&option), "option_value_id": gone}]});
+        let target = format!("/products/{}/variants/{}", id(&product), id(&product["variants"][0]));
+        let (attached, _) = shop.call("PATCH", &target, attach).await;
+        let removed = remover.await.unwrap();
+        assert!(matches!((attached, removed), (200, 409) | (404, 200)), "{attached} {removed}");
+    }
+    let dangling = "SELECT 'x' AS v FROM variant_option_values o LEFT JOIN option_values w \
+                    ON w.store_id = o.store_id AND w.id = o.option_value_id WHERE o.store_id = $1 AND w.id IS NULL";
+    assert!(shop.sql(dangling, &[], Some("v")).await.is_empty());
+}
