@@ -147,3 +147,29 @@ fn pipeline_keeps_its_order() {
         from += src[from..].find(step).expect(step);
     }
 }
+
+#[test]
+fn inventory_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    for (method, path, key) in [
+        (".get(", "/variants", "read_products"),
+        (".get(", "/stock_locations", "read_stock"),
+        (".post(", "/stock_locations", "write_settings"),
+        (".get(", "/stock_locations/{id}", "read_stock"),
+        (".patch(", "/stock_locations/{id}", "write_settings"),
+        (".delete(", "/stock_locations/{id}", "write_settings"),
+        (".get(", "/stock_levels", "read_stock"),
+        (".post(", "/stock_levels/bulk_upsert", "write_stock"),
+        (".get(", "/stock_levels/{id}", "read_stock"),
+        (".patch(", "/stock_levels/{id}", "write_stock"),
+        (".delete(", "/stock_levels/{id}", "write_stock"),
+        (".get(", "/stock_movements", "read_stock"),
+        (".get(", "/stock_reservations", "read_stock"),
+    ] {
+        let registration = format!("{method}\n            \"{path}\"");
+        let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);
+        assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
+    }
+    assert!(!admin.contains(".patch(\n            \"/stock_movements"));
+    assert!(!admin.contains(".delete(\n            \"/stock_movements"));
+}

@@ -115,6 +115,46 @@ pub mod dto {
     pub struct StockLine {
         pub variant_id: Uuid,
         pub quantity: i32,
+        /// `None` uses the store's default location.
+        pub location_id: Option<Uuid>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct LevelInfo {
+        pub id: Uuid,
+        pub stock_location_id: Uuid,
+        pub variant_id: Uuid,
+        pub count_on_hand: i32,
+        pub allocated_count: i32,
+        pub reserved_count: i32,
+        pub incoming_count: i32,
+        pub backorderable: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct LocationInfo {
+        pub id: Uuid,
+        pub seller_id: Option<Uuid>,
+        pub name: String,
+        pub kind: String,
+        pub is_default: bool,
+        pub active: bool,
+        pub pickup_enabled: bool,
+        pub returns_enabled: bool,
+        pub address: LocationAddress,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct LocationAddress {
+        pub company: Option<String>,
+        pub address1: Option<String>,
+        pub address2: Option<String>,
+        pub city: Option<String>,
+        pub state_code: Option<String>,
+        pub state_name: Option<String>,
+        pub postal_code: Option<String>,
+        pub country_code: Option<String>,
+        pub phone: Option<String>,
     }
 
     /// First-slice stock write. `count_on_hand` replaces the default-location count.
@@ -394,6 +434,22 @@ pub trait InventoryPort: Send + Sync {
         tx: &mut Tx,
         rows: &[LevelUpsert],
     ) -> Result<u32, WorkflowError>;
+    /// Live stock levels of each variant.
+    async fn levels(
+        &self,
+        _tx: &Tx,
+        _variants: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<dto::LevelInfo>>, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    /// Live stock locations by id.
+    async fn locations(
+        &self,
+        _tx: &Tx,
+        _ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, dto::LocationInfo>, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
 }
 
 #[async_trait::async_trait]

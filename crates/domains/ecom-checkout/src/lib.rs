@@ -1006,6 +1006,7 @@ async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), W
         items.push(StockLine {
             variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
             quantity: row.try_get("", "quantity").map_err(db_err)?,
+            location_id: None,
         });
     }
     // reserve replaces the cart's previous holds in one locked pass.
@@ -1299,21 +1300,28 @@ async fn stock_short(
 ) -> Result<bool, WorkflowError> {
     // One statement, so expired and live holds are judged against the same timestamp.
     // Expired cart holds stay counted in reserved_count until their level is next locked.
+    // Only the default location counts, since reserve and allocate take stock there.
     let sql = "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
                SELECT SUM(r.quantity) FROM stock_reservations r \
                WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
                AND r.cart_id IS NOT NULL AND r.order_id IS NULL \
                AND (r.expires_at <= now() OR r.cart_id = $3) \
-             ), 0)), 0)::bigint AS available \
-             FROM stock_levels l WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL";
+             ), 0)), 0)::bigint AS available, \
+             (SELECT COUNT(*) FROM variants v WHERE v.store_id = $1 AND v.id = $2 \
+               AND NOT v.track_inventory)::bigint AS untracked \
+             FROM stock_levels l JOIN stock_locations s \
+             ON s.store_id = l.store_id AND s.id = l.stock_location_id \
+             WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL \
+             AND s.is_default AND s.seller_id IS NULL AND s.deleted_at IS NULL";
     let row = tx
         .conn()
         .query_one_raw(sql::query(tx, sql, vec![variant_id.into(), cart_id.into()]))
         .await
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("internal_error", "stock sum missing"))?;
+    let untracked: i64 = row.try_get("", "untracked").map_err(db_err)?;
     let available: i64 = row.try_get("", "available").map_err(db_err)?;
-    Ok(available < i64::from(quantity))
+    Ok(untracked == 0 && available < i64::from(quantity))
 }
 
 fn money_bind(dialect: Dialect, amount: Decimal) -> Result<sea_orm::Value, WorkflowError> {
@@ -1991,6 +1999,7 @@ async fn stock_items(tx: &Tx, order_id: Uuid) -> Result<Vec<StockLine>, Workflow
         items.push(StockLine {
             variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
             quantity: row.try_get("", "quantity").map_err(db_err)?,
+            location_id: None,
         });
     }
     Ok(items)

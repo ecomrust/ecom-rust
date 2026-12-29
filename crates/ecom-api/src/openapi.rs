@@ -89,7 +89,20 @@ struct StoreApiDoc;
         crate::surfaces::admin::orders_index,
         crate::surfaces::admin::orders_show,
         crate::surfaces::admin::orders_payments,
-        crate::surfaces::admin::orders_cancel
+        crate::surfaces::admin::orders_cancel,
+        crate::surfaces::admin::variants_index,
+        crate::surfaces::admin::stock_locations_index,
+        crate::surfaces::admin::stock_locations_create,
+        crate::surfaces::admin::stock_locations_show,
+        crate::surfaces::admin::stock_locations_update,
+        crate::surfaces::admin::stock_locations_destroy,
+        crate::surfaces::admin::stock_levels_index,
+        crate::surfaces::admin::stock_levels_bulk_upsert,
+        crate::surfaces::admin::stock_levels_show,
+        crate::surfaces::admin::stock_levels_update,
+        crate::surfaces::admin::stock_levels_destroy,
+        crate::surfaces::admin::stock_movements_index,
+        crate::surfaces::admin::stock_reservations_index,
     )
 )]
 struct AdminApiDoc;

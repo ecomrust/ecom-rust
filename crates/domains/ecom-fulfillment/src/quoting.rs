@@ -652,6 +652,7 @@ pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> 
         Ok(StockLine {
             variant_id: sql::id(row, "variant_id")?,
             quantity: sql::int(row, "quantity")?,
+            location_id: None,
         })
     })
     .collect()

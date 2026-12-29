@@ -140,3 +140,74 @@ async fn migrate_commerce_creates_catalog_tables() {
         }
     }
 }
+
+#[tokio::test]
+async fn stock_movements_are_append_only() {
+    let db = TestDb::new().await;
+    for column in [
+        "company",
+        "address1",
+        "address2",
+        "city",
+        "state_code",
+        "state_name",
+        "postal_code",
+        "phone",
+        "country_code",
+        "pickup_enabled",
+        "pickup_stock_policy",
+        "pickup_ready_in_minutes",
+        "pickup_instructions",
+        "returns_enabled",
+    ] {
+        assert!(column_exists(&db, "stock_locations", column).await, "{column}");
+    }
+    let store_id = ecom_test_support::seed_two_stores(db.db()).await.unwrap().store_a;
+    let literal = |id: uuid::Uuid| match test_dialect() {
+        Dialect::Postgres => format!("'{id}'::uuid"),
+        Dialect::Sqlite => format!("x'{}'", id.simple()),
+    };
+    let now = match test_dialect() {
+        Dialect::Postgres => "now()",
+        Dialect::Sqlite => "datetime('now')",
+    };
+    let store = literal(store_id);
+    let id = literal(uuid::Uuid::now_v7());
+    let level = literal(uuid::Uuid::now_v7());
+    let insert = format!(
+        "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, reason, created_at, updated_at) \
+         VALUES ({id}, {store}, {level}, 'adjusted', 4, 'count', {now}, {now})"
+    );
+    let tx = db.db().begin_tenant(store_id, "test", false).await.unwrap();
+    tx.conn().execute_unprepared(&insert).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut rewrites = vec![
+        format!("UPDATE stock_movements SET quantity = 9 WHERE store_id = {store}"),
+        format!("DELETE FROM stock_movements WHERE store_id = {store}"),
+    ];
+    if test_dialect() == Dialect::Sqlite {
+        rewrites.push(insert.replace("INSERT", "INSERT OR REPLACE"));
+    }
+    // A second migrate runs grant_app again.
+    for _ in 0..2 {
+        for sql in &rewrites {
+            let tx = db.db().begin_tenant(store_id, "test", false).await.unwrap();
+            let err = tx.conn().execute_unprepared(sql).await.expect_err(sql);
+            assert!(err.to_string().contains("append-only"), "{err}");
+            tx.rollback().await.unwrap();
+        }
+        ecom_db::migrate(db.owner_url()).await.unwrap();
+    }
+    let tx = db.db().begin_tenant(store_id, "test", true).await.unwrap();
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend(),
+            format!("SELECT quantity FROM stock_movements WHERE store_id = {store}"),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<i32>("", "quantity").unwrap(), 4);
+}

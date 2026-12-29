@@ -1733,9 +1733,12 @@ dependencies = [
  "async-trait",
  "ecom-db",
  "ecom-kernel",
+ "ecom-test-support",
  "ecom-types",
  "sea-orm",
+ "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

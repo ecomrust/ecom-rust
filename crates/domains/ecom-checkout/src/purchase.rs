@@ -50,6 +50,7 @@ pub async fn update_item(
             .map(|line| StockLine {
                 variant_id: line.variant_id,
                 quantity: line.quantity,
+                location_id: None,
             })
             .collect();
         // One ordered pass drops a removed line's hold while the line row still exists.

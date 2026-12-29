@@ -28,6 +28,7 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "prices",
         "stock_locations",
         "stock_levels",
+        "stock_movements",
         "customers",
         "addresses",
         "delivery_methods",
