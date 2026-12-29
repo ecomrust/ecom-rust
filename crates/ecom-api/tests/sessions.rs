@@ -461,3 +461,47 @@ async fn storefront_url_must_be_a_web_address() {
     let resent = shop.admin("PATCH", "/store", json!({"storefront_url": "legacy.example", "lock_version": kept["lock_version"]})).await;
     assert_eq!(resent["storefront_url"], "legacy.example");
 }
+
+#[tokio::test]
+async fn a_paid_draft_out_of_stock_returns_its_payment() {
+    let shop = Shop::new().await;
+    let ports = &shop.state.kernel.ports;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    assert_eq!(shop.complete(&cart, &session).await["status"], "completed");
+
+    let cart_id = Uuid::parse_str(&cart.id).unwrap();
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let view = ports.cart.lock(&mut tx, cart_id).await.unwrap();
+    let draft = ports.order.create_from_cart(&mut tx, &view).await.unwrap();
+    ports.fulfillment.transfer_owner(&mut tx, cart_id, draft.order_id).await.unwrap();
+    ports.payment.sync_owner(&mut tx, draft.order_id).await.unwrap();
+    tx.commit().await.unwrap();
+    shop.exec("UPDATE stock_levels SET count_on_hand = 0 WHERE store_id = $1", &[]).await;
+
+    let path = format!("{}/complete", cart.path());
+    let (a, b) = tokio::join!(shop.call(&cart, "POST", &path, json!({})), shop.call(&cart, "POST", &path, json!({})));
+    assert!(a.0 >= 400 && b.0 >= 400, "{a:?} {b:?}");
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
+    assert_eq!(shop.count("payments", "cart_id IS NOT NULL AND status = 'void' AND unapplied_at IS NOT NULL").await, 1);
+    assert_eq!(shop.exec("UPDATE outbox_events SET name = name WHERE store_id = $1 AND name = 'payments.return_unapplied'", &[]).await, 1);
+    assert_eq!(shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await["status"], "canceled");
+}
+
+#[tokio::test]
+async fn delivery_is_refreshed_before_a_free_cart_skips_its_session() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    shop.exec("UPDATE carts SET total = 0, item_total = 0 WHERE store_id = $1", &[]).await;
+    shop.exec("UPDATE line_items SET price = 0 WHERE store_id = $1", &[]).await;
+    let methods = shop.admin("GET", "/delivery_methods", Value::Null).await;
+    let method = methods["data"][0]["id"].as_str().unwrap();
+    shop.admin("PATCH", &format!("/delivery_methods/{method}"), json!({"calculator": {"kind": "flat_rate", "amount": "5"}})).await;
+    shop.exec("UPDATE carts SET delivery_quote_fingerprint = 'old' WHERE store_id = $1", &[]).await;
+
+    let path = format!("{}/payments", cart.path());
+    let (status, out) = shop.call(&cart, "POST", &path, json!({"payment_method_id": shop.method})).await;
+    assert_eq!((status, code(&out)), (422, "session_required"), "{out}");
+    assert_eq!(shop.count("payments", "id IS NOT NULL").await, 0);
+}

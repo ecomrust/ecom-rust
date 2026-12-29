@@ -163,33 +163,48 @@ pub async fn payment_sessions_complete(
     Ok(Json(session_json(&done)))
 }
 
-/// Refuse a plain cart payment on a method that is paid through a session.
-pub(super) async fn refuse_session_method(
+/// The method a plain cart payment would use, checked before the payment's transaction.
+pub(super) struct Checked {
+    pub method: Uuid,
+    refusal: Option<WorkflowError>,
+}
+
+impl Checked {
+    /// Refuse a session method unless the locked, refreshed cart owes nothing.
+    pub(super) async fn check(&mut self, tx: &Tx, cart: Uuid) -> Result<(), ApiError> {
+        match self.refusal.take() {
+            Some(error) if !sessions::owes_nothing(tx, cart).await.map_err(ApiError::from_workflow)? => {
+                Err(ApiError::from_workflow(error))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(super) async fn check_method(
     state: &AppState,
     ctx: &TenantContext,
     auth: &RequestAuth,
     cart: Uuid,
     method: Option<Uuid>,
-) -> Result<(), ApiError> {
+) -> Result<Option<Checked>, ApiError> {
     let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
     authorize(&tx, cart, auth).await?;
     let methods = ecom_payments::reads::storefront_methods(&tx).await.map_err(ApiError::from_workflow)?;
-    let free = sessions::owes_nothing(&tx, cart).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    if free {
-        return Ok(());
-    }
     let Some(chosen) = methods.iter().find(|m| method.is_none_or(|wanted| wanted == m.id)) else {
-        return Ok(());
+        return Ok(None);
     };
-    if chosen.storefront_adapter.is_some() {
-        return Ok(());
-    }
-    let Some(info) = payments(state).provider_info(&chosen.provider).await else {
-        return Err(ApiError::from_workflow(WorkflowError::new("provider_unavailable", "payment provider is unavailable")));
+    let refusal = if chosen.storefront_adapter.is_some() {
+        None
+    } else {
+        match payments(state).provider_info(&chosen.provider).await {
+            None => Some(WorkflowError::new("provider_unavailable", "payment provider is unavailable")),
+            Some(info) if sessions::requires_session(&info) => {
+                Some(WorkflowError::new("session_required", "payment method requires a session"))
+            }
+            Some(_) => None,
+        }
     };
-    if sessions::requires_session(&info) {
-        return Err(ApiError::from_workflow(WorkflowError::new("session_required", "payment method requires a session")));
-    }
-    Ok(())
+    Ok(Some(Checked { method: chosen.id, refusal }))
 }

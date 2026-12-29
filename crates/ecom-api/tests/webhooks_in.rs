@@ -466,3 +466,97 @@ async fn oversized_webhooks_are_refused() {
     assert_eq!(status, 413);
     assert_eq!(shop.gateway.count("parse-webhook"), 0);
 }
+
+#[tokio::test]
+async fn a_processing_event_extends_the_session() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    let body = event("evt_1", "processing", &session, json!({"status": "processing"}));
+    assert_eq!(deliver(&shop, hook, &body).await.0, 200);
+    assert_eq!(deliver(&shop, hook, &body).await.0, 200);
+    let waiting = shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await;
+    assert_eq!(waiting["status"], "processing");
+    assert!(waiting["expires_at"].as_str().unwrap() > session["expires_at"].as_str().unwrap());
+    assert_eq!(shop.count("payments", "id IS NOT NULL").await, 0);
+
+    let paid = event("evt_2", "captured", &session, shop.gateway.pay(&session));
+    assert_eq!(deliver(&shop, hook, &paid).await.0, 200);
+    // A late processing event leaves the completed session alone.
+    let late = event("evt_3", "processing", &session, json!({"status": "processing"}));
+    assert_eq!(deliver(&shop, hook, &late).await.0, 200);
+    assert_eq!(shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await["status"], "completed");
+    assert_eq!(shop.count("orders", "status = 'placed'").await, 1);
+}
+
+#[tokio::test]
+async fn an_early_refund_event_finds_the_unapplied_refund() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    let mut settlement = shop.gateway.pay(&session);
+    settlement["amount"]["amount"] = json!("20.00");
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "captured", &session, settlement)).await.0, 200);
+    let payment = unapplied(&shop).await;
+
+    // Stands in for a refund event settled while the provider is still answering.
+    *shop.gateway.during_refund.lock().unwrap() = Some(
+        "UPDATE refunds SET status = 'completed', provider_reference = 're_early' WHERE store_id = $1 \
+         AND status = 'requested' AND submitted_at IS NOT NULL AND provider_reference IS NULL"
+            .into(),
+    );
+    *shop.gateway.modify.lock().unwrap() = Some(json!({"outcome": "requested", "operation_reference": "re_early"}));
+    ports.payment.return_unapplied(&shop.ctx(), payment).await.unwrap();
+    assert_eq!(shop.count("refunds", "status = 'completed' AND provider_reference = 're_early'").await, 1);
+    assert_eq!(shop.count("refunds", "id IS NOT NULL").await, 1);
+}
+
+#[tokio::test]
+async fn a_refund_event_settles_an_unconfirmed_unapplied_refund() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    let mut settlement = shop.gateway.pay(&session);
+    settlement["amount"]["amount"] = json!("20.00");
+    let reference = settlement["reference"].clone();
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "captured", &session, settlement)).await.0, 200);
+    let payment = unapplied(&shop).await;
+
+    *shop.gateway.fail.lock().unwrap() = Some("ambiguous");
+    assert!(ports.payment.return_unapplied(&shop.ctx(), payment).await.is_err());
+    *shop.gateway.fail.lock().unwrap() = None;
+    assert_eq!(deliver(&shop, hook, &modification("evt_2", "refund-succeeded", "re_1", &reference)).await.0, 200);
+    assert_eq!(shop.count("refunds", "status = 'completed'").await, 1);
+    assert_eq!(shop.count("payments", "voided_at IS NOT NULL AND NOT needs_review").await, 1);
+    ports.payment.return_unapplied(&shop.ctx(), payment).await.unwrap();
+    assert_eq!(shop.gateway.count("refund"), 1);
+}
+
+#[tokio::test]
+async fn a_webhook_for_a_draft_out_of_stock_returns_the_payment() {
+    let shop = Shop::new().await;
+    endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    let payment = uuid(&shop.complete(&cart, &session).await["payment"]["id"]);
+    let inbound = pending_webhook(&shop, &cart, payment).await;
+    let cart_id = Uuid::parse_str(&cart.id).unwrap();
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let view = ports.cart.lock(&mut tx, cart_id).await.unwrap();
+    let draft = ports.order.create_from_cart(&mut tx, &view).await.unwrap();
+    ports.fulfillment.transfer_owner(&mut tx, cart_id, draft.order_id).await.unwrap();
+    ports.payment.sync_owner(&mut tx, draft.order_id).await.unwrap();
+    tx.commit().await.unwrap();
+    shop.exec("UPDATE stock_levels SET count_on_hand = 0 WHERE store_id = $1", &[]).await;
+    ports.payment.handle_webhook(&shop.ctx(), ports, inbound).await.unwrap();
+    assert_eq!(shop.count("plugin_inbound_webhooks", "status = 'failed'").await, 1);
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
+    assert_eq!(shop.count("payments", "unapplied_at IS NOT NULL").await, 1);
+}

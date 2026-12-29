@@ -885,7 +885,7 @@ pub async fn cart_payment(
         .map_err(|_| ApiError::validation())?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
-    sessions::refuse_session_method(&state, &ctx, &auth, cart_id, method_id).await?;
+    let checked = sessions::check_method(&state, &ctx, &auth, cart_id, method_id).await?;
     let mut attempts = 0;
     let mut tx = loop {
         attempts += 1;
@@ -913,11 +913,18 @@ pub async fn cart_payment(
             )));
         }
     };
+    let chosen = match checked {
+        Some(mut checked) => {
+            checked.check(&tx, cart_id).await?;
+            Some(checked.method)
+        }
+        None => method_id,
+    };
     let payment = ecom_payments::create_for_cart(
         &mut tx,
         &state.kernel.ports,
         cart_id,
-        method_id,
+        chosen,
         // Shoppers cannot reach the provider's test hooks.
         None,
     )

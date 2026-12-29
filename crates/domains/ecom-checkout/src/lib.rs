@@ -1835,7 +1835,13 @@ async fn finish_order(
         return Ok(placed);
     }
     let items = stock_items(&tx, order_id).await?;
-    ports.inventory.allocate(&mut tx, order_id, &items).await?;
+    if let Err(err) = ports.inventory.allocate(&mut tx, order_id, &items).await {
+        let _ = tx.rollback().await;
+        if err.code == "insufficient_stock" {
+            release_unfillable_draft(db, ports, ctx, cart_id, order_id).await?;
+        }
+        return Err(err);
+    }
     ports.fulfillment.finalize(&mut tx, order_id).await?;
     ports.order.complete(&mut tx, order_id).await?;
     ports.order.refresh_status(&mut tx, ports, order_id).await?;
@@ -1845,6 +1851,37 @@ async fn finish_order(
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     Ok(placed)
+}
+
+/// Discard a draft that ran out of stock and return the session payment that paid for it.
+async fn release_unfillable_draft(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    order_id: Uuid,
+) -> Result<(), WorkflowError> {
+    let mut tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    lock_cart(&mut tx, cart_id).await?;
+    match lock_order(&mut tx, order_id).await {
+        Err(err) if err.code == "not_found" => return Ok(()),
+        locked => locked?,
+    }
+    match order_status(&tx, order_id).await {
+        Ok(status) if status == "draft" => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.code == "not_found" => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    if ports.payment.unapply_session_payment(&mut tx, order_id).await? {
+        rollback_draft(&mut tx, &*ports.fulfillment, cart_id, order_id).await?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))
 }
 
 async fn replay_complete(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<Replay, WorkflowError> {

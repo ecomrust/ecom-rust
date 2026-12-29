@@ -846,6 +846,10 @@ impl PaymentPort for Payments {
         Ok(())
     }
 
+    async fn unapply_session_payment(&self, tx: &mut Tx, order: Uuid) -> Result<bool, WorkflowError> {
+        sessions::unapply_draft(tx, order).await
+    }
+
     async fn release_stale_claims(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
         lifecycle::release_unsent(tx, owner).await
     }

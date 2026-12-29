@@ -238,6 +238,9 @@ impl Payments {
                         return Err(e);
                     } else if self.on_draft(ctx, payment).await? {
                         return Err(e);
+                    } else if e.code == "insufficient_stock" {
+                        // Checkout discarded the draft and returned the payment.
+                        status = "failed";
                     }
                 }
                 "provider_outcome_unknown" | "payment_failed" | "not_found" => {
@@ -305,6 +308,10 @@ async fn session_event(tx: &mut Tx, ports: &Ports, method: Uuid, event: &Value, 
             settlement.status = "completed".into();
             settlement.captured = action == "captured";
             return Ok(sessions::settle(tx, ports, &s, &settlement).await?.map(|payment| (s.cart, payment)));
+        }
+        "processing" => {
+            settlement.status = "processing".into();
+            sessions::settle(tx, ports, &s, &settlement).await?;
         }
         "canceled" => {
             settlement.status = "canceled".into();

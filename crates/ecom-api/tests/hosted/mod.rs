@@ -35,6 +35,8 @@ pub struct Gateway {
     pub modify: Mutex<Option<Value>>,
     /// SQL run on the store while a completion is in flight.
     pub during: Mutex<Option<String>>,
+    /// SQL run on the store while a refund is in flight.
+    pub during_refund: Mutex<Option<String>>,
 }
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
@@ -83,7 +85,11 @@ impl PluginHost for Gateway {
             .await
             .expect("no transaction is held during the provider call")
             .unwrap();
-        let during = if call.operation == "complete-session" { self.during.lock().unwrap().take() } else { None };
+        let during = match call.operation.as_str() {
+            "complete-session" => self.during.lock().unwrap().take(),
+            "refund" => self.during_refund.lock().unwrap().take(),
+            _ => None,
+        };
         if let Some(sql) = during {
             tx.conn().execute_raw(statement(&tx, &sql, &[tenant.store_id()])).await.expect(&sql);
         }
@@ -251,6 +257,7 @@ impl Shop {
             expires_at: Mutex::default(),
             modify: Mutex::default(),
             during: Mutex::default(),
+            during_refund: Mutex::default(),
         });
         let files = std::env::temp_dir().join(format!("ecom-hosted-{}", setup.store_id));
         let plugins = Arc::new(Plugins::new(gateway.clone()));
