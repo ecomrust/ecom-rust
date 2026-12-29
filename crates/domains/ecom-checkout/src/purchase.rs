@@ -75,7 +75,7 @@ pub async fn update_item(
     };
     tx.conn().execute_raw(write).await.map_err(db_err)?;
     crate::recalculate(tx, cart_id).await?;
-    load_body(tx, Some(ports), cart_id, false).await
+    load_body(tx, ports, cart_id, false).await
 }
 
 pub async fn remove_item(

@@ -2420,3 +2420,40 @@ async fn replaced_payments_survive_rollback_and_retry() {
     assert_eq!(provider.calls.lock().unwrap().len(), calls);
     assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_complete_ignores_an_archive_during_payment() {
+    use std::sync::atomic::Ordering;
+    let (shop, provider) = fake_shop("overlaparchive@example.com", "Overlap Archive").await;
+    let variant = live_variant(&shop, "Overlap Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    provider.blocked.store(true, Ordering::SeqCst);
+    let first = spawn_complete(&shop, &cart_id, &token);
+    eventually(&shop, "payments", "status = 'processing'", 1).await;
+    update_payments(
+        &shop,
+        "UPDATE products SET status = 'archived' WHERE store_id = $1::uuid",
+        "UPDATE products SET status = 'archived' WHERE store_id = ?",
+    )
+    .await;
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert_eq!(cart["requirements"][0]["code"], "not_orderable");
+    let second = spawn_complete(&shop, &cart_id, &token);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    provider.blocked.store(false, Ordering::SeqCst);
+    let (status, placed) = first.await.unwrap();
+    assert_eq!(status, 200, "{placed}");
+    let (status, joined) = second.await.unwrap();
+    assert_eq!(status, 200, "{joined}");
+    assert_eq!(joined["order"]["id"], placed["order"]["id"]);
+
+    // A paid draft resumes to placement even though its product is archived.
+    update_payments(&shop, "UPDATE orders SET status = 'draft', completed_at = NULL WHERE store_id = $1::uuid", "UPDATE orders SET status = 'draft', completed_at = NULL WHERE store_id = ?").await;
+    update_payments(&shop, "UPDATE carts SET completed_at = NULL WHERE store_id = $1::uuid", "UPDATE carts SET completed_at = NULL WHERE store_id = ?").await;
+    let (status, resumed) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 200, "{resumed}");
+    assert_eq!(resumed["order"]["id"], placed["order"]["id"]);
+    assert_eq!(resumed["order"]["status"], "placed");
+}

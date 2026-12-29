@@ -392,3 +392,47 @@ async fn option_value_duplicates_are_judged_by_label() {
     assert_eq!(out["values"][0]["name"], "s");
     assert_eq!(out["values"][1]["name"], "s-2");
 }
+
+#[tokio::test]
+async fn created_cart_matches_the_following_read() {
+    let shop = Shop::new().await;
+    let (status, mut created) = shop.store("POST", "/carts", None, Some(json!({}))).await;
+    assert_eq!(status, 201, "{created}");
+    let cart = Cart { id: created["id"].as_str().unwrap().into(), token: created["token"].as_str().unwrap().into() };
+    created["token"] = Value::Null;
+    let (status, read) = shop.on(&cart, "GET", "", None).await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(created, read);
+    assert_eq!(created["current_step"], "address");
+    assert_eq!(created["requirements"][0]["code"], "line_items_required");
+}
+
+#[tokio::test]
+async fn cart_payments_accept_only_listed_methods() {
+    let shop = Shop::new().await;
+    let (_, variant) = shop.product("Paid", 3).await;
+    let cart = shop.cart().await;
+    shop.add(&cart, &variant, 1).await;
+    let method = shop.on(&cart, "GET", "/payment_methods", None).await.1["data"][0]["id"].clone();
+
+    for set in ["storefront_visible = FALSE", "storefront_visible = TRUE, active = FALSE"] {
+        shop.exec(&format!("UPDATE payment_methods SET {set} WHERE store_id = ?1")).await;
+        assert_eq!(shop.on(&cart, "GET", "/payment_methods", None).await.1["data"], json!([]));
+        for body in [json!({"payment_method_id": method}), json!({})] {
+            let (status, out) = shop.on(&cart, "POST", "/payments", Some(body)).await;
+            assert_eq!(status, 422, "{set}: {out}");
+        }
+    }
+    assert_eq!(shop.count("payments", "1 = 1").await, 0);
+
+    // The default skips a hidden method that sorts first.
+    shop.exec("UPDATE payment_methods SET storefront_visible = FALSE, active = TRUE, position = -1 WHERE store_id = ?1").await;
+    shop.exec(
+        "INSERT INTO payment_methods (id, store_id, name, provider, created_at, updated_at) \
+         VALUES (?1, ?1, 'Visible', 'ecom.payments', NOW, NOW)",
+    )
+    .await;
+    let (status, paid) = shop.on(&cart, "POST", "/payments", Some(json!({}))).await;
+    assert_eq!(status, 201, "{paid}");
+    assert_eq!(paid["payment_method_id"], shop.store_id.to_string());
+}

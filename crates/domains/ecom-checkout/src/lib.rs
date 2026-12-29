@@ -96,6 +96,7 @@ fn parse_err(err: String) -> WorkflowError {
 
 pub async fn create(
     tx: &mut Tx,
+    ports: &Ports,
     pepper: &[u8],
     channel_id: Uuid,
     market_id: Uuid,
@@ -133,7 +134,7 @@ pub async fn create(
         ))
         .await
         .map_err(db_err)?;
-    let cart = load_body(tx, None, id, false).await?;
+    let cart = load_body(tx, ports, id, false).await?;
     Ok(CreatedCart { id, token, cart })
 }
 
@@ -166,7 +167,7 @@ pub async fn get(
     cart_id: Uuid,
     completing: bool,
 ) -> Result<CartBody, WorkflowError> {
-    load_body(tx, Some(ports), cart_id, completing).await
+    load_body(tx, ports, cart_id, completing).await
 }
 
 pub async fn add_item(
@@ -221,7 +222,7 @@ pub async fn add_item(
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
-    load_body(tx, Some(ports), cart_id, false).await
+    load_body(tx, ports, cart_id, false).await
 }
 
 /// The live variants among `ids` that shoppers on `channel_id` may buy in `currency`, with prices.
@@ -369,7 +370,7 @@ pub async fn update(
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
-    load_body(tx, Some(ports), cart_id, true).await
+    load_body(tx, ports, cart_id, true).await
 }
 
 pub async fn associate(
@@ -420,7 +421,7 @@ pub async fn associate(
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
     }
-    load_body(tx, Some(ports), cart_id, false).await
+    load_body(tx, ports, cart_id, false).await
 }
 
 struct AccessRow {
@@ -1032,10 +1033,10 @@ async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), W
     ports.inventory.reserve(tx, cart_id, &items).await
 }
 
-/// `ports` is `None` only for a new cart or a caller that ignores requirements.
+/// The client-facing cart. Every body it returns has its requirements evaluated.
 async fn load_body(
     tx: &Tx,
-    ports: Option<&Ports>,
+    ports: &Ports,
     cart_id: Uuid,
     completing: bool,
 ) -> Result<CartBody, WorkflowError> {
@@ -1060,27 +1061,22 @@ async fn load_body(
     let total = money_text(dialect, &row, "total")?;
     let currency: String = row.try_get("", "currency").map_err(db_err)?;
     let completed_at: Option<String> = row.try_get("", "completed_at").map_err(db_err)?;
-    let requirements = match ports {
-        Some(ports) => {
-            let channel_id = parse_uuid(dialect, &row, "channel_id").map_err(parse_err)?;
-            let catalog = completed_at
-                .is_none()
-                .then_some((ports, channel_id, currency.as_str()));
-            evaluate(
-                tx,
-                catalog,
-                cart_id,
-                email.as_deref(),
-                ship_address_id,
-                delivery_method_id,
-                &items,
-                &total,
-                completing,
-            )
-            .await?
-        }
-        None => Vec::new(),
-    };
+    let channel_id = parse_uuid(dialect, &row, "channel_id").map_err(parse_err)?;
+    let catalog = completed_at
+        .is_none()
+        .then_some((ports, channel_id, currency.as_str()));
+    let requirements = evaluate(
+        tx,
+        catalog,
+        cart_id,
+        email.as_deref(),
+        ship_address_id,
+        delivery_method_id,
+        &items,
+        &total,
+        completing,
+    )
+    .await?;
     let current_step = current_step(&requirements);
     let completed_steps = completed_steps(&current_step);
     let shipping_address = match ship_address_id {
@@ -1387,11 +1383,14 @@ fn trim_amount(raw: &str) -> String {
 #[async_trait::async_trait]
 impl CartPort for Checkout {
     async fn cart(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        let body = load_body(tx, None, id, false).await?;
+        // Internal view for other domains; it carries no requirements.
+        let cart = load_access(tx, id)
+            .await?
+            .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
         Ok(PurchaseView {
-            id: body.id,
-            currency: body.currency,
-            email: body.email,
+            id,
+            currency: cart.currency,
+            email: cart.email,
             company_id: None,
         })
     }
@@ -1413,7 +1412,7 @@ impl CartPort for Checkout {
         purchase: &PurchaseView,
         completing: bool,
     ) -> Result<Vec<Requirement>, WorkflowError> {
-        let body = load_body(tx, Some(ports), purchase.id, completing).await?;
+        let body = load_body(tx, ports, purchase.id, completing).await?;
         Ok(body
             .requirements
             .into_iter()
@@ -1473,7 +1472,7 @@ pub async fn complete(
             return Err(err);
         }
     }
-    let body = match load_body(&tx, Some(ports), cart_id, true).await {
+    let body = match load_body(&tx, ports, cart_id, true).await {
         Ok(body) => body,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -1486,7 +1485,16 @@ pub async fn complete(
             return Err(WorkflowError::new("cart_changed", "cart total changed"));
         }
     }
-    if !body.requirements.is_empty() {
+    let mut requirements = body.requirements;
+    if requirements.iter().any(|row| row.code == "not_orderable") {
+        // A draft that another complete is still finishing keeps its orderability decision.
+        if let Some(draft) = ports.order.for_cart(&tx, cart_id).await? {
+            if draft_is_live(&tx, cart_id, draft.order_id).await? {
+                requirements.retain(|row| row.code != "not_orderable");
+            }
+        }
+    }
+    if !requirements.is_empty() {
         // An overlapping complete may have finished this cart since the first replay check.
         match replay_complete(&tx, ports, cart_id).await {
             Ok(Replay::None) => {}
@@ -1554,7 +1562,7 @@ pub async fn complete(
                 }
             }
             // Edits may have landed between preflight and this lock.
-            let locked = load_body(&tx, Some(ports), cart_id, true).await?;
+            let locked = load_body(&tx, ports, cart_id, true).await?;
             if locked.total != body.total {
                 let _ = tx.rollback().await;
                 return Err(WorkflowError::new("cart_changed", "cart total changed"));
