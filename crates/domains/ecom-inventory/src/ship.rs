@@ -74,13 +74,13 @@ pub(crate) async fn consume(
                 args![level, quantity],
             )
             .await?;
-            movement(tx, level, "shipped", quantity, order, fulfillment).await?;
+            crate::ledger::fulfillment(tx, level, "shipped", quantity, order, fulfillment).await?;
         }
         if released == 0 {
             continue;
         }
         bump_allocated(tx, level, -released).await?;
-        movement(tx, level, "released", released, order, fulfillment).await?;
+        crate::ledger::fulfillment(tx, level, "released", released, order, fulfillment).await?;
         let left = allocated - released;
         if left == 0 {
             exec(
@@ -99,34 +99,5 @@ pub(crate) async fn consume(
             .await?;
         }
     }
-    Ok(())
-}
-
-async fn movement(
-    tx: &Tx,
-    level: Uuid,
-    kind: &str,
-    quantity: i32,
-    order: Uuid,
-    fulfillment: Uuid,
-) -> Result<(), WorkflowError> {
-    let (actor_type, actor_id) = crate::ledger::actor(tx);
-    exec(
-        tx,
-        "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, order_id, \
-         fulfillment_id, actor_type, actor_id, created_at, updated_at) \
-         VALUES ($2, $1, $3, $4, $5, $6, $7, $8, $9, now(), now())",
-        args![
-            Uuid::now_v7(),
-            level,
-            kind,
-            quantity,
-            order,
-            fulfillment,
-            actor_type,
-            actor_id
-        ],
-    )
-    .await?;
     Ok(())
 }

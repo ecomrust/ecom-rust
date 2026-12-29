@@ -111,10 +111,48 @@ async fn write<T: Default + serde::de::DeserializeOwned>(
     Ok((begin(state, req, order).await?, input))
 }
 
-async fn done(tx: Tx, f: Result<OrderFulfillment, WorkflowError>) -> Result<Json<Value>, ApiError> {
-    let f = f.map_err(error)?;
+/// Admin fulfillments carry their location's name, which `read_fulfillments` alone cannot look up.
+async fn render(
+    state: &AppState,
+    tx: Tx,
+    found: &[OrderFulfillment],
+) -> Result<Vec<Value>, ApiError> {
+    let mut ids: Vec<Uuid> = found.iter().map(|f| f.stock_location_id).collect();
+    ids.sort();
+    ids.dedup();
+    let locations = if ids.is_empty() {
+        Default::default()
+    } else {
+        state
+            .kernel
+            .ports
+            .inventory
+            .locations(&tx, &ids)
+            .await
+            .map_err(error)?
+    };
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(order_fulfillment_json(&f)))
+    Ok(found
+        .iter()
+        .map(|f| {
+            let mut body = order_fulfillment_json(f);
+            body["stock_location_name"] = locations
+                .get(&f.stock_location_id)
+                .map(|l| l.name.as_str())
+                .into();
+            body
+        })
+        .collect())
+}
+
+async fn done(
+    state: &AppState,
+    tx: Tx,
+    f: Result<OrderFulfillment, WorkflowError>,
+) -> Result<Json<Value>, ApiError> {
+    let f = f.map_err(error)?;
+    let mut out = render(state, tx, &[f]).await?;
+    Ok(Json(out.remove(0)))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/orders/{id}/fulfillments", responses((status = 200, description = "Order fulfillments")), tag = "admin")]
@@ -127,10 +165,7 @@ pub async fn fulfillments_index(
     let found = ecom_fulfillment::list_fulfillments(&mut tx, &state.kernel.ports, id)
         .await
         .map_err(error)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(list(
-        found.iter().map(order_fulfillment_json).collect(),
-    )))
+    Ok(Json(list(render(&state, tx, &found).await?)))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/orders/{id}/fulfillments/{fulfillment_id}/fulfill", request_body = FulfillBody, responses((status = 200, description = "Fulfillment fulfilled")), tag = "admin")]
@@ -152,7 +187,7 @@ pub async fn fulfillments_fulfill(
     };
     let f =
         ecom_fulfillment::fulfill(&mut tx, &state.kernel.ports, id, fulfillment_id, input).await;
-    done(tx, f).await
+    done(&state, tx, f).await
 }
 
 #[utoipa::path(patch, path = "/api/v1/admin/orders/{id}/fulfillments/{fulfillment_id}", request_body = TrackingBody, responses((status = 200, description = "Fulfillment tracking updated")), tag = "admin")]
@@ -169,7 +204,7 @@ pub async fn fulfillments_update(
     let f =
         ecom_fulfillment::update_tracking(&mut tx, &state.kernel.ports, id, fulfillment_id, input)
             .await;
-    done(tx, f).await
+    done(&state, tx, f).await
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/orders/{id}/fulfillments/{fulfillment_id}/mark_delivered", responses((status = 200, description = "Fulfillment delivered")), tag = "admin")]
@@ -181,7 +216,7 @@ pub async fn fulfillments_mark_delivered(
     let mut tx = begin(&state, req, id).await?;
     let f =
         ecom_fulfillment::mark_delivered(&mut tx, &state.kernel.ports, id, fulfillment_id).await;
-    done(tx, f).await
+    done(&state, tx, f).await
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/orders/{id}/fulfillments/{fulfillment_id}/cancel", responses((status = 200, description = "Fulfillment canceled")), tag = "admin")]
@@ -193,5 +228,5 @@ pub async fn fulfillments_cancel(
     let mut tx = begin(&state, req, id).await?;
     let f = ecom_fulfillment::cancel_fulfillment(&mut tx, &state.kernel.ports, id, fulfillment_id)
         .await;
-    done(tx, f).await
+    done(&state, tx, f).await
 }

@@ -224,6 +224,11 @@ async fn fulfill_route_replay() {
     let first = &listed["data"][0];
     assert_eq!(first["order_id"], order.as_str());
     assert_eq!(first["status"], "unfulfilled");
+    let locations = shop.ok("GET", "/stock_locations", None).await;
+    let location = &locations["data"][0];
+    assert_eq!(first["stock_location_id"], location["id"]);
+    assert!(location["name"].is_string());
+    assert_eq!(first["stock_location_name"], location["name"]);
     assert_eq!(first["number"], format!("{}-F1", placed["number"].as_str().unwrap()));
     let one = format!("{base}/{}", first["id"].as_str().unwrap());
 
@@ -270,6 +275,7 @@ async fn fulfill_route_replay() {
     });
     let shipped = shop.keyed("POST", &format!("{one}/fulfill"), "ship", Some(body.clone())).await;
     assert_eq!(shipped["status"], "fulfilled");
+    assert_eq!(shipped["stock_location_name"], location["name"]);
     assert_eq!(shipped["tracking_number"], "ABC123");
     assert_eq!(shop.keyed("POST", &format!("{one}/fulfill"), "ship", Some(body)).await, shipped);
     assert_eq!(shop.ok("GET", &format!("/orders/{order}"), None).await["fulfillment_status"], "partial");

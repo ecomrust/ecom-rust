@@ -615,3 +615,63 @@ async fn fulfillment_cost_keeps_currency_decimals() {
     let f = &o.list(p.order).await[0];
     assert_eq!((f.cost.as_str(), f.total.as_str()), ("10", "10"));
 }
+
+#[tokio::test]
+async fn fulfill_repeat_ignores_zero_quantities() {
+    let o = orders().await;
+    let p = o.draft(2, 2).await;
+    let second = Uuid::now_v7();
+    o.sql(
+        "INSERT INTO line_items (id, store_id, order_id, variant_id, product_id, quantity, currency, price, name, match_key, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $4, 1, 'USD', PRICE, 'Cap', BYTES, now(), now())",
+        &[second, o.f.a.store_id(), p.order, Uuid::now_v7()],
+    )
+    .await;
+    o.place(&p, 2).await;
+    let id = o.list(p.order).await[0].id;
+    let input = FulfillInput {
+        items: Some(vec![(p.line, 2), (second, 0)]),
+        tracking_number: Some("abc".into()),
+        carrier: Some("UPS".into()),
+    };
+    let first = o.fulfill(p.order, id, input.clone()).await.unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(o.fulfill(p.order, id, input.clone()).await.unwrap(), first);
+    let other_carrier = FulfillInput {
+        carrier: Some("DHL".into()),
+        ..input
+    };
+    let err = o.fulfill(p.order, id, other_carrier).await.unwrap_err();
+    assert_eq!(err.code, "cannot_fulfill");
+}
+
+#[tokio::test]
+async fn fulfill_repeat_refuses_a_different_shipment() {
+    let o = orders().await;
+    let (p, id) = o.placed(3, 3).await;
+    let input = FulfillInput {
+        tracking_number: Some("one".into()),
+        ..units(p.line, 1)
+    };
+    let first = o.fulfill(p.order, id, input.clone()).await.unwrap();
+    for other in [
+        FulfillInput {
+            tracking_number: Some("two".into()),
+            ..FulfillInput::default()
+        },
+        FulfillInput {
+            items: None,
+            ..input.clone()
+        },
+        FulfillInput {
+            tracking_number: Some("two".into()),
+            ..input.clone()
+        },
+        units(p.line, 1),
+    ] {
+        let err = o.fulfill(p.order, id, other).await.unwrap_err();
+        assert_eq!(err.code, "cannot_fulfill");
+    }
+    assert_eq!(o.fulfill(p.order, id, input).await.unwrap(), first);
+    assert_eq!(o.stock(p.variant).await, (2, 2));
+}

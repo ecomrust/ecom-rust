@@ -545,6 +545,14 @@ async fn split_off(tx: &Tx, state: &OrderState, f: &OrderFulfillment, ship: &[i3
         ],
     )
     .await?;
+    let mut meta = metadata(tx, f.id).await?;
+    meta[SPLIT] = true.into();
+    exec(
+        tx,
+        "UPDATE fulfillments SET metadata = $3 WHERE store_id = $1 AND id = $2",
+        vec![f.id.into(), (&meta).into()],
+    )
+    .await?;
     for (item, &take) in f.items.iter().zip(ship) {
         let left = item.quantity - take;
         if left == 0 {
@@ -629,6 +637,47 @@ async fn upsert_delivery(
     Ok(())
 }
 
+async fn metadata(tx: &Tx, id: Uuid) -> Result<serde_json::Value> {
+    let row = one(
+        tx,
+        "SELECT metadata::text AS metadata FROM fulfillments WHERE store_id = $1 AND id = $2",
+        vec![id.into()],
+    )
+    .await?
+    .ok_or_else(missing)?;
+    sql::json(&row, "metadata")
+}
+
+/// Whether a repeated request describes the shipment `f` already made.
+async fn repeats(
+    tx: &Tx,
+    f: &OrderFulfillment,
+    items: Option<&[(Uuid, i32)]>,
+    number: Option<&str>,
+    carrier: Option<&str>,
+) -> Result<bool> {
+    let delivery = f.deliveries.first();
+    if delivery.map(|d| d.tracking_number.as_str()) != number
+        || delivery.and_then(|d| d.carrier.as_deref()) != carrier
+    {
+        return Ok(false);
+    }
+    let Some(items) = items else {
+        return Ok(metadata(tx, f.id).await?[SPLIT] != true);
+    };
+    // Lines sent as zero moved to the remainder.
+    let items: Vec<_> = items.iter().copied().filter(|(_, q)| *q != 0).collect();
+    Ok(requested(f, Some(&items)).is_ok_and(|ship| {
+        f.items
+            .iter()
+            .zip(&ship)
+            .all(|(item, take)| item.quantity == *take)
+    }))
+}
+
+/// Metadata key set on a fulfillment that shipped only part of its units.
+const SPLIT: &str = "partially_shipped";
+
 /// Ship some or all of a fulfillment's units. The fulfillment keeps the shipped units and any
 /// remainder moves to a new unfulfilled one. Repeating a finished shipment changes nothing.
 pub async fn fulfill(
@@ -653,12 +702,14 @@ pub async fn fulfill(
     match f.status.as_str() {
         "unfulfilled" => {}
         "fulfilled" | "delivered" => {
-            let same = requested(&f, input.items.as_deref()).is_ok_and(|ship| {
-                f.items
-                    .iter()
-                    .zip(&ship)
-                    .all(|(item, take)| item.quantity == *take)
-            });
+            let same = repeats(
+                tx,
+                &f,
+                input.items.as_deref(),
+                number.as_deref(),
+                carrier.as_deref(),
+            )
+            .await?;
             return if same {
                 Ok(f)
             } else {
