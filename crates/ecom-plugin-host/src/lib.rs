@@ -11,8 +11,9 @@ use std::sync::Arc;
 pub use error::HostError;
 pub use manifest::{HOST_API_VERSION, host_api_matches, parse_manifest};
 pub use package::{
-    BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_TAX_MANIFEST, BUNDLED_TAX_WASM,
-    Package, bundled_package, digest_hex, read_package_dir, resolve_source,
+    BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
+    BUNDLED_TAX_WASM, BundledPlugin, Package, bundled_package, bundled_source, digest_hex,
+    read_package_dir, resolve_source,
 };
 pub use runtime::Runtime;
 
@@ -35,10 +36,7 @@ impl Host {
 
     pub async fn install(&self, source: &str) -> Result<(), HostError> {
         let source = source.trim();
-        if !matches!(
-            source,
-            "ecom.tax" | "bundled:ecom.tax" | "ecom.payments" | "bundled:ecom.payments"
-        ) {
+        if bundled_source(source).is_none() {
             return Err(HostError::new(
                 "untrusted_publisher",
                 "unsigned plugin packages load only in development with plugins.allow_unsigned",
@@ -54,6 +52,16 @@ impl Host {
 
     pub async fn reload_installed(&self) -> Result<(), HostError> {
         self.inner.reload_installed().await
+    }
+
+    /// Installs every bundled plugin whose manifest enables it by default.
+    pub async fn ensure_default_bundled(&self) -> Result<(), HostError> {
+        for plugin in BUNDLED_PLUGINS {
+            if parse_manifest(plugin.manifest)?.default_enabled == Some(true) {
+                self.ensure_bundled(plugin.id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Installs a bundled plugin unless an installation of it is already active.

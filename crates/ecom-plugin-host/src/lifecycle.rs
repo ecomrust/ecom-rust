@@ -35,7 +35,7 @@ impl HostInner {
         host_api_matches(&package.manifest.host_api)?;
         let pre = self.runtime.compile(&package.component).await?;
         self.runtime.self_test(&pre).await?;
-        persist_install(self, &package, installed_by).await?;
+        persist_install(self, &package, installed_by, None).await?;
         self.cache_package(&package, Some(pre)).await?;
         Ok(())
     }
@@ -48,13 +48,19 @@ impl HostInner {
             let package = bundled_package(&row.key)?;
             let digest = digest_hex(&package.component);
             if digest != row.digest {
-                return Err(HostError::new(
-                    "invalid_package",
-                    format!(
-                        "installed {} digest does not match bundled component bytes",
-                        row.key
-                    ),
-                ));
+                let installed = semver::Version::parse(&row.version)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                let embedded = semver::Version::parse(&package.manifest.version)
+                    .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?;
+                if embedded.cmp_precedence(&installed) != std::cmp::Ordering::Greater {
+                    return Err(digest_mismatch(&row.key));
+                }
+                host_api_matches(&package.manifest.host_api)?;
+                let pre = self.runtime.compile(&package.component).await?;
+                self.runtime.self_test(&pre).await?;
+                persist_install(self, &package, "system", Some(&row.digest)).await?;
+                self.cache_package(&package, Some(pre)).await?;
+                continue;
             }
             host_api_matches(&package.manifest.host_api)?;
             self.cache_package(&package, None).await?;
@@ -111,10 +117,64 @@ impl HostInner {
     }
 }
 
+fn digest_mismatch(key: &str) -> HostError {
+    HostError::new(
+        "invalid_package",
+        format!("installed {key} digest does not match bundled component bytes"),
+    )
+}
+
+/// Retires the active version `replacing` names. False when another node already upgraded it.
+async fn retire_active(
+    conn: &impl ConnectionTrait,
+    backend: DatabaseBackend,
+    plugin_id: sea_orm::Value,
+    replacing: &str,
+    digest: &str,
+) -> Result<bool, HostError> {
+    let (select, retire) = if backend == DatabaseBackend::Postgres {
+        (
+            "SELECT digest FROM plugin_versions WHERE plugin_id = $1::uuid AND status = 'active'",
+            "UPDATE plugin_versions SET status = 'retired', updated_at = now() WHERE plugin_id = $1::uuid AND status = 'active'",
+        )
+    } else {
+        (
+            "SELECT digest FROM plugin_versions WHERE plugin_id = ? AND status = 'active'",
+            "UPDATE plugin_versions SET status = 'retired', updated_at = datetime('now') WHERE plugin_id = ? AND status = 'active'",
+        )
+    };
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            select,
+            [plugin_id.clone()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let active: Option<String> = row
+        .map(|row| row.try_get("", "digest"))
+        .transpose()
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    match active.as_deref() {
+        Some(active) if active == digest => Ok(false),
+        Some(active) if active == replacing => {
+            conn.execute_raw(Statement::from_sql_and_values(backend, retire, [plugin_id]))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            Ok(true)
+        }
+        _ => Err(HostError::new(
+            "invalid_package",
+            "installed plugin changed during upgrade",
+        )),
+    }
+}
+
 async fn persist_install(
     host: &HostInner,
     package: &Package,
     installed_by: &str,
+    replacing: Option<&str>,
 ) -> Result<(), HostError> {
     let dialect = host.pool.dialect();
     let tx = host.pool.begin_global().await?;
@@ -186,6 +246,19 @@ async fn persist_install(
             let stored_id: String = row
                 .try_get("", "id")
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            if let Some(replacing) = replacing
+                && !retire_active(
+                    tx.conn(),
+                    DatabaseBackend::Postgres,
+                    stored_id.clone().into(),
+                    replacing,
+                    &digest,
+                )
+                .await?
+            {
+                tx.rollback().await?;
+                return Ok(());
+            }
             tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
@@ -281,6 +354,19 @@ async fn persist_install(
             let stored_id: Vec<u8> = row
                 .try_get("", "id")
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            if let Some(replacing) = replacing
+                && !retire_active(
+                    tx.conn(),
+                    DatabaseBackend::Sqlite,
+                    stored_id.clone().into(),
+                    replacing,
+                    &digest,
+                )
+                .await?
+            {
+                tx.rollback().await?;
+                return Ok(());
+            }
             tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
@@ -328,6 +414,7 @@ async fn persist_install(
 
 struct InstalledRow {
     key: String,
+    version: String,
     digest: String,
     source_kind: String,
     bundled: bool,
@@ -341,7 +428,7 @@ async fn list_active_installs(host: &HostInner) -> Result<Vec<InstalledRow>, Hos
             .conn()
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "SELECT i.key AS plugin_key, v.digest AS digest, v.source_kind AS source_kind, i.bundled AS bundled \
+                "SELECT i.key AS plugin_key, v.version AS version, v.digest AS digest, v.source_kind AS source_kind, i.bundled AS bundled \
                  FROM plugin_installations i \
                  JOIN plugin_versions v ON v.plugin_id = i.id \
                  WHERE i.status = 'installed' AND v.status = 'active'"
@@ -353,7 +440,7 @@ async fn list_active_installs(host: &HostInner) -> Result<Vec<InstalledRow>, Hos
             .conn()
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
-                "SELECT i.key AS plugin_key, v.digest AS digest, v.source_kind AS source_kind, i.bundled AS bundled \
+                "SELECT i.key AS plugin_key, v.version AS version, v.digest AS digest, v.source_kind AS source_kind, i.bundled AS bundled \
                  FROM plugin_installations i \
                  JOIN plugin_versions v ON v.plugin_id = i.id \
                  WHERE i.status = 'installed' AND v.status = 'active'"
@@ -377,6 +464,9 @@ async fn list_active_installs(host: &HostInner) -> Result<Vec<InstalledRow>, Hos
         installed.push(InstalledRow {
             key: row
                 .try_get("", "plugin_key")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+            version: row
+                .try_get("", "version")
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
             digest: row
                 .try_get("", "digest")

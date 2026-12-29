@@ -88,3 +88,75 @@ async fn unsigned_directory_install_is_rejected() {
     assert_eq!(err.code, "untrusted_publisher");
     let _ = fs::remove_dir_all(&dir);
 }
+
+async fn exec(db: &TestDb, sql: &str) {
+    db.db().conn().execute_unprepared(sql).await.expect(sql);
+}
+
+async fn versions(db: &TestDb) -> Vec<(String, String, String)> {
+    let backend = db.db().conn().get_database_backend();
+    db.db()
+        .conn()
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT version, status, digest FROM plugin_versions ORDER BY version",
+        ))
+        .await
+        .expect("versions")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "version").unwrap(),
+                row.try_get("", "status").unwrap(),
+                row.try_get("", "digest").unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bundled_upgrade_newer_version() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.tax").await.expect("install");
+    exec(
+        &db,
+        "UPDATE plugin_versions SET version = '0.0.1', digest = 'stale'",
+    )
+    .await;
+
+    let first = Host::new(db.db().clone()).expect("host");
+    let second = Host::new(db.db().clone()).expect("host");
+    let (a, b) = tokio::join!(first.reload_installed(), second.reload_installed());
+    a.expect("first upgrade");
+    b.expect("concurrent upgrade");
+    first.reload_installed().await.expect("repeat reload");
+
+    let embedded = ecom_plugin_host::bundled_package("ecom.tax").unwrap();
+    assert_eq!(
+        versions(&db).await,
+        [
+            ("0.0.1".into(), "retired".into(), "stale".into()),
+            (
+                embedded.manifest.version,
+                "active".into(),
+                ecom_plugin_host::digest_hex(&embedded.component)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn same_version_digest_mismatch_fails() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.tax").await.expect("install");
+    exec(&db, "UPDATE plugin_versions SET digest = 'stale'").await;
+    let err = host.reload_installed().await.expect_err("same version");
+    assert_eq!(err.code, "invalid_package");
+
+    exec(&db, "UPDATE plugin_versions SET version = '999.0.0'").await;
+    let err = host.reload_installed().await.expect_err("older embedded");
+    assert_eq!(err.code, "invalid_package");
+    assert_eq!(versions(&db).await.len(), 1);
+}

@@ -304,9 +304,9 @@ async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
 #[cfg(feature = "plugin-host")]
 pub async fn fixture_plugins(db: &ecom_kernel::Db) -> std::sync::Arc<ecom_kernel::Plugins> {
     let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
-    host.ensure_bundled("ecom.payments")
+    host.ensure_default_bundled()
         .await
-        .expect("install payments");
+        .expect("install bundled plugins");
     host.reload_installed().await.expect("reload plugins");
     std::sync::Arc::new(host.plugins())
 }
