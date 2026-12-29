@@ -26,7 +26,8 @@ impl Kernel {
         Self::with_ports(db, plugins, Ports::unimplemented())
     }
 
-    pub fn with_ports(db: Db, plugins: Arc<Plugins>, ports: Ports) -> Self {
+    pub fn with_ports(db: Db, plugins: Arc<Plugins>, mut ports: Ports) -> Self {
+        ports.plugins = plugins.clone();
         Self { db, plugins, ports }
     }
 }

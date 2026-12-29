@@ -42,7 +42,7 @@ ecom-inventory = { path = "../domains/ecom-inventory" }
 ecom-kernel = { path = "../ecom-kernel" }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-stores = { path = "../domains/ecom-stores" }
-ecom-test-support = { path = "../ecom-test-support" }
+ecom-test-support = { path = "../ecom-test-support", features = ["plugin-host"] }
 http-body-util = { workspace = true }
 sea-orm = { workspace = true }
 serde_json = { workspace = true }

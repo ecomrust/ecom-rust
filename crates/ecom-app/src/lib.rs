@@ -4,6 +4,7 @@ mod portals;
 pub mod secrets;
 
 pub use config::PortalsConfig;
+pub use ecom_api::commerce_ports;
 pub use portals::router;
 
 pub use config::{
@@ -70,11 +71,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         host.ensure_bundled("ecom.payments").await?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
-        let kernel = ecom_kernel::Kernel::with_ports(
-            db.clone(),
-            std::sync::Arc::new(host.plugins()),
-            commerce_ports(db.clone(), std::sync::Arc::new(host.plugins())),
-        );
+        let plugins = std::sync::Arc::new(host.plugins());
+        let ports = commerce_ports(db.clone(), plugins.clone());
+        let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
         let _ = kernel.plugins.snapshot();
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
             .with_settings(secrets.settings.clone());
@@ -95,26 +94,6 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-pub fn commerce_ports(
-    db: ecom_kernel::Db,
-    plugins: std::sync::Arc<ecom_kernel::Plugins>,
-) -> ecom_kernel::Ports {
-    let mut ports = ecom_kernel::Ports::unimplemented();
-    let files_root = std::env::var("ECOM_FILES_ROOT").unwrap_or_else(|_| "var/files".into());
-    ports.store = std::sync::Arc::new(ecom_stores::Stores);
-    ports.publication = std::sync::Arc::new(ecom_stores::Stores);
-    ports.catalog_domain = std::sync::Arc::new(ecom_catalog::Catalog);
-    ports.inventory = std::sync::Arc::new(ecom_inventory::Inventory::new(db.clone()));
-    ports.pricing = std::sync::Arc::new(ecom_pricing::Pricing);
-    ports.cart = std::sync::Arc::new(ecom_checkout::Checkout);
-    ports.order = std::sync::Arc::new(ecom_orders::Orders);
-    ports.payment = std::sync::Arc::new(ecom_payments::Payments::new(db.clone(), plugins));
-    ports.customer = std::sync::Arc::new(ecom_customers::Customers);
-    ports.file = std::sync::Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));
-    ports.search = std::sync::Arc::new(ecom_platform::DatabaseSearch::new(db));
-    ports
 }
 
 async fn prepare_data_plane(

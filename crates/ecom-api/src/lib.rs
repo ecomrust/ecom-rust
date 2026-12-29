@@ -1,3 +1,4 @@
+mod assembly;
 mod error;
 mod files;
 mod idempotency;
@@ -14,6 +15,7 @@ use crate::routing::{Access, Surface, SurfaceRouter};
 use axum::Router;
 use ecom_kernel::permissions::PermissionKey;
 
+pub use assembly::commerce_ports;
 pub use error::ApiError;
 pub use state::{AppState, ServerSettings};
 
