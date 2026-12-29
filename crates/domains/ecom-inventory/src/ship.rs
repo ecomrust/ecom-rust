@@ -110,11 +110,7 @@ async fn movement(
     order: Uuid,
     fulfillment: Uuid,
 ) -> Result<(), WorkflowError> {
-    let actor = tx.ctx().actor();
-    let (actor_type, actor_id) = match actor.split_once(':') {
-        Some((kind, id)) => (kind, Uuid::parse_str(id).ok()),
-        None => (actor, None),
-    };
+    let (actor_type, actor_id) = crate::ledger::actor(tx);
     exec(
         tx,
         "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, order_id, \

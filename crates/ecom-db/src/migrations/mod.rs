@@ -14,6 +14,7 @@ mod m20261229_000013_market_return_window;
 mod m20261229_000014_lease_outbox;
 mod m20261229_000030_stock_ledger;
 mod m20261229_000035_delivery_rates;
+mod m20261229_000040_stock_transfers;
 mod m20261229_000045_fulfillments;
 
 use sea_orm_migration::prelude::*;
@@ -40,6 +41,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000014_lease_outbox::Migration),
             Box::new(m20261229_000030_stock_ledger::Migration),
             Box::new(m20261229_000035_delivery_rates::Migration),
+            Box::new(m20261229_000040_stock_transfers::Migration),
             Box::new(m20261229_000045_fulfillments::Migration),
         ]
     }

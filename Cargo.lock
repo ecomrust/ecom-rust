@@ -1734,6 +1734,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "ecom-db",
+ "ecom-jobs",
  "ecom-kernel",
  "ecom-test-support",
  "ecom-types",
