@@ -361,7 +361,7 @@ pub(crate) async fn quote(
 pub(crate) async fn is_stale(tx: &Tx, cart: Uuid) -> Result<bool> {
     let inputs = inputs(tx, cart).await?;
     if inputs.stored.is_none() && (inputs.address.is_none() || inputs.lines.is_empty()) {
-        return Ok(false);
+        return Ok(!fulfillments(tx, cart).await?.is_empty());
     }
     Ok(inputs.stored.as_deref() != Some(inputs.fingerprint.as_str()))
 }

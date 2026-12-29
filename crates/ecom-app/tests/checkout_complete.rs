@@ -2514,3 +2514,43 @@ async fn shared_assembly_places_order() {
     assert_eq!(status, 200, "{shown}");
     assert_eq!(shown["status"], "placed");
 }
+
+#[tokio::test]
+async fn seeded_standard_method_still_completes() {
+    let shop = shop("standard@example.com", "Standard Shop").await;
+    let variant = live_variant(&shop, "Mug", 3).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    let (status, cart) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/carts/{cart_id}"),
+        &guest(&shop, &token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{cart}");
+    assert_eq!(cart["delivery_total"], "0.00");
+    assert_eq!(cart["total"], "18.00");
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, completed) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/complete"),
+        &guest(&shop, &token),
+        Some(serde_json::json!({ "expected_total": "18.00" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{completed}");
+    let order = Uuid::parse_str(completed["order"]["id"].as_str().unwrap()).unwrap();
+    let tx = shop
+        .kernel_db
+        .begin_read(&TenantContext::new(shop.store_id, "test"))
+        .await
+        .unwrap();
+    let fulfillments = shop.ports.fulfillment.fulfillments(&tx, order).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(fulfillments.len(), 1);
+    let rate = &fulfillments[0].delivery_rates[0];
+    assert!(rate.selected);
+    assert_eq!(rate.name, "Standard");
+}

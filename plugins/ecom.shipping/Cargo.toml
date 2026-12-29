@@ -1,0 +1,16 @@
+[package]
+name = "ecom-shipping"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+ecom-plugin-sdk = { path = "../../crates/ecom-plugin-sdk", features = ["delivery-rate"] }
+wit-bindgen = "=0.64.1"

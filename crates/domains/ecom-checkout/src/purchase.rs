@@ -1,4 +1,4 @@
-//! Cart line edits and the delivery methods a shopper can choose.
+//! Cart line edits.
 
 use ecom_kernel::Tx;
 use ecom_kernel::ports::Ports;
@@ -85,30 +85,4 @@ pub async fn remove_item(
     item_id: Uuid,
 ) -> Result<CartBody, WorkflowError> {
     update_item(tx, ports, cart_id, item_id, 0).await
-}
-
-#[derive(Clone, Debug)]
-pub struct DeliveryMethod {
-    pub id: Uuid,
-    pub name: String,
-    pub code: Option<String>,
-    pub is_default: bool,
-}
-
-pub async fn delivery_methods(tx: &Tx) -> Result<Vec<DeliveryMethod>, WorkflowError> {
-    // `AND col` and `col DESC` read the same on PostgreSQL booleans and SQLite integers.
-    let sql = "SELECT id, name, code, is_default FROM delivery_methods \
-               WHERE store_id = $1 AND active AND storefront_visible AND deleted_at IS NULL \
-               ORDER BY is_default DESC, name, id";
-    let rows = tx.conn().query_all_raw(query(tx, sql, Vec::new())).await.map_err(db_err)?;
-    rows.iter()
-        .map(|row| {
-            Ok(DeliveryMethod {
-                id: crate::parse_uuid(tx.dialect(), row, "id").map_err(crate::parse_err)?,
-                name: row.try_get("", "name").map_err(db_err)?,
-                code: crate::text(row, "code")?,
-                is_default: crate::sql::flag(row, "is_default").map_err(crate::parse_err)?,
-            })
-        })
-        .collect()
 }

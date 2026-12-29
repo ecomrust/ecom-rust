@@ -1,5 +1,6 @@
 //! Guest and customer carts, HMAC tokens, requirements, and checkout reserve.
 
+mod delivery;
 mod purchase;
 mod sql;
 mod token;
@@ -20,7 +21,8 @@ use uuid::Uuid;
 
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
-pub use purchase::{DeliveryMethod, delivery_methods, remove_item, update_item};
+pub use delivery::{refresh_delivery, select_delivery_rate};
+pub use purchase::{remove_item, update_item};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
 
 pub fn name() -> &'static str {
@@ -54,6 +56,7 @@ pub struct CartBody {
     pub totals_stale: bool,
     pub completed_at: Option<String>,
     pub order_id: Option<Uuid>,
+    pub fulfillments: Vec<ecom_kernel::ports::dto::FulfillmentView>,
 }
 
 #[derive(Clone, Debug)]
@@ -339,14 +342,14 @@ pub async fn update(
             .map_err(db_err)?;
     }
     if let Some(method_id) = patch.delivery_method_id {
-        require_delivery_method(tx, method_id).await?;
+        ports.fulfillment.require_method(tx, cart_id, method_id).await?;
         let sql = match tx.dialect() {
             Dialect::Postgres => {
-                "UPDATE carts SET delivery_method_id = $1::uuid, delivery_total = 0, updated_at = now() \
+                "UPDATE carts SET delivery_method_id = $1::uuid, updated_at = now() \
                  WHERE store_id = $2::uuid AND id = $3::uuid"
             }
             Dialect::Sqlite => {
-                "UPDATE carts SET delivery_method_id = ?, delivery_total = 0, updated_at = datetime('now') \
+                "UPDATE carts SET delivery_method_id = ?, updated_at = datetime('now') \
                  WHERE store_id = ? AND id = ?"
             }
         };
@@ -915,11 +918,11 @@ async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
     }
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), delivery_total = 0, total = CAST($3 AS numeric), totals_stale = FALSE, updated_at = now() \
+            "UPDATE carts SET total_quantity = $1, item_total = CAST($2 AS numeric), total = CAST($3 AS numeric) + delivery_total, totals_stale = FALSE, delivery_quote_fingerprint = NULL, updated_at = now() \
              WHERE store_id = $4::uuid AND id = $5::uuid"
         }
         Dialect::Sqlite => {
-            "UPDATE carts SET total_quantity = ?, item_total = ?, delivery_total = 0, total = ?, totals_stale = 0, updated_at = datetime('now') \
+            "UPDATE carts SET total_quantity = ?, item_total = ?, total = ? + delivery_total, totals_stale = 0, delivery_quote_fingerprint = NULL, updated_at = datetime('now') \
              WHERE store_id = ? AND id = ?"
         }
     };
@@ -975,36 +978,6 @@ async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, Workflo
         .await
         .map_err(db_err)?;
     Ok(id)
-}
-
-async fn require_delivery_method(tx: &Tx, method_id: Uuid) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM delivery_methods WHERE store_id = $1::uuid AND id = $2::uuid AND active AND storefront_visible AND deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM delivery_methods WHERE store_id = ? AND id = ? AND active = 1 AND storefront_visible = 1 AND deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), method_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    if row.is_none() {
-        return Err(WorkflowError::new(
-            "delivery_method_required",
-            "delivery method is unavailable",
-        ));
-    }
-    Ok(())
 }
 
 async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), WorkflowError> {
@@ -1071,7 +1044,7 @@ async fn load_body(
     let catalog = completed_at
         .is_none()
         .then_some((ports, channel_id, currency.as_str()));
-    let requirements = evaluate(
+    let mut requirements = evaluate(
         tx,
         catalog,
         cart_id,
@@ -1083,6 +1056,11 @@ async fn load_body(
         completing,
     )
     .await?;
+    if completed_at.is_none() && ship_address_id.is_some() && !items.is_empty() {
+        delivery::delivery_requirements(tx, ports, cart_id, &mut requirements).await?;
+    }
+    let order_id = opt_uuid(dialect, &row, "order_id").map_err(parse_err)?;
+    let fulfillments = delivery::cart_fulfillments(tx, ports, cart_id, order_id).await?;
     let current_step = current_step(&requirements);
     let completed_steps = completed_steps(&current_step);
     let shipping_address = match ship_address_id {
@@ -1106,7 +1084,8 @@ async fn load_body(
         items,
         shipping_address,
         totals_stale: sql::flag(&row, "totals_stale").map_err(parse_err)?,
-        order_id: opt_uuid(dialect, &row, "order_id").map_err(parse_err)?,
+        order_id,
+        fulfillments,
         completed_at,
     })
 }
@@ -1478,6 +1457,17 @@ pub async fn complete(
             return Err(err);
         }
     }
+    let tx = if ports.fulfillment.is_stale(&tx, cart_id).await? {
+        tx.commit()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        refresh_delivery(db, ports, ctx, cart_id).await?;
+        db.begin(ctx)
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?
+    } else {
+        tx
+    };
     let body = match load_body(&tx, ports, cart_id, true).await {
         Ok(body) => body,
         Err(err) => {
@@ -1712,6 +1702,7 @@ async fn finish_order(
     }
     let items = stock_items(&tx, order_id).await?;
     ports.inventory.allocate(&mut tx, order_id, &items).await?;
+    ports.fulfillment.finalize(&mut tx, order_id).await?;
     ports.order.complete(&mut tx, order_id).await?;
     finalize_cart(&mut tx, cart_id).await?;
     let placed = load_placed(&tx, order_id).await?;

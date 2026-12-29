@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ecom_fulfillment::{CalculatorInput, Fulfillment, MethodInput, ZoneInput};
 use ecom_kernel::ports::FulfillmentPort;
 use ecom_kernel::ports::dto::PurchaseView;
-use ecom_kernel::{Db, EmptyPluginHost, Plugins, TenantContext, Tx};
+use ecom_kernel::{
+    Db, EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins, ProviderCall,
+    ProviderInfo, TenantContext, Tx,
+};
 use ecom_test_support::{TestDb, seed_two_stores};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
 use uuid::Uuid;
@@ -333,4 +336,63 @@ async fn profiles_seed_once_under_concurrency() {
             .is_empty()
     );
     tx.commit().await.unwrap();
+}
+
+/// Records provider calls on their way to the real host.
+struct Recorder {
+    inner: Arc<Plugins>,
+    calls: Mutex<Vec<ProviderCall>>,
+}
+
+#[async_trait::async_trait]
+impl PluginHost for Recorder {
+    fn snapshot(&self) -> PluginSnapshot {
+        self.inner.snapshot()
+    }
+    async fn invoke_provider(
+        &self,
+        tenant: &TenantContext,
+        call: ProviderCall,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.calls.lock().unwrap().push(call.clone());
+        let mut answer = self.inner.invoke_provider(tenant, call).await?;
+        // A changed answer proves the quote came from the guest.
+        answer[0][0]["cost"]["amount"] = "7.25".into();
+        Ok(answer)
+    }
+    async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
+        self.inner.provider_info(contract, provider).await
+    }
+}
+
+#[tokio::test]
+async fn shipping_guest_quotes_flat_rate() {
+    let f = fixture().await;
+    let us = zone(&f, "Domestic", &["US"]).await;
+    method(&f, "Flat", Some(us), "flat_rate", "5.00").await;
+    let plugins = ecom_test_support::fixture_plugins(&f.db).await;
+    let info = plugins
+        .provider_info("delivery_rate", "internal")
+        .await
+        .expect("shipping provider");
+    assert_eq!(info.plugin_id, "ecom.shipping");
+
+    let purchase = cart(&f, &f.a, "US", 1).await;
+    let plan = Fulfillment::new(f.db.clone(), plugins.clone())
+        .quote(&f.a, &purchase)
+        .await
+        .unwrap();
+    assert_eq!(plan.parcels[0].rates[0].cost, "5.00");
+
+    let recorder = Arc::new(Recorder {
+        inner: plugins,
+        calls: Mutex::default(),
+    });
+    let recorded = Fulfillment::new(f.db.clone(), Arc::new(Plugins::new(recorder.clone())));
+    let plan = recorded.quote(&f.a, &purchase).await.unwrap();
+    assert_eq!(plan.parcels[0].rates[0].cost, "7.25");
+    let calls = recorder.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].contract, "delivery_rate");
+    assert_eq!(calls[0].payload[0]["calculator_amount"]["amount"], "5.00");
 }

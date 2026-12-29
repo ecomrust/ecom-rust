@@ -77,14 +77,16 @@ pub async fn store_show(
     }))
 }
 
-#[utoipa::path(get, path = "/api/v1/store/delivery_methods", responses((status = 200, description = "Delivery methods")), tag = "store")]
+#[utoipa::path(get, path = "/api/v1/store/delivery_methods", params(("filter[fulfillment_type][eq]" = Option<String>, Query, description = "shipping, pickup, or digital")), responses((status = 200, description = "Delivery methods")), tag = "store")]
 pub async fn delivery_methods_index(
     State(state): State<crate::state::AppState>,
     req: axum::extract::Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (store_id, channel) = request_scope(&req)?;
     let tx = store_scope(&state, store_id, channel).await?;
-    let methods = ecom_checkout::delivery_methods(&tx)
+    let pairs = query_pairs(&req);
+    let kind = query_value(&pairs, "filter[fulfillment_type][eq]");
+    let methods = ecom_fulfillment::storefront_methods(&tx, kind)
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
@@ -93,7 +95,9 @@ pub async fn delivery_methods_index(
             "id": method.id,
             "name": method.name,
             "code": method.code,
-            "fulfillment_type": "shipping",
+            "fulfillment_type": method.fulfillment_type,
+            "estimated_transit_business_days_min": method.transit_min,
+            "estimated_transit_business_days_max": method.transit_max,
             "is_default": method.is_default,
         })
     });
@@ -443,10 +447,54 @@ pub async fn cart_show(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
+    let stale = state
+        .kernel
+        .ports
+        .fulfillment
+        .is_stale(&tx, cart_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    if stale {
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+        return quoted_cart(&state, &ctx, cart_id, false).await;
+    }
     let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, false)
         .await
         .map_err(ApiError::from_workflow)?;
     cart_response(tx, &cart, None).await
+}
+
+/// Quotes delivery outside any transaction and returns the refreshed cart.
+async fn quoted_cart(
+    state: &crate::state::AppState,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    completing: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ports = &state.kernel.ports;
+    ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
+    let cart = ecom_checkout::get(&tx, ports, cart_id, completing)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    cart_response(tx, &cart, None).await
+}
+
+/// Commits a cart edit, then quotes delivery for it.
+async fn edited_cart(
+    state: &crate::state::AppState,
+    ctx: &TenantContext,
+    tx: ecom_kernel::Tx,
+    cart: ecom_checkout::CartBody,
+    completing: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if cart.ship_address_id.is_none() && cart.fulfillments.is_empty() {
+        return cart_response(tx, &cart, None).await;
+    }
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    quoted_cart(state, ctx, cart.id, completing).await
 }
 
 #[utoipa::path(patch, path = "/api/v1/store/carts/{id}", responses((status = 200, description = "Cart updated")), tag = "store")]
@@ -477,7 +525,7 @@ pub async fn cart_update(
     let cart = ecom_checkout::update(&mut tx, &state.kernel.ports, cart_id, parse_update(&body)?)
         .await
         .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    edited_cart(&state, &ctx, tx, cart, true).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/items", responses((status = 200, description = "Item added")), tag = "store")]
@@ -516,7 +564,7 @@ pub async fn cart_add_item(
     )
     .await
     .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    edited_cart(&state, &ctx, tx, cart, false).await
 }
 
 #[utoipa::path(patch, path = "/api/v1/store/carts/{id}/items/{item_id}", responses((status = 200, description = "Item updated")), tag = "store")]
@@ -575,7 +623,7 @@ async fn edit_item(
         ecom_checkout::update_item(&mut tx, ports, cart_id, item_id, quantity).await
     }
     .map_err(ApiError::from_workflow)?;
-    cart_response(tx, &cart, None).await
+    edited_cart(state, &ctx, tx, cart, false).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/associate", responses((status = 200, description = "Cart associated")), tag = "store")]
@@ -679,6 +727,28 @@ pub async fn auth_login(
     })))
 }
 
+/// Brings an authorized cart's delivery quote up to date.
+async fn refresh_for(
+    state: &crate::state::AppState,
+    ctx: &TenantContext,
+    auth: &RequestAuth,
+    cart_id: Uuid,
+) -> Result<(), ApiError> {
+    let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let ports = &state.kernel.ports;
+    let stale = ports.fulfillment.is_stale(&tx, cart_id).await.map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    if stale {
+        ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+    }
+    Ok(())
+}
+
 fn cart_context(
     req: &axum::extract::Request,
 ) -> Result<(RequestAuth, LocaleContext, Option<IdempotencyClaim>), ApiError> {
@@ -758,6 +828,7 @@ pub async fn cart_payment(
         .map_err(|_| ApiError::validation())?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
+    refresh_for(&state, &ctx, &auth, cart_id).await?;
     let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
     if let Some(claim) = &claim {
         idempotency::mark_committed(&tx, claim.id).await?;

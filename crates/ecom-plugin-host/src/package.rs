@@ -40,6 +40,11 @@ pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
         manifest: BUNDLED_PAYMENTS_MANIFEST,
         component: BUNDLED_PAYMENTS_WASM,
     },
+    BundledPlugin {
+        id: "ecom.shipping",
+        manifest: include_str!("../../../plugins/ecom.shipping/plugin.toml"),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.shipping/component.wasm")),
+    },
 ];
 
 /// The bundled plugin an install source names, with or without the `bundled:` prefix.

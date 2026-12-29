@@ -1546,6 +1546,7 @@ dependencies = [
  "ecom-checkout",
  "ecom-customers",
  "ecom-db",
+ "ecom-fulfillment",
  "ecom-identity",
  "ecom-inventory",
  "ecom-kernel",
