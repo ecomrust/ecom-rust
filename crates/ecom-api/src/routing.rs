@@ -3,7 +3,7 @@ use crate::state::AppState;
 use axum::Router;
 use axum::extract::Request;
 use axum::middleware::Next;
-use axum::routing::{MethodRouter, get, patch, post};
+use axum::routing::{MethodRouter, delete, get, patch, post};
 use ecom_kernel::permissions::PermissionKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +77,14 @@ impl SurfaceRouter {
         T: 'static,
     {
         self.route("PATCH", path, access, patch(handler))
+    }
+
+    pub fn delete<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        self.route("DELETE", path, access, delete(handler))
     }
 
     fn route(

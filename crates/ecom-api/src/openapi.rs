@@ -49,6 +49,8 @@ struct StoreApiDoc;
         crate::surfaces::admin::products_show,
         crate::surfaces::admin::products_update,
         crate::surfaces::admin::variants_create,
+        crate::surfaces::admin::variants_update,
+        crate::surfaces::admin::variants_destroy,
         crate::surfaces::admin::products_activate,
         crate::surfaces::admin::option_types_index,
         crate::surfaces::admin::option_types_create,

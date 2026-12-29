@@ -3,12 +3,15 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: &'static str,
+    pub details: Map<String, Value>,
+    pub fields: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -21,7 +24,7 @@ struct ErrorDetail {
     code: &'static str,
     message: &'static str,
     details: Map<String, Value>,
-    fields: Map<String, Value>,
+    fields: BTreeMap<String, Vec<String>>,
 }
 
 impl ApiError {
@@ -30,7 +33,14 @@ impl ApiError {
             status,
             code,
             message,
+            details: Map::new(),
+            fields: BTreeMap::new(),
         }
+    }
+
+    pub fn with_field(mut self, field: &str, message: impl Into<String>) -> Self {
+        self.fields.entry(field.into()).or_default().push(message.into());
+        self
     }
 
     pub fn store_required() -> Self {
@@ -91,13 +101,29 @@ impl ApiError {
 
     pub fn slug_taken() -> Self {
         Self::new(StatusCode::CONFLICT, "slug_taken", "Slug is already used")
+            .with_field("slug", "is already used")
     }
 
     pub fn from_workflow(err: ecom_kernel::ports::dto::WorkflowError) -> Self {
         match err.code {
             "not_found" => Self::not_found(),
             "slug_taken" => Self::slug_taken(),
-            "sku_taken" | "validation_error" | "unsupported_file_type" => Self::validation(),
+            "sku_taken" => Self::new(StatusCode::CONFLICT, "sku_taken", "SKU is already used")
+                .with_field("sku", "is already used"),
+            "last_variant" => Self::new(
+                StatusCode::CONFLICT,
+                "last_variant",
+                "A product keeps at least one variant",
+            ),
+            "option_value_in_use" => Self::new(
+                StatusCode::CONFLICT,
+                "option_value_in_use",
+                "A variant uses this option value",
+            ),
+            "invalid_name" => Self::validation().with_field("name", err.message),
+            "invalid_price" => Self::validation().with_field("price", err.message),
+            "invalid_stock" => Self::validation().with_field("stock", err.message),
+            "validation_error" | "unsupported_file_type" => Self::validation(),
             "not_orderable" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "not_orderable",
@@ -164,7 +190,15 @@ impl ApiError {
         match err.code {
             "invalid_credentials" => Self::invalid_credentials(),
             "invalid_token" => Self::invalid_token(),
-            "validation_error" => Self::validation(),
+            "validation_error" => {
+                let field = ["email", "password", "first_name", "last_name", "store_name", "country_code"]
+                    .into_iter()
+                    .find(|field| err.message.contains(field));
+                match field {
+                    Some(field) => Self::validation().with_field(field, err.message),
+                    None => Self::validation(),
+                }
+            }
             "setup_unavailable" => Self::new(
                 StatusCode::NOT_FOUND,
                 "setup_unavailable",
@@ -277,8 +311,8 @@ impl IntoResponse for ApiError {
                 error: ErrorDetail {
                     code: self.code,
                     message: self.message,
-                    details: Map::new(),
-                    fields: Map::new(),
+                    details: self.details,
+                    fields: self.fields,
                 },
             }),
         )

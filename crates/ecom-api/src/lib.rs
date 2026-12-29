@@ -125,6 +125,16 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::variants_create,
         )
+        .patch(
+            "/products/{id}/variants/{vid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::variants_update,
+        )
+        .delete(
+            "/products/{id}/variants/{vid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::variants_destroy,
+        )
         .post(
             "/products/{id}/activate",
             Access::Permission(PermissionKey::from_static("write_products")),
