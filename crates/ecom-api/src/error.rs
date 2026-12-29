@@ -290,6 +290,27 @@ impl ApiError {
             "stale_object" => {
                 Self::new(StatusCode::CONFLICT, "stale_object", "The record was changed")
             }
+            "code_taken" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "code_taken",
+                "Code is already used",
+            )
+            .with_field("code", "is already used"),
+            "promotion_already_used" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "promotion_already_used",
+                "Promotion has been used on an order",
+            ),
+            code @ ("unknown_kind"
+            | "calculator_not_allowed"
+            | "duplicate_rule"
+            | "coupon_code_not_found"
+            | "coupon_code_expired"
+            | "coupon_code_max_usage"
+            | "coupon_code_unavailable"
+            | "promotion_limit_reached") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The promotion request is invalid")
+            }
             "invalid_timezone" => Self::validation().with_field("timezone", err.message),
             "invalid_sender_email" => Self::validation().with_field("sender_email", err.message),
             "invalid_support_email" => Self::validation().with_field("support_email", err.message),

@@ -184,3 +184,21 @@ fn inventory_routes_declare_their_access() {
     assert!(!admin.contains(".patch(\n            \"/stock_movements"));
     assert!(!admin.contains(".delete(\n            \"/stock_movements"));
 }
+
+#[test]
+fn pricing_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    for (method, path, key) in [
+        (".get(", "/prices", "read_products"),
+        (".post(", "/prices/bulk_upsert", "write_products"),
+        (".get(", "/promotions", "read_promotions"),
+        (".post(", "/promotions", "write_promotions"),
+        (".get(", "/promotions/{id}", "read_promotions"),
+        (".patch(", "/promotions/{id}", "write_promotions"),
+        (".delete(", "/promotions/{id}", "write_promotions"),
+    ] {
+        let registration = format!("{method}\n            \"{path}\"");
+        let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);
+        assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
+    }
+}

@@ -1,6 +1,6 @@
 use ecom_api::{AppState, build_router};
 use ecom_identity::{AuthKeys, SetupInput, consume_setup, create_secret_key, issue_setup_token};
-use ecom_kernel::Db;
+use ecom_kernel::{Db, TenantContext};
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -269,4 +269,202 @@ async fn concurrent_price_upserts_keep_one_row() {
     );
     assert_eq!((a.0, b.0), (200, 200), "{} {}", a.1, b.1);
     assert_eq!(rows(&shop.get("/prices").await).len(), 1);
+}
+
+fn coupon(code: &str) -> Value {
+    json!({
+        "name": "Summer  sale",
+        "description": "Ten percent",
+        "kind": "coupon_code",
+        "code": code,
+        "starts_at": "2020-01-01T00:00:00Z",
+        "expires_at": "2999-01-01T00:00:00Z",
+        "usage_limit": 5,
+        "rules": [{"kind": "item_total", "config": {"amount_min": "20", "operator_min": "gte"}}],
+        "actions": [{"kind": "order_discount", "calculator": {"kind": "flat_percent_item_total", "config": {"percent": "10"}}}],
+    })
+}
+
+#[tokio::test]
+async fn promotion_crud() {
+    let shop = shop().await;
+    let (status, created) = shop.call("POST", "/promotions", coupon("SUMMER")).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["name"], "Summer sale");
+    assert_eq!(created["code"], "summer");
+    assert_eq!(created["state"], "active");
+    assert_eq!(created["usage_count"], 0);
+    assert_eq!(created["usage_limit"], 5);
+    assert_eq!(created["starts_at"], "2020-01-01T00:00:00.000Z");
+    assert_eq!(created["can_be_deleted"], true);
+    assert_eq!(
+        created["rules"][0]["config"],
+        json!({"amount_min": "20.00", "operator_min": "gte"})
+    );
+    assert_eq!(
+        created["actions"][0]["calculator"]["config"]["percent"],
+        "10"
+    );
+
+    let (status, body) = shop.call("POST", "/promotions", coupon("summer")).await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (422, Some("code_taken"))
+    );
+
+    let path = format!("/promotions/{}", id(&created));
+    assert_eq!(shop.get(&path).await, created);
+
+    let product = shop.product("Tee").await;
+    let updated = shop
+        .ok(
+            "PATCH",
+            &path,
+            json!({
+                "name": "Autumn",
+                "kind": "automatic",
+                "description": null,
+                "expires_at": null,
+                "usage_limit": null,
+                "rules": [{"kind": "product", "config": {"match_policy": "any"}, "product_ids": [id(&product)]}],
+                "actions": [{"kind": "order_discount", "calculator": {"kind": "flat_rate", "config": {"amount": {"amount": "5"}}}}],
+            }),
+        )
+        .await;
+    assert_eq!(updated["name"], "Autumn");
+    assert!(updated["code"].is_null() && updated["description"].is_null());
+    assert!(updated["expires_at"].is_null() && updated["usage_limit"].is_null());
+    assert_eq!(updated["rules"][0]["product_ids"], json!([id(&product)]));
+    assert_eq!(
+        updated["actions"][0]["calculator"]["config"]["amount"],
+        json!({"amount": "5.00", "currency": "USD"})
+    );
+
+    let other = shop.ok("POST", "/promotions", coupon("WINTER")).await;
+    let other_path = format!("/promotions/{}", id(&other));
+    shop.ok(
+        "PATCH",
+        &path,
+        json!({"kind": "coupon_code", "code": "FALL"}),
+    )
+    .await;
+    let (status, body) = shop
+        .call("PATCH", &other_path, json!({"code": "fall"}))
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (422, Some("code_taken"))
+    );
+
+    let found = shop.get("/promotions?filter[search][contains]=wint").await;
+    assert_eq!(rows(&found).len(), 1);
+    let page = shop.get("/promotions?limit=1").await;
+    assert_eq!(id(&rows(&page)[0]), id(&other));
+    assert_eq!(page["meta"]["has_more"], true);
+    let cursor = page["meta"]["next_cursor"].as_str().unwrap();
+    let rest = shop
+        .get(&format!("/promotions?limit=1&cursor={cursor}"))
+        .await;
+    assert_eq!(id(&rows(&rest)[0]), id(&created));
+    assert_eq!(rest["meta"]["has_more"], false);
+
+    let reader = shop.key(&["read_promotions"]).await;
+    let (status, _) = send(
+        &shop.app,
+        &reader,
+        shop.store_id,
+        "GET",
+        "/promotions",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = send(
+        &shop.app,
+        &reader,
+        shop.store_id,
+        "DELETE",
+        &path,
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, _) = shop.call("DELETE", &path, Value::Null).await;
+    assert_eq!(status, 204);
+    let (status, _) = shop.call("GET", &path, Value::Null).await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn used_promotion_cannot_delete() {
+    let shop = shop().await;
+    let created = shop.ok("POST", "/promotions", coupon("USED")).await;
+    let promotion: Uuid = id(&created).parse().unwrap();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let mut tx = shop.state.db.begin(&ctx).await.unwrap();
+    shop.state
+        .kernel
+        .ports
+        .pricing
+        .consume(&mut tx, Uuid::now_v7(), &[promotion])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let path = format!("/promotions/{promotion}");
+    let shown = shop.get(&path).await;
+    assert_eq!(shown["usage_count"], 1);
+    assert_eq!(shown["can_be_deleted"], false);
+    let (status, body) = shop.call("DELETE", &path, Value::Null).await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (422, Some("promotion_already_used"))
+    );
+}
+
+#[tokio::test]
+async fn concurrent_promotion_writes() {
+    let shop = shop().await;
+    let (a, b) = tokio::join!(
+        shop.call("POST", "/promotions", coupon("RACE")),
+        shop.call("POST", "/promotions", coupon("race")),
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [201, 422], "{} {}", a.1, b.1);
+
+    let first = send(
+        &shop.app,
+        &shop.token,
+        shop.store_id,
+        "POST",
+        "/promotions",
+        Some("promo-1"),
+        coupon("ONCE"),
+    )
+    .await;
+    let again = send(
+        &shop.app,
+        &shop.token,
+        shop.store_id,
+        "POST",
+        "/promotions",
+        Some("promo-1"),
+        coupon("ONCE"),
+    )
+    .await;
+    assert_eq!(first.0, 201, "{}", first.1);
+    assert_eq!(first, again);
+
+    let path = format!("/promotions/{}", id(&first.1));
+    let (a, b) = tokio::join!(
+        shop.call("DELETE", &path, Value::Null),
+        shop.call("DELETE", &path, Value::Null)
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [204, 404]);
 }
