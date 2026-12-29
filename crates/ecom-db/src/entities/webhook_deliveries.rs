@@ -23,6 +23,8 @@ pub struct Model {
     pub claimed_at: Option<String>,
     pub next_attempt_at: Option<String>,
     pub schedule: i32,
+    pub parked: i32,
+    pub recoveries: i32,
     pub created_at: String,
     pub updated_at: String,
 }

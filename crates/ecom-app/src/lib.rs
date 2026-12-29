@@ -275,10 +275,14 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
-    jobs.handle(retry::RECOVER, |ctx| async move {
-        retry::recover(&ctx.db, ctx.tenant()?)
-            .await
-            .map_err(|err| ecom_jobs::JobError::retry(err.message))
+    let runtime = kernel.ports.webhooks.clone();
+    jobs.handle(retry::RECOVER, move |ctx| {
+        let runtime = runtime.clone();
+        async move {
+            retry::recover(&ctx.db, &runtime, ctx.tenant()?)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
     });
     jobs.handle(retry::PRUNE_LOGS, |ctx| async move {
         retry::prune_logs(&ctx.db, ctx.tenant()?)

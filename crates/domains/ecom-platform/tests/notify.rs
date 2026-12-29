@@ -279,7 +279,7 @@ async fn lost_email_jobs_are_recovered() {
     // The retry job died, and the delivery looks like a worker that crashed mid-send.
     s.exec("DELETE FROM outbox_events WHERE store_id = $1 AND name = 'email.retry'", None).await;
     s.exec("UPDATE email_deliveries SET status = 'sending', updated_at = '2000-01-01 00:00:00', next_attempt_at = '2000-01-01 00:00:00' WHERE store_id = $1", None).await;
-    ecom_platform::retry::recover(&s.kernel.db, &s.ctx).await.unwrap();
+    ecom_platform::retry::recover(&s.kernel.db, &s.kernel.ports.webhooks, &s.ctx).await.unwrap();
     s.jobs().run_once().await.unwrap();
     assert_eq!(s.emails().await, [pair("order.confirm", "sent")]);
     assert_eq!(s.sink.messages().len(), 1);
@@ -513,6 +513,25 @@ mod webhooks {
             webhooks::deliver(&self.kernel.db, &self.kernel.ports.webhooks, &self.ctx, id, Some(n)).await.unwrap();
         }
 
+        async fn recover(&self) {
+            ecom_platform::retry::recover(&self.kernel.db, &self.kernel.ports.webhooks, &self.ctx).await.unwrap();
+        }
+
+        async fn count(&self, sql: &str) -> usize {
+            let tx = self.kernel.db.begin_read(&self.ctx).await.unwrap();
+            let n = tx.conn().query_all_raw(stmt(&tx, sql, None)).await.unwrap().len();
+            tx.commit().await.unwrap();
+            n
+        }
+
+        async fn parked(&self) -> usize {
+            self.count("SELECT id FROM webhook_deliveries WHERE store_id = $1 AND parked = 1").await
+        }
+
+        async fn jobs_queued(&self) -> usize {
+            self.count("SELECT id FROM outbox_events WHERE store_id = $1 AND name = 'webhooks.deliver'").await
+        }
+
         async fn deliveries(&self) -> Vec<webhooks::Delivery> {
             let tx = self.kernel.db.begin_read(&self.ctx).await.unwrap();
             let page = webhooks::list_deliveries(&tx, self.endpoint, None, None, 50).await.unwrap();
@@ -655,13 +674,13 @@ mod webhooks {
         }
         tx.commit().await.unwrap();
         h.deliver(id).await;
-        assert_eq!(h.schedule(id).await, before + 2);
+        assert_eq!(h.schedule(id).await, before + 3);
         h.exec("DELETE FROM webhook_deliveries WHERE store_id = $1 AND status = 'succeeded'", None).await;
 
         // Every job for it died; the sweep brings it back.
         h.exec("DELETE FROM outbox_events WHERE store_id = $1", None).await;
         h.exec("UPDATE webhook_deliveries SET next_attempt_at = '2000-01-01 00:00:00' WHERE store_id = $1", None).await;
-        ecom_platform::retry::recover(&h.kernel.db, &h.ctx).await.unwrap();
+        h.recover().await;
         h.run().await.unwrap();
         let d = h.deliveries().await;
         assert_eq!((d[0].status.as_str(), d[0].attempts), ("succeeded", 1));
@@ -683,8 +702,13 @@ mod webhooks {
         let before = h.schedule(c).await;
         h.deliver(c).await;
         assert_eq!(h.schedule(c).await, before + 1);
+        assert_eq!(h.parked().await, 1);
         assert!(h.receiver.seen.lock().unwrap().is_empty());
+        h.recover().await;
+        assert_eq!(h.parked().await, 1);
         h.exec("UPDATE webhook_deliveries SET claimed_at = NULL WHERE store_id = $1 AND id = $2", Some(a)).await;
+        h.recover().await;
+        assert_eq!(h.parked().await, 0);
         h.deliver(c).await;
         assert_eq!(h.receiver.seen.lock().unwrap().len(), 1);
     }
@@ -738,5 +762,112 @@ mod webhooks {
         let tx = h.kernel.db.begin_read(&h.ctx).await.unwrap();
         let rows = tx.conn().query_all_raw(stmt(&tx, "SELECT id FROM event_deliveries WHERE store_id = $1", None)).await.unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_webhook_deliveries_park_without_flooding() {
+        let h = hooks().await;
+        let (a, b) = (h.queued().await, h.queued().await);
+        for held in [a, b] {
+            h.exec("UPDATE webhook_deliveries SET claimed_at = now() WHERE store_id = $1 AND id = $2", Some(held)).await;
+        }
+        for _ in 0..10 {
+            let id = h.queued().await;
+            h.deliver(id).await;
+        }
+        assert_eq!(h.parked().await, 10);
+        let before = h.jobs_queued().await;
+        h.recover().await;
+        h.recover().await;
+        assert_eq!(h.jobs_queued().await, before);
+
+        // The workers died mid-send. The sweep wakes only as many as fit.
+        h.exec("UPDATE webhook_deliveries SET claimed_at = '2000-01-01 00:00:00' WHERE store_id = $1 AND claimed_at IS NOT NULL", None).await;
+        h.recover().await;
+        h.recover().await;
+        assert_eq!(h.jobs_queued().await, before + 2);
+        assert_eq!(h.parked().await, 8);
+
+        // Each finished delivery wakes the next.
+        h.run().await.unwrap();
+        assert_eq!(h.parked().await, 0);
+        assert_eq!(h.count("SELECT id FROM webhook_deliveries WHERE store_id = $1 AND status = 'succeeded'").await, 12);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_webhook_deliveries_share_one_wake_up() {
+        let h = hooks().await;
+        let tx = h.kernel.db.begin(&h.ctx).await.unwrap();
+        for _ in 0..600 {
+            tx.conn().execute_raw(stmt(&tx, "INSERT INTO webhook_deliveries (id, store_id, webhook_endpoint_id, event_name, payload, status, delivered_at, created_at, updated_at) \
+                SELECT $2, store_id, id, 'order.updated', '{}', 'succeeded', now(), now(), now() FROM webhook_endpoints WHERE store_id = $1", Some(Uuid::now_v7()))).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            ids.push(h.queued().await);
+        }
+        let before = h.jobs_queued().await;
+        for id in ids {
+            h.deliver(id).await;
+        }
+        h.recover().await;
+        assert_eq!(h.jobs_queued().await, before + 1);
+        assert_eq!(h.parked().await, 4);
+        h.exec("DELETE FROM webhook_deliveries WHERE store_id = $1 AND status = 'succeeded'", None).await;
+        h.run().await.unwrap();
+        assert_eq!(h.count("SELECT id FROM webhook_deliveries WHERE store_id = $1 AND status = 'succeeded'").await, 5);
+    }
+
+    #[tokio::test]
+    async fn repeated_recoveries_back_off() {
+        let h = hooks().await;
+        let id = h.queued().await;
+        let ago = |secs: i64| match h.kernel.db.pool().dialect() {
+            Dialect::Postgres => format!("now() - interval '{secs} seconds'"),
+            Dialect::Sqlite => format!("datetime('now', '-{secs} seconds')"),
+        };
+        let late = |secs| format!("UPDATE webhook_deliveries SET next_attempt_at = {} WHERE store_id = $1", ago(secs));
+        let before = h.schedule(id).await;
+        h.exec(&late(180), None).await;
+        h.recover().await;
+        assert_eq!(h.schedule(id).await, before + 1);
+        h.exec(&late(180), None).await;
+        h.recover().await;
+        assert_eq!(h.schedule(id).await, before + 1);
+        h.exec(&late(300), None).await;
+        h.recover().await;
+        assert_eq!(h.schedule(id).await, before + 2);
+
+        let mail = Uuid::now_v7();
+        h.exec("INSERT INTO email_deliveries (id, store_id, key, dedupe_key, locale, status, provider, attempts, retry, created_at, updated_at) \
+            VALUES ($2, $1, 'order.confirm', 'm', 'en', 'failed', 'p', 1, '{}', now(), now())", Some(mail)).await;
+        let mail_late = format!("UPDATE email_deliveries SET next_attempt_at = {} WHERE store_id = $1", ago(180));
+        h.exec(&mail_late, None).await;
+        h.recover().await;
+        h.exec(&mail_late, None).await;
+        h.recover().await;
+        assert_eq!(h.count("SELECT id FROM outbox_events WHERE store_id = $1 AND name = 'email.retry'").await, 1);
+    }
+
+    #[tokio::test]
+    async fn deliveries_failing_before_sending_end() {
+        let h = hooks().await;
+        h.kernel.ports.webhooks.use_secrets(&ecom_kernel::SecretBox::new(vec![[9; 32]]).unwrap());
+        let id = h.queued().await;
+        for _ in 0..5 {
+            h.deliver(id).await;
+        }
+        let d = h.deliveries().await;
+        assert_eq!((d[0].status.as_str(), d[0].attempts), ("failed", 5));
+        assert!(h.receiver.seen.lock().unwrap().is_empty());
+
+        let mail = Uuid::now_v7();
+        h.exec("INSERT INTO email_deliveries (id, store_id, key, dedupe_key, locale, status, provider, attempts, retry, next_attempt_at, created_at, updated_at) \
+            VALUES ($2, $1, 'order.confirm', 'm', 'en', 'failed', 'p', 1, '{}', now(), now(), now())", Some(mail)).await;
+        for _ in 0..7 {
+            h.kernel.ports.email.retry(&h.ctx, mail, None).await.unwrap();
+        }
+        assert_eq!(h.count("SELECT id FROM email_deliveries WHERE store_id = $1 AND status = 'failed' AND attempts = 8 AND next_attempt_at IS NULL").await, 1);
     }
 }

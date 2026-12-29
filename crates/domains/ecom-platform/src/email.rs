@@ -286,13 +286,58 @@ impl Email {
         let context = row.map(|r| sql::json(&r, "retry")).transpose()?;
         sql::commit(tx).await?;
         let Some(context) = context else { return Ok(()) };
-        let event = context["event_id"].as_str().and_then(|e| e.parse().ok()).ok_or_else(|| sql::internal("email retry has no event"))?;
-        let Some(req) = for_event(event, context["name"].as_str().unwrap_or_default(), &context["payload"])? else { return Ok(()) };
-        match self.deliver(tenant, req, Some((context, schedule))).await {
-            Ok(_) => Ok(()),
-            Err(err) if err.code == "email_failed" || err.code == "email_in_progress" || err.code == "invalid_template" => Ok(()),
+        let request = context["event_id"]
+            .as_str()
+            .and_then(|e| e.parse().ok())
+            .ok_or_else(|| sql::internal("email retry has no event"))
+            .and_then(|event| for_event(event, context["name"].as_str().unwrap_or_default(), &context["payload"]))
+            .and_then(|req| req.ok_or_else(|| sql::internal("email retry has no email")));
+        let outcome = match request {
+            Ok(req) => self.deliver(tenant, req, Some((context, schedule))).await.map(drop),
             Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == "email_failed" || err.code == "email_in_progress" || err.code == "invalid_template" => Ok(()),
+            Err(err) => self.count_failure(tenant, id, schedule, &err).await,
         }
+    }
+
+    /// Count an error that stopped a retry before it was sent, so it cannot repeat forever.
+    async fn count_failure(&self, tenant: &TenantContext, id: Uuid, schedule: Option<i32>, err: &WorkflowError) -> Res<()> {
+        let mut tx = sql::write(&self.db, tenant, TABLE).await?;
+        let Some(row) = one(
+            &tx,
+            "SELECT attempts, schedule, CASE WHEN status = 'sending' AND updated_at >= $3 THEN 1 ELSE 0 END AS held \
+             FROM email_deliveries WHERE store_id = $1 AND id = $2 AND next_attempt_at IS NOT NULL FOR UPDATE",
+            args![id, sql::unix_now() - LEASE_SECONDS],
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if schedule.is_some_and(|n| get::<i32>(&row, "schedule").ok() != Some(n)) {
+            return Ok(());
+        }
+        if get::<i32>(&row, "held")? == 1 {
+            retry::schedule(&mut tx, TABLE, RETRY, id, LEASE_SECONDS).await?;
+            return sql::commit(tx).await;
+        }
+        let attempt = get::<i32>(&row, "attempts")? + 1;
+        let last = attempt >= MAX_ATTEMPTS || retry::expired(&tx, TABLE, id).await?;
+        exec(
+            &tx,
+            "UPDATE email_deliveries SET status = 'failed', attempts = $3, error_message = $4, recoveries = 0, updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            args![id, attempt, sql::stored(&err.message, 1000)],
+        )
+        .await?;
+        if last {
+            exec(&tx, "UPDATE email_deliveries SET next_attempt_at = NULL, retry = NULL WHERE store_id = $1 AND id = $2", args![id]).await?;
+        } else {
+            retry::schedule(&mut tx, TABLE, RETRY, id, retry::backoff(attempt)).await?;
+        }
+        sql::commit(tx).await
     }
 
     async fn deliver(&self, tenant: &TenantContext, req: EmailRequest, managed: Option<(Value, Option<i32>)>) -> Res<EmailOutcome> {
@@ -389,7 +434,7 @@ impl Email {
                 if stale || schedule.is_none() || get::<i32>(&row, "due")? == 0 {
                     return Ok(EmailOutcome::AlreadySent);
                 }
-                if tried >= MAX_ATTEMPTS && current != "sent" && current != "skipped" {
+                if current != "sent" && current != "skipped" && (tried >= MAX_ATTEMPTS || retry::expired(&tx, TABLE, id).await?) {
                     let ended = exec(
                         &tx,
                         "UPDATE email_deliveries SET status = 'failed', next_attempt_at = NULL, retry = NULL, \
@@ -427,7 +472,7 @@ impl Email {
                         if skip.is_some() {
                             exec(&tx, "UPDATE email_deliveries SET next_attempt_at = NULL, retry = NULL WHERE store_id = $1 AND id = $2", args![id]).await?;
                         } else {
-                            exec(&tx, "UPDATE email_deliveries SET next_attempt_at = $3 WHERE store_id = $1 AND id = $2", args![id, sql::unix_now() + LEASE_SECONDS]).await?;
+                            exec(&tx, "UPDATE email_deliveries SET next_attempt_at = $3, recoveries = 0 WHERE store_id = $1 AND id = $2", args![id, sql::unix_now() + LEASE_SECONDS]).await?;
                         }
                     }
                     Claim::Mine(id, next)
@@ -530,17 +575,14 @@ impl Email {
 
 /// Requeue managed emails whose job was lost, and fail abandoned direct sends.
 pub(crate) async fn recover(db: &Db, tenant: &TenantContext, late: i64) -> Res<()> {
+    const OPEN: &str = "status IN ('sending', 'failed')";
     let mut tx = sql::write(db, tenant, TABLE).await?;
-    let rows = sql::all(
-        &tx,
-        "SELECT id FROM email_deliveries WHERE store_id = $1 AND status IN ('sending', 'failed') \
-         AND next_attempt_at < $2 ORDER BY id LIMIT 500 FOR UPDATE",
-        args![late],
-    )
-    .await?;
-    for row in rows {
+    for row in retry::overdue(&tx, TABLE, OPEN, "").await? {
         let id = sql::id(&tx, &row, "id")?;
-        retry::schedule(&mut tx, TABLE, RETRY, id, 0).await?;
+        one(&tx, "SELECT id FROM email_deliveries WHERE store_id = $1 AND id = $2 FOR UPDATE", args![id]).await?;
+        if retry::still_overdue(&tx, TABLE, OPEN, id).await? {
+            retry::requeue(&mut tx, TABLE, RETRY, id).await?;
+        }
     }
     exec(
         &tx,

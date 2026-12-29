@@ -596,7 +596,7 @@ pub async fn delete(tx: &mut Tx, id: Uuid) -> Res<()> {
     exec(tx, "UPDATE webhook_endpoints SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
     exec(
         tx,
-        "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, next_attempt_at = NULL, updated_at = now() \
+        "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, next_attempt_at = NULL, parked = 0, updated_at = now() \
          WHERE store_id = $1 AND webhook_endpoint_id = $2 AND status IN ('pending', 'retrying')",
         args![id],
     )
@@ -828,67 +828,60 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
         return Ok(());
     }
     let Some(target) = target.filter(|_| policy.enabled) else {
-        exec(&tx, "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, next_attempt_at = NULL, updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
+        // Nothing else will be sent to this endpoint, so its waiting deliveries end here too.
+        exec(
+            &tx,
+            "UPDATE webhook_deliveries SET status = 'canceled', claimed_at = NULL, next_attempt_at = NULL, parked = 0, updated_at = now() \
+             WHERE store_id = $1 AND webhook_endpoint_id = $2 AND (id = $3 OR parked = 1)",
+            args![endpoint, id],
+        )
+        .await?;
         return sql::commit(tx).await;
     };
     if get::<i32>(&state, "held")? == 1 {
         retry::schedule(&mut tx, DELIVERIES, DELIVER, id, lease).await?;
         return sql::commit(tx).await;
     }
-    if current.attempts >= MAX_ATTEMPTS {
-        // The last attempt's worker died before recording it.
+    if current.attempts >= MAX_ATTEMPTS || retry::expired(&tx, DELIVERIES, id).await? {
+        // The last attempt's worker died before recording it, or the delivery waited too long.
         exec(
             &tx,
             "UPDATE webhook_deliveries SET status = 'failed', error_type = COALESCE(error_type, 'timeout'), \
-             error_message = COALESCE(error_message, 'the last attempt did not finish'), claimed_at = NULL, \
-             next_attempt_at = NULL, updated_at = now() WHERE store_id = $1 AND id = $2",
+             error_message = COALESCE(error_message, 'the delivery did not finish'), claimed_at = NULL, \
+             next_attempt_at = NULL, parked = 0, updated_at = now() WHERE store_id = $1 AND id = $2",
             args![id],
         )
         .await?;
         tally(&mut tx, endpoint, &current.event_name, "failed").await?;
+        wake(&mut tx, endpoint, lease).await?;
         return sql::commit(tx).await;
     }
-    let flying = count(
-        &tx,
-        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 \
-         AND status IN ('pending', 'retrying') AND claimed_at >= $3",
-        args![endpoint, now - lease],
-    )
-    .await?;
-    if flying >= IN_FLIGHT {
-        retry::schedule(&mut tx, DELIVERIES, DELIVER, id, retry::backoff(2)).await?;
-        return sql::commit(tx).await;
-    }
-    let busy = count(
-        &tx,
-        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 AND delivered_at > $3",
-        args![endpoint, now - 60],
-    )
-    .await?;
-    if busy >= PER_MINUTE {
-        retry::schedule(&mut tx, DELIVERIES, DELIVER, id, retry::backoff(4)).await?;
+    if flying(&tx, endpoint, lease).await? >= IN_FLIGHT || limited(&tx, endpoint).await? {
+        park(&tx, id).await?;
+        wake(&mut tx, endpoint, lease).await?;
         return sql::commit(tx).await;
     }
     let url: String = get(&target, "url")?;
     let sealed: Vec<u8> = get(&target, "secret")?;
     let secret = runtime
         .secrets()
-        .ok_or_else(|| sql::internal("secret keys are not set"))?
-        .open(tenant.store_id(), TABLE, "secret", endpoint, &sealed)
-        .map_err(sql::internal)?;
+        .and_then(|keys| keys.open(tenant.store_id(), TABLE, "secret", endpoint, &sealed).ok());
     let attempt = current.attempts + 1;
     // A worker that dies here is replaced by the recovery sweep once the lease runs out.
     exec(
         &tx,
-        "UPDATE webhook_deliveries SET attempts = $3, claimed_at = now(), next_attempt_at = $4, updated_at = now() \
-         WHERE store_id = $1 AND id = $2",
+        "UPDATE webhook_deliveries SET attempts = $3, claimed_at = now(), next_attempt_at = $4, parked = 0, \
+         recoveries = 0, updated_at = now() WHERE store_id = $1 AND id = $2",
         args![id, attempt, now + lease],
     )
     .await?;
     sql::commit(tx).await?;
 
     let started = Instant::now();
-    let result = post(&policy, &url, &secret, &current.event_name, &current.payload).await;
+    let result = match secret {
+        Some(secret) => post(&policy, &url, &secret, &current.event_name, &current.payload).await,
+        None => Attempt::failed("connection_error", "the webhook secret could not be opened"),
+    };
     let duration = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
 
     let mut tx = sql::write(db, tenant, TABLE).await?;
@@ -918,7 +911,93 @@ pub async fn deliver(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext, 
         retry::schedule(&mut tx, DELIVERIES, DELIVER, id, retry::backoff(attempt)).await?;
     }
     tally(&mut tx, endpoint, &current.event_name, status).await?;
+    wake(&mut tx, endpoint, lease).await?;
     sql::commit(tx).await
+}
+
+async fn flying(tx: &Tx, endpoint: Uuid, lease: i64) -> Res<i64> {
+    count(
+        tx,
+        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 \
+         AND status IN ('pending', 'retrying') AND claimed_at >= $3",
+        args![endpoint, sql::unix_now() - lease],
+    )
+    .await
+}
+
+async fn limited(tx: &Tx, endpoint: Uuid) -> Res<bool> {
+    let busy = count(
+        tx,
+        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 AND delivered_at > $3",
+        args![endpoint, sql::unix_now() - 60],
+    )
+    .await?;
+    Ok(busy >= PER_MINUTE)
+}
+
+/// Hold a delivery without a job until its endpoint has room.
+async fn park(tx: &Tx, id: Uuid) -> Res<()> {
+    exec(
+        tx,
+        "UPDATE webhook_deliveries SET parked = 1, schedule = schedule + 1, next_attempt_at = NULL, claimed_at = NULL, \
+         updated_at = now() WHERE store_id = $1 AND id = $2",
+        args![id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Schedule the oldest parked deliveries of a locked endpoint into its free slots.
+/// `parked = 2` marks a woken delivery that has not been claimed yet.
+async fn wake(tx: &mut Tx, endpoint: Uuid, lease: i64) -> Res<()> {
+    let waiting = all(
+        tx,
+        "SELECT id FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 AND parked = 1 \
+         AND status IN ('pending', 'retrying') ORDER BY id LIMIT 2",
+        args![endpoint],
+    )
+    .await?
+    .iter()
+    .map(|r| sql::id(tx, r, "id"))
+    .collect::<Res<Vec<_>>>()?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let woken = count(
+        tx,
+        "SELECT count(*) AS n FROM webhook_deliveries WHERE store_id = $1 AND webhook_endpoint_id = $2 \
+         AND status IN ('pending', 'retrying') AND parked = 2",
+        args![endpoint],
+    )
+    .await?;
+    let busy = flying(tx, endpoint, lease).await? + woken;
+    let (slots, delay) = if limited(tx, endpoint).await? {
+        // One delayed delivery restarts the endpoint once the rate window frees.
+        (i64::from(busy == 0), 60)
+    } else {
+        (IN_FLIGHT - busy, 0)
+    };
+    for id in waiting.into_iter().take(slots.max(0) as usize) {
+        exec(tx, "UPDATE webhook_deliveries SET parked = 2 WHERE store_id = $1 AND id = $2", args![id]).await?;
+        retry::schedule(tx, DELIVERIES, DELIVER, id, delay).await?;
+    }
+    Ok(())
+}
+
+/// Wake parked deliveries of endpoints that have room, in case their waker was lost.
+pub(crate) async fn wake_parked(db: &Db, runtime: &WebhookRuntime, tenant: &TenantContext) -> Res<()> {
+    let lease = runtime.policy().timeout.as_secs() as i64 + 30;
+    let tx = db.begin_read(tenant).await.map_err(sql::internal)?;
+    let rows = all(&tx, "SELECT DISTINCT webhook_endpoint_id FROM webhook_deliveries WHERE store_id = $1 AND parked = 1", vec![]).await?;
+    let endpoints = rows.iter().map(|r| sql::id(&tx, r, "webhook_endpoint_id")).collect::<Res<Vec<_>>>()?;
+    sql::commit(tx).await?;
+    for endpoint in endpoints {
+        let mut tx = sql::write(db, tenant, TABLE).await?;
+        one(&tx, "SELECT id FROM webhook_endpoints WHERE store_id = $1 AND id = $2 FOR UPDATE", args![endpoint]).await?;
+        wake(&mut tx, endpoint, lease).await?;
+        sql::commit(tx).await?;
+    }
+    Ok(())
 }
 
 /// Count a finished delivery toward disabling its endpoint.
