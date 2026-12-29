@@ -31,8 +31,25 @@ impl PluginHost for ClaimProbe {
     }
 }
 
-#[tokio::test]
-async fn claim_is_committed_before_provider_invoke() {
+struct DeclineProbe;
+
+#[async_trait::async_trait]
+impl PluginHost for DeclineProbe {
+    fn snapshot(&self) -> PluginSnapshot {
+        PluginSnapshot::default()
+    }
+
+    async fn invoke_payment_provider(
+        &self,
+        _provider: &str,
+        _operation: &str,
+        _input: &str,
+    ) -> Result<String, ecom_kernel::PluginInvokeError> {
+        Ok(r#"{"outcome":"failed"}"#.into())
+    }
+}
+
+async fn cart_payment(email: &str) -> (TestDb, Db, TenantContext, Uuid) {
     let test_db = TestDb::new().await;
     let db = Db::new(test_db.db().clone());
     let keys = ecom_identity::AuthKeys::generate().expect("keys");
@@ -44,7 +61,7 @@ async fn claim_is_committed_before_provider_invoke() {
         &keys,
         ecom_identity::SetupInput {
             setup_token: token,
-            email: "claim@example.com".into(),
+            email: email.into(),
             password: "correct-horse".into(),
             first_name: "Claim".into(),
             last_name: "First".into(),
@@ -60,7 +77,38 @@ async fn claim_is_committed_before_provider_invoke() {
     let cart_id = Uuid::now_v7();
     insert_cart_payment(&mut tx, cart_id, method).await;
     tx.commit().await.expect("commit");
+    (test_db, db, ctx, cart_id)
+}
 
+#[tokio::test]
+async fn declined_payment_stays_failed() {
+    let (_test_db, db, ctx, cart_id) = cart_payment("decline@example.com").await;
+    let payments = Payments::new(db.clone(), Arc::new(Plugins::new(Arc::new(DeclineProbe))));
+    let mut pay_tx = db.begin(&ctx).await.expect("begin");
+    let err = ecom_kernel::ports::PaymentPort::process(&payments, &mut pay_tx, cart_id)
+        .await
+        .expect_err("decline");
+    let _ = pay_tx.rollback().await;
+    assert_eq!(err.code, "payment_failed");
+
+    // A later process of the declined payment does not charge again.
+    let probe = Arc::new(ClaimProbe {
+        saw_processing: std::sync::Mutex::new(false),
+    });
+    let payments = Payments::new(db.clone(), Arc::new(Plugins::new(probe.clone())));
+    ecom_payments::CLAIM_COMMITTED_BEFORE_INVOKE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut pay_tx = db.begin(&ctx).await.expect("begin");
+    let err = ecom_kernel::ports::PaymentPort::process(&payments, &mut pay_tx, cart_id)
+        .await
+        .expect_err("still declined");
+    let _ = pay_tx.rollback().await;
+    assert_eq!(err.code, "payment_failed");
+    assert!(!*probe.saw_processing.lock().expect("lock"));
+}
+
+#[tokio::test]
+async fn claim_is_committed_before_provider_invoke() {
+    let (_test_db, db, ctx, cart_id) = cart_payment("claim@example.com").await;
     ecom_payments::CLAIM_COMMITTED_BEFORE_INVOKE.store(false, std::sync::atomic::Ordering::SeqCst);
     let probe = Arc::new(ClaimProbe {
         saw_processing: std::sync::Mutex::new(false),

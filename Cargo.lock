@@ -1481,6 +1481,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
  "axum",
+ "ecom-app",
  "ecom-catalog",
  "ecom-checkout",
  "ecom-customers",
@@ -1563,6 +1564,7 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "uuid",
 ]
 

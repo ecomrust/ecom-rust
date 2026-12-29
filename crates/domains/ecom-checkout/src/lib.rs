@@ -4,6 +4,7 @@ mod sql;
 mod token;
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{PurchaseView, Requirement, StockLine, WorkflowError};
@@ -1215,6 +1216,22 @@ pub async fn complete(
         }
     }
     if !body.requirements.is_empty() {
+        // An overlapping complete may have finished this cart since the first replay check.
+        match replay_complete(&tx, ports, cart_id).await {
+            Ok(Replay::None) => {}
+            Ok(Replay::Placed(placed)) => {
+                let _ = tx.rollback().await;
+                return Ok(placed);
+            }
+            Ok(Replay::Resume(order_id)) => {
+                let _ = tx.rollback().await;
+                return finish_order(db, ports, ctx, cart_id, order_id).await;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
         let _ = tx.rollback().await;
         return Err(WorkflowError::new(
             "checkout_incomplete",
@@ -1260,18 +1277,23 @@ pub async fn complete(
 
     // Payment stays outside the prepare transaction. Process commits the claim on this handle
     // before the provider call, then reopens it to record the outcome.
-    let mut pay_tx = db
-        .begin(ctx)
-        .await
-        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-    let outcome = match ports.payment.process(&mut pay_tx, draft.order_id).await {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            let _ = pay_tx.rollback().await;
-            return Err(err);
+    let mut backoff = Duration::from_millis(50);
+    let outcome = loop {
+        let mut pay_tx = db
+            .begin(ctx)
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let result = ports.payment.process(&mut pay_tx, draft.order_id).await;
+        let _ = pay_tx.rollback().await;
+        let outcome = result?;
+        if outcome.status != "processing" || outcome.outcome_unknown {
+            break outcome;
         }
+        // Another complete holds this claim. Wait with no transaction or pooled connection,
+        // until it settles or payments turns an abandoned claim into an unknown outcome.
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(1));
     };
-    let _ = pay_tx.rollback().await;
     if outcome.outcome_unknown {
         return Err(WorkflowError::new(
             "provider_outcome_unknown",
@@ -1340,7 +1362,37 @@ async fn replay_complete(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<Replay
     if status == "draft" && payment_succeeded(tx, found.order_id).await? {
         return Ok(Replay::Resume(found.order_id));
     }
+    if status == "draft"
+        && !has_checkout_payment(tx, cart_id).await?
+        && payment_failed(tx, found.order_id).await?
+    {
+        return Err(WorkflowError::new("payment_failed", "payment failed"));
+    }
     Ok(Replay::None)
+}
+
+async fn payment_failed(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'failed' LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status = 'failed' LIMIT 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
 }
 
 async fn order_status(tx: &Tx, order_id: Uuid) -> Result<String, WorkflowError> {

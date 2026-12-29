@@ -5,7 +5,7 @@ mod sql;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Set after the claim commit and before the provider call. Tests read this during invoke.
 pub static CLAIM_COMMITTED_BEFORE_INVOKE: AtomicBool = AtomicBool::new(false);
@@ -520,72 +520,99 @@ async fn reopen_tenant(tx: &Tx) -> Result<(), WorkflowError> {
     Ok(())
 }
 
+/// A claim still processing after ten minutes was likely abandoned by a crash.
+/// The provider may have charged, so the outcome is unknown.
+async fn expire_claim(tx: &Tx, payment_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE payments SET outcome_unknown = TRUE, updated_at = now() \
+             WHERE store_id = $1::uuid AND id = $2::uuid AND status = 'processing' AND NOT outcome_unknown \
+             AND COALESCE(operation_started_at, updated_at) <= now() - interval '10 minutes'"
+        }
+        Dialect::Sqlite => {
+            "UPDATE payments SET outcome_unknown = 1, updated_at = datetime('now') \
+             WHERE store_id = ? AND id = ? AND status = 'processing' AND outcome_unknown = 0 \
+             AND COALESCE(operation_started_at, updated_at) <= datetime('now', '-10 minutes')"
+        }
+    };
+    let expired = tx
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), payment_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    if expired.rows_affected() == 0 {
+        return Ok(false);
+    }
+    // The caller rolls back its handle, so the expired claim commits here.
+    commit_conn(tx).await?;
+    Ok(true)
+}
+
 impl Payments {
     async fn process_owner(
         &self,
         tx: &mut Tx,
         owner: Uuid,
     ) -> Result<PaymentOutcome, WorkflowError> {
-        for _ in 0..50 {
-            let payments = load_owner_payments(tx, owner).await?;
-            let (lines, qty, cart_id) = line_stats(tx, owner).await?;
-            if payments.is_empty() {
-                return Err(WorkflowError::new("no_payment_found", "no payment found"));
+        let payments = load_owner_payments(tx, owner).await?;
+        let (lines, qty, cart_id) = line_stats(tx, owner).await?;
+        if payments.is_empty() {
+            return Err(WorkflowError::new("no_payment_found", "no payment found"));
+        }
+        let mut pending = false;
+        let mut committed = false;
+        for payment in payments {
+            if committed && (payment.status == "processing" || payment.status == "checkout") {
+                reopen_tenant(tx).await?;
+                committed = false;
             }
-            let mut pending = false;
-            let mut waiting = false;
-            for payment in payments {
-                if payment.status == "pending" {
-                    pending = true;
-                    continue;
-                }
-                if payment.status == "completed" {
-                    continue;
-                }
-                if payment.status == "processing" {
-                    if payment.outcome_unknown {
-                        return Ok(PaymentOutcome {
-                            status: "processing".into(),
-                            outcome_unknown: true,
-                        });
-                    }
-                    waiting = true;
-                    break;
-                }
-                if payment.status != "checkout" && payment.status != "failed" {
-                    continue;
-                }
-                let outcome = self.process_one(tx, &payment, lines, qty, cart_id).await?;
-                if outcome.outcome_unknown {
-                    return Ok(outcome);
-                }
-                if outcome.status == "processing" {
-                    waiting = true;
-                    break;
-                }
-                if outcome.status == "failed" {
-                    return Err(WorkflowError::new("payment_failed", "payment failed"));
-                }
-                if outcome.status == "pending" {
-                    pending = true;
-                }
-            }
-            if waiting {
-                // shortcut: blocking sleep, payments lib has no tokio dependency
-                std::thread::sleep(Duration::from_millis(100));
+            if payment.status == "pending" {
+                pending = true;
                 continue;
             }
-            return Ok(PaymentOutcome {
-                status: if pending {
-                    "pending".into()
-                } else {
-                    "completed".into()
-                },
-                outcome_unknown: false,
-            });
+            if payment.status == "completed" {
+                continue;
+            }
+            if payment.status == "processing" {
+                // The caller waits outside any transaction for a claim that is still running.
+                let outcome_unknown =
+                    payment.outcome_unknown || expire_claim(tx, payment.id).await?;
+                return Ok(PaymentOutcome {
+                    status: "processing".into(),
+                    outcome_unknown,
+                });
+            }
+            if payment.status == "failed" {
+                return Err(WorkflowError::new("payment_failed", "payment failed"));
+            }
+            if payment.status != "checkout" {
+                continue;
+            }
+            let outcome = self.process_one(tx, &payment, lines, qty, cart_id).await?;
+            if outcome.outcome_unknown || outcome.status == "processing" {
+                return Ok(outcome);
+            }
+            if outcome.status == "failed" {
+                return Err(WorkflowError::new("payment_failed", "payment failed"));
+            }
+            if outcome.status == "pending" {
+                pending = true;
+            }
+            committed = true;
         }
         Ok(PaymentOutcome {
-            status: "processing".into(),
+            status: if pending {
+                "pending".into()
+            } else {
+                "completed".into()
+            },
             outcome_unknown: false,
         })
     }
@@ -610,13 +637,13 @@ impl Payments {
                 "UPDATE payments SET status = 'processing', operation = $1, operation_id = $2::uuid, \
                  operation_started_at = now(), operation_sent_at = now(), previous_status = status, \
                  attempt = attempt + 1, outcome_unknown = FALSE, updated_at = now() \
-                 WHERE store_id = $3::uuid AND id = $4::uuid AND status IN ('checkout', 'failed')"
+                 WHERE store_id = $3::uuid AND id = $4::uuid AND status = 'checkout'"
             }
             Dialect::Sqlite => {
                 "UPDATE payments SET status = 'processing', operation = ?, operation_id = ?, \
                  operation_started_at = datetime('now'), operation_sent_at = datetime('now'), previous_status = status, \
                  attempt = attempt + 1, outcome_unknown = 0, updated_at = datetime('now') \
-                 WHERE store_id = ? AND id = ? AND status IN ('checkout', 'failed')"
+                 WHERE store_id = ? AND id = ? AND status = 'checkout'"
             }
         };
         let claimed = tx

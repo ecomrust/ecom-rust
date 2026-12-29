@@ -1,6 +1,9 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use ecom_api::{build_router, AppState};
 use ecom_identity::{consume_setup, issue_setup_token, AuthKeys, SetupInput};
-use ecom_kernel::{Db, TenantContext};
+use ecom_kernel::{Db, Kernel, TenantContext};
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
 use sea_orm::{ConnectionTrait, Statement};
@@ -37,7 +40,16 @@ async fn shop(email: &str, store: &str) -> Shop {
     .await
     .expect("setup");
     let files = std::env::temp_dir().join(format!("ecom-complete-{}", setup.store_id));
-    let app = build_router(AppState::commerce_payments(db.clone(), keys, files).await);
+    let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
+    host.install("bundled:ecom.payments")
+        .await
+        .expect("install payments");
+    host.reload_installed().await.expect("reload payments");
+    let plugins = Arc::new(host.plugins());
+    let mut ports = ecom_app::commerce_ports(db.clone(), plugins.clone());
+    ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files));
+    let kernel = Kernel::with_ports(db.clone(), plugins, ports);
+    let app = build_router(AppState::new(db.clone(), keys, kernel));
     Shop {
         _db: test_db,
         kernel_db: db,
@@ -735,32 +747,179 @@ async fn retry_complete_after_payment_moves_onto_the_draft() {
     assert_eq!(allocated_count(&shop, variant).await, 1);
 }
 
-#[tokio::test]
+type Complete = tokio::task::JoinHandle<(u16, serde_json::Value)>;
+
+fn spawn_complete(shop: &Shop, cart_id: &str, token: &str) -> Complete {
+    let app = shop.app.clone();
+    let path = format!("/api/v1/store/carts/{cart_id}/complete");
+    let headers = guest(shop, token);
+    tokio::spawn(async move {
+        call(app, "POST", &path, &headers, Some(serde_json::json!({}))).await
+    })
+}
+
+fn sql_for(tx: &ecom_kernel::Tx, postgres: &str, sqlite: &str) -> Statement {
+    match tx.dialect() {
+        ecom_db::Dialect::Postgres => Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            postgres,
+            [tx.store_id().to_string().into()],
+        ),
+        ecom_db::Dialect::Sqlite => Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            sqlite,
+            [tx.store_id().as_bytes().to_vec().into()],
+        ),
+    }
+}
+
+async fn update_payments(shop: &Shop, postgres: &str, sqlite: &str) -> u64 {
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let tx = shop.kernel_db.begin(&ctx).await.expect("begin");
+    let result = tx
+        .conn()
+        .execute_raw(sql_for(&tx, postgres, sqlite))
+        .await
+        .expect("update payments");
+    tx.commit().await.expect("commit");
+    result.rows_affected()
+}
+
+async fn hold_claim(shop: &Shop) {
+    let held = update_payments(
+        shop,
+        "UPDATE payments SET status = 'processing', operation = 'authorize', operation_id = id, \
+         operation_started_at = now(), operation_sent_at = now(), previous_status = status, attempt = attempt + 1 \
+         WHERE store_id = $1::uuid AND status = 'checkout'",
+        "UPDATE payments SET status = 'processing', operation = 'authorize', operation_id = id, \
+         operation_started_at = datetime('now'), operation_sent_at = datetime('now'), previous_status = status, \
+         attempt = attempt + 1 WHERE store_id = ? AND status = 'checkout'",
+    )
+    .await;
+    assert_eq!(held, 1);
+}
+
+/// Waits until a complete has moved the held claim onto its draft order.
+async fn await_draft(shop: &Shop, waiters: &[Complete]) {
+    let ctx = TenantContext::new(shop.store_id, "test");
+    for _ in 0..600 {
+        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+        let tx = shop.kernel_db.begin_read(&ctx).await.expect("read");
+        let row = tx
+            .conn()
+            .query_one_raw(sql_for(
+                &tx,
+                "SELECT id FROM payments WHERE store_id = $1::uuid AND status = 'processing' AND order_id IS NOT NULL",
+                "SELECT id FROM payments WHERE store_id = ? AND status = 'processing' AND order_id IS NOT NULL",
+            ))
+            .await
+            .expect("draft payment");
+        tx.commit().await.expect("commit");
+        if row.is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("complete never prepared a draft order");
+}
+
+// The provider compiles synchronously, so concurrent completes need their own threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_complete_of_the_same_cart_allocates_once() {
     let shop = shop("overlap@example.com", "Overlap Shop").await;
     let variant = live_variant(&shop, "Overlap Tote", 5).await;
     let (cart_id, token) = fill_cart(&shop, variant, 1).await;
     pay(&shop, &cart_id, &token, false).await;
-    let path = format!("/api/v1/store/carts/{cart_id}/complete");
-    let headers = guest(&shop, &token);
-    let (left, right) = tokio::join!(
-        call(
-            shop.app.clone(),
-            "POST",
-            &path,
-            &headers,
-            Some(serde_json::json!({})),
-        ),
-        call(
-            shop.app.clone(),
-            "POST",
-            &path,
-            &headers,
-            Some(serde_json::json!({})),
-        ),
-    );
+    let left = spawn_complete(&shop, &cart_id, &token);
+    let right = spawn_complete(&shop, &cart_id, &token);
+    let (left, right) = (left.await.unwrap(), right.await.unwrap());
     assert_eq!(left.0, 200, "left {left:?}");
     assert_eq!(right.0, 200, "right {right:?}");
     assert_eq!(left.1["order"]["id"], right.1["order"]["id"]);
     assert_eq!(allocated_count(&shop, variant).await, 1);
+
+    // Hold a claim in flight so every complete of this cart has to wait for it.
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    hold_claim(&shop).await;
+    let waiters: Vec<Complete> = (0..3)
+        .map(|_| spawn_complete(&shop, &cart_id, &token))
+        .collect();
+    await_draft(&shop, &waiters).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut waiting = Vec::new();
+    for waiter in waiters {
+        if waiter.is_finished() {
+            panic!(
+                "complete returned while the claim was in flight: {:?}",
+                waiter.await
+            );
+        }
+        waiting.push(waiter);
+    }
+    let waiters = waiting;
+    // Writing the held row proves the waiters keep no lock on it.
+    let settled = update_payments(
+        &shop,
+        "UPDATE payments SET status = 'pending' WHERE store_id = $1::uuid AND status = 'processing'",
+        "UPDATE payments SET status = 'pending' WHERE store_id = ? AND status = 'processing'",
+    )
+    .await;
+    assert_eq!(settled, 1);
+    let mut order_ids = Vec::new();
+    for waiter in waiters {
+        let done = waiter.await.unwrap();
+        assert_eq!(done.0, 200, "waiter {done:?}");
+        assert_eq!(done.1["order"]["status"], "placed");
+        order_ids.push(done.1["order"]["id"].as_str().unwrap().to_string());
+    }
+    assert!(
+        order_ids.iter().all(|id| id == &order_ids[0]),
+        "{order_ids:?}"
+    );
+    assert_eq!(allocated_count(&shop, variant).await, 2);
+
+    // A claim that the provider declines fails the waiting complete too.
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    hold_claim(&shop).await;
+    let waiter = spawn_complete(&shop, &cart_id, &token);
+    await_draft(&shop, std::slice::from_ref(&waiter)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiter.is_finished());
+    update_payments(
+        &shop,
+        "UPDATE payments SET status = 'failed' WHERE store_id = $1::uuid AND status = 'processing'",
+        "UPDATE payments SET status = 'failed' WHERE store_id = ? AND status = 'processing'",
+    )
+    .await;
+    let declined = waiter.await.unwrap();
+    assert_eq!(declined.0, 422, "declined {declined:?}");
+    assert_eq!(declined.1["error"]["code"], "payment_failed");
+
+    // A claim abandoned past its lease becomes an unknown outcome.
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    hold_claim(&shop).await;
+    update_payments(
+        &shop,
+        "UPDATE payments SET operation_started_at = now() - interval '11 minutes', \
+         operation_sent_at = now() - interval '11 minutes' WHERE store_id = $1::uuid AND status = 'processing'",
+        "UPDATE payments SET operation_started_at = datetime('now', '-11 minutes'), \
+         operation_sent_at = datetime('now', '-11 minutes') WHERE store_id = ? AND status = 'processing'",
+    )
+    .await;
+    let abandoned = spawn_complete(&shop, &cart_id, &token).await.unwrap();
+    assert_eq!(abandoned.0, 409, "abandoned {abandoned:?}");
+    assert_eq!(abandoned.1["error"]["code"], "provider_outcome_unknown");
+    let unknown = update_payments(
+        &shop,
+        "UPDATE payments SET updated_at = updated_at WHERE store_id = $1::uuid \
+         AND status = 'processing' AND outcome_unknown",
+        "UPDATE payments SET updated_at = updated_at WHERE store_id = ? \
+         AND status = 'processing' AND outcome_unknown = 1",
+    )
+    .await;
+    assert_eq!(unknown, 1);
+    assert_eq!(allocated_count(&shop, variant).await, 2);
 }
