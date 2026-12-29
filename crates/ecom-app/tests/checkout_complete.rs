@@ -2694,7 +2694,7 @@ async fn orders_show_lines_totals_and_payments() {
     assert!(detail.get("payments").is_none());
     let (_, payments) = as_admin(&shop, "GET", &format!("{path}/payments"), None).await;
     let mut staff_view = payments["data"][0].clone();
-    for key in ["can_capture", "can_void", "refundable_amount"] {
+    for key in ["can_capture", "can_void", "refundable_amount", "needs_review"] {
         assert!(staff_view.as_object_mut().unwrap().remove(key).is_some(), "{key}");
     }
     assert_eq!(staff_view, order["payments"][0]);

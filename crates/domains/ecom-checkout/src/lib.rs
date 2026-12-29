@@ -1476,7 +1476,35 @@ impl CartPort for Checkout {
         ctx: &TenantContext,
         id: Uuid,
     ) -> Result<(), WorkflowError> {
-        complete_as(db, ports, ctx, id, None, None).await.map(|_| ())
+        complete_as(db, ports, ctx, id, None, None, None).await.map(|_| ())
+    }
+
+    async fn complete_with_payment(
+        &self,
+        db: &Db,
+        ports: &Ports,
+        ctx: &TenantContext,
+        id: Uuid,
+        payment: Uuid,
+    ) -> Result<(), WorkflowError> {
+        complete_as(db, ports, ctx, id, None, None, Some(payment)).await.map(|_| ())
+    }
+
+    async fn checkout_blockers(&self, tx: &Tx, ports: &Ports, id: Uuid) -> Result<Vec<Requirement>, WorkflowError> {
+        let body = load_body(tx, ports, id, true).await?;
+        // A paid cart keeps the delivery it was priced with when its quote went stale.
+        let requoted = body.requirements.iter().any(|r| r.code == "delivery_unavailable")
+            && delivery::delivery_stale(tx, ports, id).await?;
+        let mut out: Vec<Requirement> = body
+            .requirements
+            .into_iter()
+            .filter(|r| r.code != "payment_required" && !(requoted && r.code == "delivery_unavailable"))
+            .map(|r| Requirement { code: r.code })
+            .collect();
+        if requoted && body.delivery_method_id.is_none() {
+            out.push(Requirement { code: "delivery_method_required".into() });
+        }
+        Ok(out)
     }
 }
 
@@ -1499,7 +1527,23 @@ pub async fn complete(
     customer_id: Option<Uuid>,
     expected_total: Option<&str>,
 ) -> Result<CompletedOrder, WorkflowError> {
-    complete_as(db, ports, ctx, cart_id, Some((token, customer_id)), expected_total).await
+    complete_as(db, ports, ctx, cart_id, Some((token, customer_id)), expected_total, None).await
+}
+
+/// Require that `payment` still holds money for this cart or its order.
+async fn holds_payment(tx: &Tx, cart_id: Uuid, payment: Uuid) -> Result<(), WorkflowError> {
+    let held = sql::query(
+        tx,
+        "SELECT p.id FROM payments p WHERE p.store_id = $1 AND p.id = $3 AND p.status IN ('pending', 'completed') \
+         AND p.unapplied_at IS NULL AND (p.cart_id = $2 OR p.order_id IN \
+         (SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2))",
+        vec![cart_id.into(), payment.into()],
+    );
+    if exists(tx, held).await? {
+        Ok(())
+    } else {
+        Err(WorkflowError::new("payment_superseded", "the payment no longer pays this cart"))
+    }
 }
 
 /// The shopper's cart token and customer. `None` is a trusted caller such as a payment webhook.
@@ -1522,6 +1566,7 @@ async fn complete_as(
     cart_id: Uuid,
     shopper: Shopper<'_>,
     expected_total: Option<&str>,
+    payment: Option<Uuid>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let changed = || WorkflowError::new("cart_changed", "cart delivery keeps changing");
     let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
@@ -1554,16 +1599,7 @@ async fn complete_as(
     }
     let mut seen = Some(seen);
     for _ in 0..4 {
-        let attempt = complete_once(
-            db,
-            ports,
-            ctx,
-            cart_id,
-            shopper,
-            expected_total,
-            seen.take(),
-        )
-        .await;
+        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected_total, payment, seen.take()).await;
         match attempt {
             Err(err) if err.code == delivery::STALE => {
                 match refresh_delivery(db, ports, ctx, cart_id).await {
@@ -1584,6 +1620,7 @@ async fn complete_once(
     cart_id: Uuid,
     shopper: Shopper<'_>,
     expected_total: Option<&str>,
+    payment: Option<Uuid>,
     seen: Option<Option<PaymentAttempt>>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let tx = db
@@ -1598,6 +1635,12 @@ async fn complete_once(
         Some(seen) => seen,
         None => cart_payment(&tx, cart_id).await?,
     };
+    let mut tx = tx;
+    if let Some(payment) = payment {
+        // Decide under the cart lock whether this payment still pays the cart.
+        lock_cart(&mut tx, cart_id).await?;
+        holds_payment(&tx, cart_id, payment).await?;
+    }
     match replay_complete(&tx, ports, cart_id).await {
         Ok(Replay::Placed(placed)) => {
             tx.commit()
@@ -1672,6 +1715,9 @@ async fn complete_once(
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     lock_cart(&mut tx, cart_id).await?;
     authorize_shopper(&tx, cart_id, shopper).await?;
+    if let Some(payment) = payment {
+        holds_payment(&tx, cart_id, payment).await?;
+    }
     match replay_complete(&tx, ports, cart_id).await? {
         Replay::Placed(placed) => {
             tx.commit()

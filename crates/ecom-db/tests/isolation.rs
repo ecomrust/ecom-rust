@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 63] = [
+const TENANT_TABLES: [&str; 69] = [
     "channels",
     "markets",
     "outbox_events",
@@ -63,6 +63,12 @@ const TENANT_TABLES: [&str; 63] = [
     "payments",
     "payment_captures",
     "refunds",
+    "payment_sessions",
+    "allowed_origins",
+    "store_plugins",
+    "store_plugin_secrets",
+    "plugin_webhook_endpoints",
+    "plugin_inbound_webhooks",
     "customer_credentials",
     "customer_sessions",
     "number_sequences",
@@ -449,6 +455,30 @@ async fn seed_commerce_rows(
              VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, 5.0000, 'USD', now(), now())"
         ),
         format!(
+            "INSERT INTO payment_sessions (id, store_id, cart_id, payment_method_id, amount, currency, capture_immediately, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{payment_method_id}'::uuid, 10.0000, 'USD', true, now(), now())"
+        ),
+        format!(
+            "INSERT INTO allowed_origins (id, store_id, origin, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, 'https://shop.example', now(), now())"
+        ),
+        format!(
+            "INSERT INTO store_plugins (id, store_id, plugin_id, config_version, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '1.0.0', now(), now())"
+        ),
+        format!(
+            "INSERT INTO store_plugin_secrets (id, store_id, store_plugin_id, key, ciphertext, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 'secret_key', decode('aa', 'hex'), now(), now())"
+        ),
+        format!(
+            "INSERT INTO plugin_webhook_endpoints (id, store_id, store_plugin_id, webhook, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 'payments', now(), now())"
+        ),
+        format!(
+            "INSERT INTO plugin_inbound_webhooks (id, store_id, store_plugin_id, webhook, external_event_id, outcome, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 'payments',  'evt_1', '{{}}', now(), now())"
+        ),
+        format!(
             "INSERT INTO customer_credentials (id, store_id, customer_id, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, now(), now())",
             Uuid::now_v7()
@@ -573,7 +603,7 @@ async fn cross_store_raw_sql_returns_zero() {
 async fn force_rls_on_products_and_payments() {
     require_postgres_isolation();
     let db = TestDb::new().await;
-    for table in ["products", "payments", "payment_captures", "refunds"] {
+    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks"] {
         let row = db
             .db()
             .conn()
@@ -656,7 +686,7 @@ async fn orders_and_payments_stay_in_store() {
     .await
     .expect("set store A");
 
-    for table in ["orders", "payments", "payment_captures", "refunds"] {
+    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks"] {
         let foreign = count_sql(
             &txn,
             &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),
