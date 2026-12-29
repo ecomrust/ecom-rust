@@ -320,7 +320,9 @@ async fn unknown_payment_stays_processing() {
         ecom_db::Dialect::Postgres => {
             "SELECT status, outcome_unknown FROM payments WHERE store_id = $1::uuid"
         }
-        ecom_db::Dialect::Sqlite => "SELECT status, outcome_unknown FROM payments WHERE store_id = ?",
+        ecom_db::Dialect::Sqlite => {
+            "SELECT status, outcome_unknown FROM payments WHERE store_id = ?"
+        }
     };
     let row = tx
         .conn()
@@ -389,7 +391,11 @@ async fn multi_line_complete_records_wasm_timing() {
                 },
                 match tx.dialect() {
                     ecom_db::Dialect::Postgres => order_id.to_string().into(),
-                    ecom_db::Dialect::Sqlite => Uuid::parse_str(order_id).unwrap().as_bytes().to_vec().into(),
+                    ecom_db::Dialect::Sqlite => Uuid::parse_str(order_id)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec()
+                        .into(),
                 },
             ],
         ))
@@ -561,10 +567,25 @@ async fn concurrent_complete_of_the_last_unit_refuses_oversell() {
     let path_a = format!("/api/v1/store/carts/{cart_a}/complete");
     let path_b = format!("/api/v1/store/carts/{cart_b}/complete");
     let (left, right) = tokio::join!(
-        call(app_a, "POST", &path_a, &headers_a, Some(serde_json::json!({}))),
-        call(app_b, "POST", &path_b, &headers_b, Some(serde_json::json!({}))),
+        call(
+            app_a,
+            "POST",
+            &path_a,
+            &headers_a,
+            Some(serde_json::json!({}))
+        ),
+        call(
+            app_b,
+            "POST",
+            &path_b,
+            &headers_b,
+            Some(serde_json::json!({}))
+        ),
     );
-    let wins = [left.0, right.0].iter().filter(|status| **status == 200).count();
+    let wins = [left.0, right.0]
+        .iter()
+        .filter(|status| **status == 200)
+        .count();
     assert_eq!(wins, 1, "left {left:?} right {right:?}");
 }
 
@@ -577,4 +598,169 @@ async fn pay_optional(shop: &Shop, cart_id: &str, token: &str) {
         Some(serde_json::json!({})),
     )
     .await;
+}
+
+async fn allocated_count(shop: &Shop, variant: Uuid) -> i32 {
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let tx = shop.kernel_db.begin_read(&ctx).await.expect("read");
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT COALESCE(SUM(allocated_count), 0)::bigint AS allocated FROM stock_levels \
+             WHERE store_id = $1::uuid AND variant_id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT COALESCE(SUM(allocated_count), 0) AS allocated FROM stock_levels \
+             WHERE store_id = ? AND variant_id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            match tx.dialect() {
+                ecom_db::Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
+                ecom_db::Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
+            },
+            sql,
+            [
+                match tx.dialect() {
+                    ecom_db::Dialect::Postgres => shop.store_id.to_string().into(),
+                    ecom_db::Dialect::Sqlite => shop.store_id.as_bytes().to_vec().into(),
+                },
+                match tx.dialect() {
+                    ecom_db::Dialect::Postgres => variant.to_string().into(),
+                    ecom_db::Dialect::Sqlite => variant.as_bytes().to_vec().into(),
+                },
+            ],
+        ))
+        .await
+        .expect("allocated")
+        .expect("row");
+    let allocated: i64 = row.try_get("", "allocated").unwrap();
+    tx.commit().await.expect("commit");
+    allocated as i32
+}
+
+#[tokio::test]
+async fn retry_complete_after_payment_moves_onto_the_draft() {
+    let shop = shop("draft-retry@example.com", "Draft Retry Shop").await;
+    let variant = live_variant(&shop, "Draft Tote", 3).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let (status, first) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/complete"),
+        &guest(&shop, &token),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let order_id = first["order"]["id"].as_str().unwrap().to_string();
+
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let tx = shop.kernel_db.begin(&ctx).await.expect("begin");
+    let reset_order = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE orders SET status = 'draft', completed_at = NULL WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE orders SET status = 'draft', completed_at = NULL WHERE store_id = ? AND id = ?"
+        }
+    };
+    let reset_cart = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE carts SET completed_at = NULL WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE carts SET completed_at = NULL WHERE store_id = ? AND id = ?"
+        }
+    };
+    let backend = match tx.dialect() {
+        ecom_db::Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
+        ecom_db::Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
+    };
+    let store: sea_orm::Value = match tx.dialect() {
+        ecom_db::Dialect::Postgres => shop.store_id.to_string().into(),
+        ecom_db::Dialect::Sqlite => shop.store_id.as_bytes().to_vec().into(),
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            reset_order,
+            [
+                store.clone(),
+                match tx.dialect() {
+                    ecom_db::Dialect::Postgres => order_id.clone().into(),
+                    ecom_db::Dialect::Sqlite => Uuid::parse_str(&order_id)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec()
+                        .into(),
+                },
+            ],
+        ))
+        .await
+        .expect("reset order");
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            reset_cart,
+            [
+                store,
+                match tx.dialect() {
+                    ecom_db::Dialect::Postgres => cart_id.clone().into(),
+                    ecom_db::Dialect::Sqlite => Uuid::parse_str(&cart_id)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec()
+                        .into(),
+                },
+            ],
+        ))
+        .await
+        .expect("reset cart");
+    tx.commit().await.expect("commit");
+
+    let (status, second) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/complete"),
+        &guest(&shop, &token),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["order"]["id"], order_id);
+    assert_eq!(second["order"]["status"], "placed");
+    assert_eq!(allocated_count(&shop, variant).await, 1);
+}
+
+#[tokio::test]
+async fn overlapping_complete_of_the_same_cart_allocates_once() {
+    let shop = shop("overlap@example.com", "Overlap Shop").await;
+    let variant = live_variant(&shop, "Overlap Tote", 5).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let path = format!("/api/v1/store/carts/{cart_id}/complete");
+    let headers = guest(&shop, &token);
+    let (left, right) = tokio::join!(
+        call(
+            shop.app.clone(),
+            "POST",
+            &path,
+            &headers,
+            Some(serde_json::json!({})),
+        ),
+        call(
+            shop.app.clone(),
+            "POST",
+            &path,
+            &headers,
+            Some(serde_json::json!({})),
+        ),
+    );
+    assert_eq!(left.0, 200, "left {left:?}");
+    assert_eq!(right.0, 200, "right {right:?}");
+    assert_eq!(left.1["order"]["id"], right.1["order"]["id"]);
+    assert_eq!(allocated_count(&shop, variant).await, 1);
 }

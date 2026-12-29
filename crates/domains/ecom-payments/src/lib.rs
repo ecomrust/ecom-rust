@@ -5,13 +5,15 @@ mod sql;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Set after the claim commit and before the provider call. Tests read this during invoke.
 pub static CLAIM_COMMITTED_BEFORE_INVOKE: AtomicBool = AtomicBool::new(false);
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{MethodOffer, PaymentOutcome, PurchaseView, Requirement, WorkflowError};
+use ecom_kernel::ports::dto::{
+    MethodOffer, PaymentOutcome, PurchaseView, Requirement, WorkflowError,
+};
 use ecom_kernel::ports::PaymentPort;
 use ecom_kernel::{Db, Plugins, TenantContext, Tx};
 use rust_decimal::Decimal;
@@ -64,12 +66,19 @@ fn money_bind(dialect: Dialect, amount: Decimal) -> Result<sea_orm::Value, Workf
     }
 }
 
-fn money_text(dialect: Dialect, row: &sea_orm::QueryResult, col: &str) -> Result<String, WorkflowError> {
+fn money_text(
+    dialect: Dialect,
+    row: &sea_orm::QueryResult,
+    col: &str,
+) -> Result<String, WorkflowError> {
     match dialect {
         Dialect::Postgres => {
             let raw = row
                 .try_get::<String>("", col)
-                .or_else(|_| row.try_get::<Decimal>("", col).map(|d| d.normalize().to_string()))
+                .or_else(|_| {
+                    row.try_get::<Decimal>("", col)
+                        .map(|d| d.normalize().to_string())
+                })
                 .map_err(db_err)?;
             Ok(trim_amount(&raw))
         }
@@ -186,7 +195,11 @@ pub async fn create_for_cart(
     })
 }
 
-pub async fn transfer_to_order(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), WorkflowError> {
+pub async fn transfer_to_order(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    order_id: Uuid,
+) -> Result<(), WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE payments SET cart_id = NULL, order_id = $1::uuid, updated_at = now() \
@@ -257,7 +270,11 @@ pub async fn wasm_provider_ms(tx: &Tx, order_id: Uuid) -> Result<Option<i32>, Wo
         ))
         .await
         .map_err(db_err)?;
-    Ok(row.and_then(|row| row.try_get::<Option<i32>>("", "wasm_provider_ms").ok().flatten()))
+    Ok(row.and_then(|row| {
+        row.try_get::<Option<i32>>("", "wasm_provider_ms")
+            .ok()
+            .flatten()
+    }))
 }
 
 async fn default_method(tx: &Tx) -> Result<Uuid, WorkflowError> {
@@ -394,11 +411,16 @@ async fn load_owner_payments(tx: &Tx, owner: Uuid) -> Result<Vec<Claim>, Workflo
             method_id: parse_uuid(tx.dialect(), &row, "payment_method_id").map_err(parse_err)?,
             amount: money_text(tx.dialect(), &row, "amount")?,
             currency: row.try_get("", "currency").map_err(db_err)?,
-            metadata: row.try_get::<String>("", "metadata").unwrap_or_else(|_| "{}".into()),
+            metadata: row
+                .try_get::<String>("", "metadata")
+                .unwrap_or_else(|_| "{}".into()),
             status: row.try_get("", "status").map_err(db_err)?,
             outcome_unknown: unknown,
             provider: row.try_get("", "provider").map_err(db_err)?,
-            capture_method: row.try_get::<Option<String>>("", "capture_method").ok().flatten(),
+            capture_method: row
+                .try_get::<Option<String>>("", "capture_method")
+                .ok()
+                .flatten(),
         });
         let _ = method_id_keep(out.last().unwrap().method_id);
     }
@@ -481,10 +503,7 @@ async fn reopen_tenant(tx: &Tx) -> Result<(), WorkflowError> {
         Dialect::Postgres => "BEGIN",
         Dialect::Sqlite => "BEGIN IMMEDIATE",
     };
-    tx.conn()
-        .execute_unprepared(begin)
-        .await
-        .map_err(db_err)?;
+    tx.conn().execute_unprepared(begin).await.map_err(db_err)?;
     if tx.dialect() == Dialect::Postgres {
         tx.conn()
             .execute_raw(Statement::from_sql_and_values(
@@ -502,45 +521,71 @@ async fn reopen_tenant(tx: &Tx) -> Result<(), WorkflowError> {
 }
 
 impl Payments {
-    async fn process_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<PaymentOutcome, WorkflowError> {
-        let payments = load_owner_payments(tx, owner).await?;
-        let (lines, qty, cart_id) = line_stats(tx, owner).await?;
-        if payments.is_empty() {
-            return Err(WorkflowError::new("no_payment_found", "no payment found"));
-        }
-        let mut pending = false;
-        for payment in payments {
-            if payment.status == "pending" {
-                pending = true;
+    async fn process_owner(
+        &self,
+        tx: &mut Tx,
+        owner: Uuid,
+    ) -> Result<PaymentOutcome, WorkflowError> {
+        for _ in 0..50 {
+            let payments = load_owner_payments(tx, owner).await?;
+            let (lines, qty, cart_id) = line_stats(tx, owner).await?;
+            if payments.is_empty() {
+                return Err(WorkflowError::new("no_payment_found", "no payment found"));
+            }
+            let mut pending = false;
+            let mut waiting = false;
+            for payment in payments {
+                if payment.status == "pending" {
+                    pending = true;
+                    continue;
+                }
+                if payment.status == "completed" {
+                    continue;
+                }
+                if payment.status == "processing" {
+                    if payment.outcome_unknown {
+                        return Ok(PaymentOutcome {
+                            status: "processing".into(),
+                            outcome_unknown: true,
+                        });
+                    }
+                    waiting = true;
+                    break;
+                }
+                if payment.status != "checkout" && payment.status != "failed" {
+                    continue;
+                }
+                let outcome = self.process_one(tx, &payment, lines, qty, cart_id).await?;
+                if outcome.outcome_unknown {
+                    return Ok(outcome);
+                }
+                if outcome.status == "processing" {
+                    waiting = true;
+                    break;
+                }
+                if outcome.status == "failed" {
+                    return Err(WorkflowError::new("payment_failed", "payment failed"));
+                }
+                if outcome.status == "pending" {
+                    pending = true;
+                }
+            }
+            if waiting {
+                // shortcut: blocking sleep, payments lib has no tokio dependency
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            if payment.status == "completed" {
-                continue;
-            }
-            if payment.status == "processing" {
-                return Ok(PaymentOutcome {
-                    status: "processing".into(),
-                    outcome_unknown: payment.outcome_unknown,
-                });
-            }
-            if payment.status != "checkout" && payment.status != "failed" {
-                continue;
-            }
-            let outcome = self
-                .process_one(tx, &payment, lines, qty, cart_id)
-                .await?;
-            if outcome.outcome_unknown {
-                return Ok(outcome);
-            }
-            if outcome.status == "failed" {
-                return Err(WorkflowError::new("payment_failed", "payment failed"));
-            }
-            if outcome.status == "pending" {
-                pending = true;
-            }
+            return Ok(PaymentOutcome {
+                status: if pending {
+                    "pending".into()
+                } else {
+                    "completed".into()
+                },
+                outcome_unknown: false,
+            });
         }
         Ok(PaymentOutcome {
-            status: if pending { "pending".into() } else { "completed".into() },
+            status: "processing".into(),
             outcome_unknown: false,
         })
     }
@@ -574,7 +619,8 @@ impl Payments {
                  WHERE store_id = ? AND id = ? AND status IN ('checkout', 'failed')"
             }
         };
-        tx.conn()
+        let claimed = tx
+            .conn()
             .execute_raw(Statement::from_sql_and_values(
                 backend(tx.dialect()),
                 claim,
@@ -587,6 +633,12 @@ impl Payments {
             ))
             .await
             .map_err(db_err)?;
+        if claimed.rows_affected() == 0 {
+            return Ok(PaymentOutcome {
+                status: "processing".into(),
+                outcome_unknown: false,
+            });
+        }
         commit_conn(tx).await?;
         CLAIM_COMMITTED_BEFORE_INVOKE.store(true, Ordering::SeqCst);
 
@@ -615,10 +667,19 @@ impl Payments {
         }
         let (status, unknown, reference) = match raw {
             Ok(body) => {
-                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
                 match parsed["outcome"].as_str() {
-                    Some("succeeded") if operation == "authorize" => ("pending", false, parsed["reference"].as_str().map(str::to_string)),
-                    Some("succeeded") => ("completed", false, parsed["reference"].as_str().map(str::to_string)),
+                    Some("succeeded") if operation == "authorize" => (
+                        "pending",
+                        false,
+                        parsed["reference"].as_str().map(str::to_string),
+                    ),
+                    Some("succeeded") => (
+                        "completed",
+                        false,
+                        parsed["reference"].as_str().map(str::to_string),
+                    ),
                     Some("unknown") => ("processing", true, None),
                     _ => ("failed", false, None),
                 }
