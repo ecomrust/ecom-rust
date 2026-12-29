@@ -169,7 +169,7 @@ pub fn flag(row: &QueryResult, col: &str) -> Result<bool, WorkflowError> {
 /// A `LIKE` pattern matching `search` anywhere, escaped with `!`.
 pub fn contains(search: &str) -> Result<Option<String>, WorkflowError> {
     let search = search.trim();
-    if search.chars().count() > 256 {
+    if search.chars().count() > 256 || search.contains('\0') {
         return Err(WorkflowError::invalid("search", "is longer than 256 characters"));
     }
     if search.is_empty() {

@@ -121,6 +121,14 @@ async fn openapi_reports_3_1() {
         "/api/v1/admin/orders/{id}",
         "/api/v1/admin/orders/{id}/cancel",
         "/api/v1/admin/orders/{id}/payments",
+        "/api/v1/admin/variants",
+        "/api/v1/admin/stock_locations",
+        "/api/v1/admin/stock_locations/{id}",
+        "/api/v1/admin/stock_levels",
+        "/api/v1/admin/stock_levels/bulk_upsert",
+        "/api/v1/admin/stock_levels/{id}",
+        "/api/v1/admin/stock_movements",
+        "/api/v1/admin/stock_reservations",
     ] {
         assert!(json["paths"][path].is_object(), "missing {path} in {json}");
     }
