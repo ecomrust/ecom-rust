@@ -126,20 +126,12 @@ impl PluginHost for Host {
                     message: err.message,
                 })?;
         }
-        let component = self
+        let pre = self
             .inner
             .payment_component(provider)
             .ok_or(PluginInvokeError {
                 code: "plugin_unavailable",
                 message: "payment provider is unavailable".into(),
-            })?;
-        let pre = self
-            .inner
-            .runtime
-            .compile(&component)
-            .map_err(|err| PluginInvokeError {
-                code: "plugin_unavailable",
-                message: err.message,
             })?;
         self.inner
             .runtime
@@ -153,5 +145,69 @@ impl PluginHost for Host {
                 },
                 message: err.message,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    async fn charge(
+        host: &Host,
+        payment_id: &str,
+        provider_data: serde_json::Value,
+    ) -> serde_json::Value {
+        let input = serde_json::json!({
+            "store_id": "store_1",
+            "payment_id": payment_id,
+            "amount": "10.00",
+            "currency": "USD",
+            "provider_data": provider_data,
+        })
+        .to_string();
+        let raw = host
+            .invoke_payment_provider("offline", "charge", &input)
+            .await
+            .expect("charge");
+        serde_json::from_str(&raw).expect("charge json")
+    }
+
+    #[tokio::test]
+    async fn payment_calls_reuse_and_replace_the_compiled_component() {
+        // Cached calls never touch the database, so an empty in-memory pool is enough.
+        let pool = ecom_db::connect("sqlite::memory:").await.expect("pool");
+        let host = Host::new(pool).expect("host");
+        let compiles = || host.inner.runtime.compiles.load(Ordering::SeqCst);
+
+        let mut package = bundled_package("ecom.payments").expect("bundled payments");
+        host.inner
+            .cache_package(&package, None)
+            .await
+            .expect("cache payments");
+        host.inner
+            .cache_package(&package, None)
+            .await
+            .expect("reuse unchanged payments");
+
+        let none = serde_json::json!({});
+        let first = charge(&host, "pay_1", none.clone()).await;
+        let second = charge(&host, "pay_2", none.clone()).await;
+        let unknown = charge(&host, "pay_3", serde_json::json!({"outcome": "unknown"})).await;
+        assert_eq!(first["reference"], "offline-pay_1");
+        assert_eq!(second["reference"], "offline-pay_2");
+        assert_eq!(second["outcome"], "succeeded");
+        assert_eq!(unknown["outcome"], "unknown");
+        assert_eq!(compiles(), 1);
+
+        package.component =
+            include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm")).to_vec();
+        host.inner
+            .cache_package(&package, None)
+            .await
+            .expect("replace payments");
+        let replaced = charge(&host, "pay_4", none).await;
+        assert_eq!(replaced["reference"], "fixture-charge-pay_4");
+        assert_eq!(compiles(), 2);
     }
 }

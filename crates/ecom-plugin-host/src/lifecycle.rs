@@ -1,7 +1,7 @@
 use crate::error::HostError;
 use crate::manifest::host_api_matches;
 use crate::package::{Package, bundled_package, digest_hex};
-use crate::runtime::Runtime;
+use crate::runtime::{CallState, Runtime};
 use ecom_db::Pool;
 use ecom_kernel::PluginSnapshot;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
+use wasmtime::component::InstancePre;
 
 #[derive(Clone)]
 pub struct CachedPlugin {
     pub component: Vec<u8>,
     pub provider_keys: Vec<String>,
+    pub instance: Option<InstancePre<CallState>>,
 }
 
 pub struct HostInner {
@@ -31,10 +33,10 @@ impl HostInner {
 
     pub async fn install(&self, package: Package, installed_by: &str) -> Result<(), HostError> {
         host_api_matches(&package.manifest.host_api)?;
-        let pre = self.runtime.compile(&package.component)?;
+        let pre = self.runtime.compile(&package.component).await?;
         self.runtime.self_test(&pre).await?;
         persist_install(self, &package, installed_by).await?;
-        self.cache_package(&package);
+        self.cache_package(&package, Some(pre)).await?;
         Ok(())
     }
 
@@ -55,37 +57,57 @@ impl HostInner {
                 ));
             }
             host_api_matches(&package.manifest.host_api)?;
-            self.cache_package(&package);
+            self.cache_package(&package, None).await?;
         }
         Ok(())
     }
 
-    fn cache_package(&self, package: &Package) {
-        let provider_keys = package
+    /// Replaces the entry for this id. Reload reuses an instance whose component is unchanged.
+    pub async fn cache_package(
+        &self,
+        package: &Package,
+        instance: Option<InstancePre<CallState>>,
+    ) -> Result<(), HostError> {
+        let provider_keys: Vec<String> = package
             .manifest
             .providers
             .iter()
             .filter(|provider| provider.contract == "payment")
             .map(|provider| provider.key.clone())
             .collect();
+        let instance = if provider_keys.is_empty() {
+            None
+        } else {
+            let instance = instance.or_else(|| {
+                self.plugins
+                    .lock()
+                    .expect("plugin cache")
+                    .get(&package.manifest.id)
+                    .filter(|cached| cached.component == package.component)
+                    .and_then(|cached| cached.instance.clone())
+            });
+            Some(match instance {
+                Some(instance) => instance,
+                None => self.runtime.compile(&package.component).await?,
+            })
+        };
         self.plugins.lock().expect("plugin cache").insert(
             package.manifest.id.clone(),
             CachedPlugin {
                 component: package.component.clone(),
                 provider_keys,
+                instance,
             },
         );
+        Ok(())
     }
 
-    pub fn payment_component(&self, provider: &str) -> Option<Vec<u8>> {
+    pub fn payment_component(&self, provider: &str) -> Option<InstancePre<CallState>> {
         let plugins = self.plugins.lock().expect("plugin cache");
-        plugins.values().find_map(|plugin| {
-            plugin
-                .provider_keys
-                .iter()
-                .any(|key| key == provider)
-                .then(|| plugin.component.clone())
-        })
+        plugins
+            .values()
+            .find(|plugin| plugin.provider_keys.iter().any(|key| key == provider))
+            .and_then(|plugin| plugin.instance.clone())
     }
 }
 
