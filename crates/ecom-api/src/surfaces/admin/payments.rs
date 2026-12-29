@@ -249,3 +249,21 @@ pub async fn payment_methods_destroy(State(state): State<AppState>, Path(id): Pa
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[utoipa::path(get, path = "/api/v1/admin/payment_providers", responses((status = 200, description = "Installed payment providers")), tag = "admin")]
+pub async fn payment_providers_index(State(state): State<AppState>, req: Request) -> Reply {
+    super::admin_tenant(&req)?;
+    drop(req);
+    let providers = methods::providers(&state.kernel.plugins).await;
+    let data = providers
+        .iter()
+        .map(|info| {
+            json!({
+                "provider": methods::canonical(info),
+                "label": info.label.as_deref().unwrap_or(&info.key),
+                "secrets": info.secrets,
+            })
+        })
+        .collect();
+    Ok(Json(purchase::list(data)))
+}

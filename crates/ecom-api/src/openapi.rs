@@ -101,6 +101,7 @@ struct StoreApiDoc;
         crate::surfaces::admin::payments::payment_methods_show,
         crate::surfaces::admin::payments::payment_methods_update,
         crate::surfaces::admin::payments::payment_methods_destroy,
+        crate::surfaces::admin::payments::payment_providers_index,
         crate::surfaces::admin::orders_cancel,
         crate::surfaces::admin::fulfillments::fulfillments_index,
         crate::surfaces::admin::fulfillments::fulfillments_fulfill,

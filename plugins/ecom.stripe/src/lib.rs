@@ -343,6 +343,20 @@ fn events(kind: &str, object: &Value) -> Result<Vec<PaymentEvent>, CallError> {
                 provider_data: "{}".into(),
             })]
         }
+        "payment_intent.succeeded" | "payment_intent.canceled" => {
+            let pi = id()?;
+            let (action, reference) = if kind == "payment_intent.succeeded" {
+                (ModificationAction::CaptureSucceeded, text(&object["latest_charge"]).unwrap_or_else(|| pi.clone()))
+            } else {
+                (ModificationAction::VoidSucceeded, pi.clone())
+            };
+            vec![PaymentEvent::Modification(ModificationEvent {
+                action,
+                reference,
+                payment_reference: Some(pi),
+                provider_data: "{}".into(),
+            })]
+        }
         _ => Vec::new(),
     })
 }

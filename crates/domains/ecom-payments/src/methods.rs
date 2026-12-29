@@ -9,7 +9,7 @@ use sea_orm::QueryResult;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::bindings::WEBHOOK;
+use crate::bindings::{WEBHOOK, WEBHOOK_SECRET};
 use crate::internal;
 use crate::sessions::requires_session;
 use crate::sql::{self, Res, args};
@@ -60,6 +60,19 @@ fn name(raw: &str) -> Res<String> {
 fn description(raw: Option<&str>) -> Res<Option<String>> {
     let value = text("description", raw.unwrap_or_default(), 500)?;
     Ok((!value.is_empty()).then_some(value))
+}
+
+/// The `plugin:key` name of a provider.
+pub fn canonical(info: &ProviderInfo) -> String {
+    format!("{}:{}", info.plugin_id, info.key)
+}
+
+/// Installed payment providers staff may add methods for.
+pub async fn providers(plugins: &ecom_kernel::Plugins) -> Vec<ProviderInfo> {
+    let mut found = plugins.providers("payment").await;
+    found.retain(|info| !info.features.iter().any(|f| f == "admin_hidden"));
+    found.sort_by_key(canonical);
+    found
 }
 
 fn binding(info: &ProviderInfo) -> ProviderRef {
@@ -124,17 +137,30 @@ async fn locked(tx: &Tx, id: Uuid) -> Res<Method> {
     method_of(tx, &row)
 }
 
-/// Hold a method against deletion while a payment or session is opened on it.
-pub(crate) async fn hold(tx: &Tx, id: Uuid) -> Res<()> {
-    if tx.dialect() == ecom_db::Dialect::Postgres {
-        sql::one(tx, "SELECT id FROM payment_methods WHERE store_id = $1 AND id = $2 FOR SHARE", args![id]).await?;
-    }
-    Ok(())
+/// Whether a method is offered, holding it against changes until this transaction ends.
+pub(crate) async fn hold(tx: &Tx, id: Uuid) -> Res<bool> {
+    let lock = if tx.dialect() == ecom_db::Dialect::Postgres { " FOR SHARE" } else { "" };
+    let row = sql::one(
+        tx,
+        &format!(
+            "SELECT id FROM payment_methods WHERE store_id = $1 AND id = $2 \
+             AND active AND storefront_visible AND deleted_at IS NULL{lock}"
+        ),
+        args![id],
+    )
+    .await?;
+    Ok(row.is_some())
 }
 
 /// Fill in what the method's provider declares, its masked secrets, and its webhook endpoint.
 pub async fn describe(tx: &Tx, ports: &Ports, mut method: Method, info: Option<&ProviderInfo>) -> Res<Method> {
-    let Some(info) = info else { return Ok(method) };
+    let Some(info) = info else {
+        if crate::provider_key(&method.provider) == "offline" {
+            method.provider = "ecom.payments:offline".into();
+        }
+        return Ok(method);
+    };
+    method.provider = canonical(info);
     let owner = method.id.to_string();
     method.session_required = requires_session(info);
     method.storefront_adapter = info.storefront_adapter.clone();
@@ -167,7 +193,8 @@ pub async fn create(tx: &mut Tx, ports: &Ports, info: Option<&ProviderInfo>, inp
     let name = name(input.name.as_deref().unwrap_or_default())?;
     let description = description(input.description.flatten().as_deref())?;
     let secrets = secrets(info, input.secrets, &BTreeMap::new())?;
-    if let Some(missing) = info.secrets.iter().find(|key| !secrets.contains_key(*key)) {
+    // A webhook secret is issued only once the endpoint exists, so it may follow later.
+    if let Some(missing) = info.secrets.iter().find(|key| *key != WEBHOOK_SECRET && !secrets.contains_key(*key)) {
         return Err(WorkflowError::invalid("secrets", format!("{missing} is required")));
     }
     let id = Uuid::now_v7();
@@ -175,7 +202,7 @@ pub async fn create(tx: &mut Tx, ports: &Ports, info: Option<&ProviderInfo>, inp
         tx,
         "INSERT INTO payment_methods (id, store_id, name, description, provider, active, position, created_at, updated_at) \
          SELECT $2, $1, $3, $4, $5, $6, COALESCE(MAX(position) + 1, 0), now(), now() FROM payment_methods WHERE store_id = $1",
-        args![id, name, description, format!("{}:{}", info.plugin_id, info.key), input.active.unwrap_or(true)],
+        args![id, name, description, canonical(info), input.active.unwrap_or(true)],
     )
     .await?;
     let owner = id.to_string();
@@ -229,8 +256,9 @@ pub async fn delete(tx: &mut Tx, id: Uuid) -> Res<()> {
         "SELECT p.id FROM payments p WHERE p.store_id = $1 AND p.payment_method_id = $2 AND ( \
            p.status IN ('processing', 'pending', 'requested') \
            OR (p.status = 'failed' AND p.operation = 'capture') \
-           OR (p.unapplied_at IS NOT NULL AND p.voided_at IS NULL) \
-           OR EXISTS (SELECT 1 FROM refunds r WHERE r.store_id = $1 AND r.payment_id = p.id AND r.status = 'requested')) \
+           OR (p.unapplied_at IS NOT NULL AND p.voided_at IS NULL AND NOT p.needs_review) \
+           OR EXISTS (SELECT 1 FROM refunds r WHERE r.store_id = $1 AND r.payment_id = p.id AND r.status = 'requested' \
+             AND NOT (p.unapplied_at IS NOT NULL AND p.needs_review))) \
          UNION ALL SELECT s.id FROM payment_sessions s WHERE s.store_id = $1 AND s.payment_method_id = $2 \
            AND s.deleted_at IS NULL AND s.status IN ('pending', 'processing') LIMIT 1",
         args![id],

@@ -181,8 +181,7 @@ pub async fn create_for_cart(
         .map(|method| method.id)
         .find(|id| method_id.is_none_or(|wanted| wanted == *id))
         .ok_or_else(|| WorkflowError::new("payment_method_unavailable", "payment method is unavailable"))?;
-    methods::hold(tx, method_id).await?;
-    if !reads::storefront_methods(tx).await?.iter().any(|m| m.id == method_id) {
+    if !methods::hold(tx, method_id).await? {
         return Err(WorkflowError::new("payment_method_unavailable", "payment method is unavailable"));
     }
     invalidate_checkout(tx, cart_id).await?;
@@ -354,6 +353,10 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
                 "payment does not match the order total",
             ));
         } else {
+            // Staff may have retired the method since the cart chose it.
+            if !methods::hold(tx, payment.method_id).await? {
+                return Err(WorkflowError::new("checkout_incomplete", "checkout requirements are unmet"));
+            }
             let update = match dialect {
                 Dialect::Postgres => {
                     "UPDATE payments SET amount = CAST($1 AS numeric), currency = $2, updated_at = now() \

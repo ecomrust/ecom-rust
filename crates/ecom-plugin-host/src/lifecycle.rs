@@ -109,6 +109,29 @@ impl HostInner {
     }
 
     /// Resolves `<plugin id>:<key>`, or a bare key that prefers bundled providers.
+    pub fn providers(&self, contract: &str) -> Vec<ecom_kernel::ProviderInfo> {
+        let plugins = self.plugins.lock().expect("plugin cache");
+        plugins
+            .values()
+            .filter(|plugin| plugin.instance.is_some())
+            .flat_map(|plugin| {
+                plugin
+                    .manifest
+                    .providers
+                    .iter()
+                    .filter(|offered| contract_name(&offered.contract) == Some(contract))
+                    .map(|offered| ecom_kernel::ProviderInfo {
+                        plugin_id: plugin.manifest.id.clone(),
+                        key: offered.key.clone(),
+                        label: offered.label.clone(),
+                        features: offered.features.clone(),
+                        storefront_adapter: offered.storefront_adapter.clone(),
+                        secrets: offered.secrets.clone(),
+                    })
+            })
+            .collect()
+    }
+
     pub fn provider(&self, contract: &str, provider: &str) -> Option<(CachedPlugin, String)> {
         let plugins = self.plugins.lock().expect("plugin cache");
         let offers = |plugin: &CachedPlugin, key: &str| {

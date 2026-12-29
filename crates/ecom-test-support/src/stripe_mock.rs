@@ -40,6 +40,7 @@ struct Inner {
     requests: Vec<Recorded>,
     events: Vec<Value>,
     fail: Option<(u16, usize)>,
+    lose: bool,
     delay: Duration,
     mismatch: Option<(i64, Option<String>)>,
 }
@@ -116,6 +117,11 @@ impl StripeMock {
     /// Answer the next `count` API requests with `status`.
     pub fn fail_next(&self, status: u16, count: usize) {
         self.lock().fail = Some((status, count));
+    }
+
+    /// Carry out the next POST but answer 500, as when a response is lost.
+    pub fn lose_next(&self) {
+        self.lock().lose = true;
     }
 
     pub fn delay(&self, delay: Duration) {
@@ -417,6 +423,9 @@ async fn api(
             }
             let (status, out) = inner.handle("POST", &path, "", &fields).map_or_else(|e| e, |v| (200, v));
             inner.idempotent.insert(key, (path, body.to_vec(), status, out.clone()));
+            if std::mem::take(&mut inner.lose) {
+                break 'answer error(500, "api_error", "Injected lost response.");
+            }
             (status, out)
         } else {
             inner.handle("GET", &path, query.as_deref().unwrap_or_default(), &fields).map_or_else(|e| e, |v| (200, v))

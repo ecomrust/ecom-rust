@@ -922,7 +922,16 @@ pub async fn cart_payment(
             checked.check(&tx, cart_id).await?;
             Some(checked.method)
         }
-        None => method_id,
+        None => {
+            // A method enabled since the check was never looked at.
+            if !ecom_payments::sessions::owes_nothing(&tx, cart_id).await.map_err(ApiError::from_workflow)? {
+                return Err(ApiError::from_workflow(ecom_kernel::ports::dto::WorkflowError::new(
+                    "payment_method_unavailable",
+                    "payment method is unavailable",
+                )));
+            }
+            method_id
+        }
     };
     let payment = ecom_payments::create_for_cart(
         &mut tx,

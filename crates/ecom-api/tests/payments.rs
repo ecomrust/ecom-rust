@@ -312,7 +312,7 @@ async fn payment_method_secrets_masked() {
         assert_eq!(shop.staff_call("PATCH", &path, bad.clone()).await.0, 422, "{bad}");
     }
     let mut missing = stripe_input();
-    missing["secrets"] = json!({"secret_key": SECRET_KEY});
+    missing["secrets"] = json!({"webhook_secret": WEBHOOK_SECRET});
     assert_eq!(shop.staff_call("POST", "/payment_methods", missing).await.0, 422);
     let (status, out) = shop.staff_call("POST", "/payment_methods", json!({"provider": "nope:none", "name": "X"})).await;
     assert_eq!((status, &out["error"]["code"]), (422, &json!("unknown_provider")));
@@ -376,4 +376,64 @@ async fn payment_methods_need_settings_access_and_refuse_open_payments() {
     let mut statuses = [a.0, b.0];
     statuses.sort();
     assert_eq!(statuses, [204, 404]);
+}
+
+#[tokio::test]
+async fn stripe_webhooks_wait_for_their_secret() {
+    use ecom_test_support::stripe_mock::{SECRET_KEY, StripeMock, WEBHOOK_SECRET};
+    let mock = StripeMock::start().await;
+    let shop = hosted::Shop::with_stripe(&mock).await;
+    let created = shop.admin("POST", "/payment_methods", json!({"provider": "ecom.stripe:checkout", "name": "Card", "secrets": {"secret_key": SECRET_KEY}})).await;
+    assert!(created["secrets"].get("webhook_secret").is_none());
+    let url = created["webhook_url"].as_str().unwrap();
+    let hook = url[url.find("/webhooks/").unwrap()..].to_string();
+    let (signature, body) = mock.signed(&mock.event("customer.created", json!({"id": "cus_1"})));
+    let (status, out) = shop.raw("POST", &hook, &[("stripe-signature", &signature)], body.clone()).await;
+    assert_eq!((status, &out["error"]["code"]), (401, &json!("bad_signature")));
+
+    let path = format!("/payment_methods/{}", created["id"].as_str().unwrap());
+    shop.admin("PATCH", &path, json!({"secrets": {"webhook_secret": WEBHOOK_SECRET}})).await;
+    assert_eq!(shop.raw("POST", &hook, &[("stripe-signature", &signature)], body).await.0, 200);
+}
+
+#[tokio::test]
+async fn installed_payment_providers_are_listed() {
+    let plain = shop().await;
+    let listed = plain.get("/payment_providers").await;
+    assert_eq!(listed["data"], json!([{"provider": "ecom.payments:offline", "label": "Offline", "secrets": []}]));
+    assert_eq!(plain.get("/payment_methods").await["data"][0]["provider"], "ecom.payments:offline");
+    let other = plain.key(&["read_payments"]).await;
+    assert_eq!(plain.send(&other, "GET", "/payment_providers", None, Value::Null).await.0, 403);
+
+    let mock = ecom_test_support::stripe_mock::StripeMock::start().await;
+    let stripe = hosted::Shop::with_stripe(&mock).await;
+    let listed = stripe.admin("GET", "/payment_providers", Value::Null).await;
+    assert_eq!(listed["data"][1], json!({"provider": "ecom.stripe:checkout", "label": "Stripe", "secrets": ["secret_key", "webhook_secret"]}));
+}
+
+#[tokio::test]
+async fn a_reviewed_unapplied_payment_does_not_block_deletion() {
+    let shop = hosted::Shop::new().await;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    let mut settlement = shop.gateway.pay(&session);
+    settlement["amount"]["currency"] = json!("EUR");
+    shop.gateway.paid.lock().unwrap().insert(session["external_id"].as_str().unwrap().into(), settlement);
+    assert_eq!(shop.complete(&cart, &session).await["status"], "canceled");
+    assert_eq!(shop.count("payments", "needs_review AND unapplied_at IS NOT NULL").await, 1);
+    let path = format!("/payment_methods/{}", shop.method);
+    assert_eq!(shop.staff_call("DELETE", &path, Value::Null).await.0, 204);
+}
+
+#[tokio::test]
+async fn a_return_under_way_blocks_deletion() {
+    let shop = hosted::Shop::new().await;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    let mut settlement = shop.gateway.pay(&session);
+    settlement["amount"]["amount"] = json!("20.00");
+    shop.gateway.paid.lock().unwrap().insert(session["external_id"].as_str().unwrap().into(), settlement);
+    assert_eq!(shop.complete(&cart, &session).await["status"], "canceled");
+    let (status, out) = shop.staff_call("DELETE", &format!("/payment_methods/{}", shop.method), Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("payment_method_in_use")));
 }

@@ -654,7 +654,7 @@ impl Payments {
                     &tx,
                     "UPDATE payment_captures SET provider_reference = $3, updated_at = now() \
                      WHERE store_id = $1 AND id = $2 AND status = 'requested'",
-                    args![id, reference],
+                    args![id, result.pending_reference()],
                 )
                 .await?;
             }
@@ -768,7 +768,7 @@ impl Payments {
                 id,
                 status,
                 unknown,
-                result.operation_reference.clone().or(result.reference.clone()),
+                result.pending_reference(),
                 &result.failure_message,
             ],
         )

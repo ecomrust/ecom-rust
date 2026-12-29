@@ -37,6 +37,8 @@ pub struct Gateway {
     pub during: Mutex<Option<String>>,
     /// SQL run on the store while a refund is in flight.
     pub during_refund: Mutex<Option<String>>,
+    /// SQL run on the store while delivery is quoted.
+    pub during_quote: Mutex<Option<String>>,
 }
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
@@ -70,12 +72,24 @@ impl PluginHost for Gateway {
         })
     }
 
+    async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
+        self.inner.providers(contract).await
+    }
+
     async fn invoke_payment_provider(&self, provider: &str, operation: &str, input: &str) -> Result<String, PluginInvokeError> {
         assert_ne!(provider, GATEWAY, "hosted payments are not authorized directly");
         self.inner.invoke_payment_provider(provider, operation, input).await
     }
 
     async fn invoke_provider(&self, tenant: &TenantContext, call: ProviderCall) -> Result<Value, PluginInvokeError> {
+        if call.operation == "estimates" {
+            let during = self.during_quote.lock().unwrap().take();
+            if let Some(sql) = during {
+                let tx = self.db.begin(tenant).await.unwrap();
+                tx.conn().execute_raw(statement(&tx, &sql, &[tenant.store_id()])).await.expect(&sql);
+                tx.commit().await.unwrap();
+            }
+        }
         if call.provider != GATEWAY {
             return self.inner.invoke_provider(tenant, call).await;
         }
@@ -270,6 +284,7 @@ impl Shop {
             modify: Mutex::default(),
             during: Mutex::default(),
             during_refund: Mutex::default(),
+            during_quote: Mutex::default(),
         });
         let files = std::env::temp_dir().join(format!("ecom-hosted-{}", setup.store_id));
         let plugins = Arc::new(Plugins::new(gateway.clone()));

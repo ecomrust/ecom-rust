@@ -505,3 +505,64 @@ async fn delivery_is_refreshed_before_a_free_cart_skips_its_session() {
     assert_eq!((status, code(&out)), (422, "session_required"), "{out}");
     assert_eq!(shop.count("payments", "id IS NOT NULL").await, 0);
 }
+
+#[tokio::test]
+async fn a_retired_method_cannot_complete_a_cart() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let methods = shop.ok(&cart, "GET", &format!("{}/payment_methods", cart.path()), Value::Null).await;
+    let offline = methods["data"][0]["id"].as_str().unwrap().to_string();
+    let pay = format!("{}/payments", cart.path());
+    let complete = format!("{}/complete", cart.path());
+    shop.ok(&cart, "POST", &pay, json!({"payment_method_id": offline})).await;
+
+    let path = format!("/payment_methods/{offline}");
+    shop.admin("PATCH", &path, json!({"active": false})).await;
+    let (status, out) = shop.call(&cart, "POST", &complete, json!({})).await;
+    assert_eq!((status, code(&out)), (422, "checkout_incomplete"));
+    assert!(out["error"]["details"]["requirements"].to_string().contains("payment_required"), "{out}");
+    assert_eq!(shop.call(&cart, "POST", &pay, json!({"payment_method_id": offline})).await.0, 422);
+
+    shop.admin("PATCH", &path, json!({"active": true})).await;
+    // Retired after the preflight check, the locked completion still refuses it.
+    let ports = &shop.state.kernel.ports;
+    let cart_id = Uuid::parse_str(&cart.id).unwrap();
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let view = ports.cart.lock(&mut tx, cart_id).await.unwrap();
+    let draft = ports.order.create_from_cart(&mut tx, &view).await.unwrap();
+    ecom_payments::methods::delete(&mut tx, Uuid::parse_str(&offline).unwrap()).await.unwrap();
+    assert_eq!(ports.payment.sync_owner(&mut tx, draft.order_id).await.unwrap_err().code, "checkout_incomplete");
+    tx.rollback().await.unwrap();
+
+    assert_eq!(shop.staff_call("DELETE", &path, Value::Null).await.0, 204);
+    let (status, out) = shop.call(&cart, "POST", &complete, json!({})).await;
+    assert_eq!((status, code(&out)), (422, "checkout_incomplete"));
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
+}
+
+#[tokio::test]
+async fn a_paid_cart_completes_after_every_method_is_turned_off() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    assert_eq!(shop.complete(&cart, &session).await["status"], "completed");
+    shop.exec("UPDATE payment_methods SET active = FALSE WHERE store_id = $1", &[]).await;
+    shop.ok(&cart, "POST", &format!("{}/complete", cart.path()), json!({})).await;
+    assert_eq!(shop.count("orders", "status = 'placed'").await, 1);
+    assert_eq!(shop.count("payments", "status = 'completed' AND unapplied_at IS NULL").await, 1);
+}
+
+#[tokio::test]
+async fn a_method_enabled_during_a_payment_request_is_not_used() {
+    let shop = Shop::new().await;
+    let cart = shop.cart().await;
+    shop.exec("UPDATE payment_methods SET active = FALSE WHERE store_id = $1", &[]).await;
+    shop.exec("UPDATE carts SET delivery_quote_fingerprint = 'old' WHERE store_id = $1", &[]).await;
+    *shop.gateway.during_quote.lock().unwrap() =
+        Some(format!("UPDATE payment_methods SET active = TRUE WHERE store_id = $1 AND provider = '{}'", hosted::GATEWAY));
+    let (status, out) = shop.call(&cart, "POST", &format!("{}/payments", cart.path()), json!({})).await;
+    assert!(shop.gateway.during_quote.lock().unwrap().is_none(), "delivery was quoted");
+    assert_eq!(status, 422, "{out}");
+    assert_eq!(shop.count("payments", "id IS NOT NULL").await, 0);
+}

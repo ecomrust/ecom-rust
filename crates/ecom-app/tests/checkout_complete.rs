@@ -3352,4 +3352,59 @@ mod stripe {
         let done = s.confirm(&cart, &token, &session).await;
         assert_eq!((&done["payment"]["amount"], &done["payment"]["currency"]), (&json!("1500"), &json!("JPY")));
     }
+
+    #[tokio::test]
+    async fn stripe_lost_responses_settle_from_webhooks() {
+        let s = stripe_shop("US").await;
+        let variant = live_variant(&s.shop, "Lost Tote", 5).await;
+        let ctx = TenantContext::new(s.shop.store_id, "test");
+        let ports = &s.shop.ports;
+        let send = |kind: &'static str, object: Value| {
+            let (header, body) = s.mock.signed(&s.mock.event(kind, object));
+            let s = &s;
+            async move { assert_eq!(s.deliver(&header, body).await.0, 200) }
+        };
+
+        let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+        let session = s.open(&cart, &token).await;
+        s.press(&session, "pay").await;
+        let done = s.confirm(&cart, &token, &session).await;
+        s.mock.lose_next();
+        refund(&s.shop, done["order_id"].as_str().unwrap(), "5", true).await;
+        assert_eq!(count(&s.shop, "refunds", "status = 'requested' AND outcome_unknown AND provider_reference IS NULL").await, 1);
+        send("refund.created", s.mock.refunds()[0].clone()).await;
+        assert_eq!(count(&s.shop, "refunds", "status = 'completed' AND NOT outcome_unknown").await, 1);
+
+        update_payments(
+            &s.shop,
+            "UPDATE payment_methods SET capture_method = 'manual' WHERE store_id = $1::uuid",
+            "UPDATE payment_methods SET capture_method = 'manual' WHERE store_id = ?",
+        )
+        .await;
+        for (operation, kind, settled) in [("capture", "payment_intent.succeeded", "completed"), ("void", "payment_intent.canceled", "void")] {
+            let (cart, token) = fill_cart(&s.shop, variant, 1).await;
+            let session = s.open(&cart, &token).await;
+            s.press(&session, "pay").await;
+            let done = s.confirm(&cart, &token, &session).await;
+            let payment = Uuid::parse_str(done["payment"]["id"].as_str().unwrap()).unwrap();
+            s.mock.lose_next();
+            let lost = if operation == "capture" {
+                ports.payment.capture(&ctx, ports, payment, None).await
+            } else {
+                ports.payment.void(&ctx, ports, payment).await
+            };
+            assert_eq!(lost.unwrap_err().code, "provider_outcome_unknown");
+            assert_eq!(count(&s.shop, "payment_captures", "status = 'requested' AND provider_reference IS NOT NULL").await, 0);
+            let intent = s.mock.session(session["external_id"].as_str().unwrap()).unwrap()["payment_intent"].clone();
+            send(kind, s.mock.intent(intent.as_str().unwrap()).unwrap()).await;
+            let filter = format!("status = '{settled}' AND NOT outcome_unknown");
+            let found = update_payments(
+                &s.shop,
+                &format!("UPDATE payments SET status = status WHERE store_id = $1::uuid AND id = '{payment}' AND {filter}"),
+                &format!("UPDATE payments SET status = status WHERE store_id = ? AND id = x'{}' AND {filter}", payment.simple()),
+            )
+            .await;
+            assert_eq!(found, 1, "{operation}");
+        }
+    }
 }

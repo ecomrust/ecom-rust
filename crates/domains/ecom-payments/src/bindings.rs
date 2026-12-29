@@ -15,6 +15,8 @@ const TABLE: &str = "store_plugin_secrets";
 const COLUMN: &str = "ciphertext";
 /// The webhook name of payment method endpoints.
 pub const WEBHOOK: &str = "payments";
+/// The secret that signs inbound webhooks.
+pub const WEBHOOK_SECRET: &str = "webhook_secret";
 
 pub struct Bindings {
     db: Db,
