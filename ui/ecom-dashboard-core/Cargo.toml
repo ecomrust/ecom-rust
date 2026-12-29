@@ -12,13 +12,14 @@ path = "src/lib.rs"
 [dependencies]
 leptos = { workspace = true }
 ecom-ui = { path = "../ecom-ui" }
+futures-channel = { workspace = true }
 futures-util = { workspace = true }
 leptos_router = { workspace = true }
 send_wrapper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
-web-sys = { version = "=0.3.108", features = ["Crypto", "Headers", "RequestCredentials", "RequestInit", "Response", "Storage"] }
+web-sys = { version = "=0.3.108", features = ["Crypto", "Navigator", "Headers", "RequestCredentials", "RequestInit", "Response", "Storage"] }
 
 [dev-dependencies]
 futures-executor = { workspace = true }

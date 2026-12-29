@@ -13,9 +13,15 @@ use crate::*;
 struct Fake {
     replies: RefCell<HashMap<String, VecDeque<Result<Response, ClientError>>>>,
     calls: RefCell<Vec<Request>>,
+    sleeps: RefCell<Vec<std::time::Duration>>,
 }
 
 impl Transport for Fake {
+    fn sleep(&self, duration: std::time::Duration) -> LocalBoxFuture<'static, ()> {
+        self.sleeps.borrow_mut().push(duration);
+        async {}.boxed_local()
+    }
+
     fn send(&self, request: Request) -> LocalBoxFuture<'static, Result<Response, ClientError>> {
         let key = format!(
             "{} {}",
@@ -182,7 +188,7 @@ fn uploads_and_me_use_the_contract_headers() {
     fake.reply(
         "GET /me",
         200,
-        json!({ "user": user(), "stores": [], "current": { "id": "s1" }, "permissions": ["read_orders"] }),
+        json!({ "user": user(), "stores": [], "current": { "id": "s1", "name": "Shop" }, "permissions": ["read_orders"] }),
     );
     block_on(
         client
@@ -287,30 +293,24 @@ fn next_must_stay_inside_admin() {
         assert_eq!(safe_next(bad), None, "{bad}");
     }
     assert_eq!(
-        guard("/admin/s1/orders", "page=2", None, false, false).unwrap(),
+        guard("/admin/s1/orders", "page=2", false, false).unwrap(),
         "/admin/login?next=/admin/s1/orders%3Fpage%3D2"
     );
     assert_eq!(
-        guard("/admin/login", "", Some("/admin/s1/orders"), true, false).unwrap(),
+        guard("/admin/login", "next=/admin/s1/orders", true, false).unwrap(),
         "/admin/s1/orders"
     );
     assert_eq!(
-        guard("/admin/login", "", Some("https://evil.test"), true, false).unwrap(),
+        guard("/admin/login", "next=https%3A%2F%2Fevil.test", true, false).unwrap(),
         "/admin/"
     );
 }
 
 #[test]
 fn setup_is_only_reachable_while_required() {
-    assert_eq!(guard("/admin/setup", "token=x", None, false, true), None);
-    assert_eq!(
-        guard("/admin/setup", "", None, false, false).unwrap(),
-        "/admin/"
-    );
-    assert_eq!(
-        guard("/admin/", "", None, false, false).unwrap(),
-        "/admin/login"
-    );
+    assert_eq!(guard("/admin/setup", "token=x", false, true), None);
+    assert_eq!(guard("/admin/setup", "", false, false).unwrap(), "/admin/");
+    assert_eq!(guard("/admin/", "", false, false).unwrap(), "/admin/login");
 }
 
 #[test]
@@ -374,4 +374,126 @@ fn routes_match_the_shell() {
         shell::preferred_store(&[store("a"), store("b")], Some("c".into())),
         None
     );
+}
+
+#[test]
+fn revoked_only_store_does_not_bounce_back_to_the_picker() {
+    let (fake, client) = signed_in();
+    fake.error("GET /me", 403, "access_denied");
+    let SessionState::SignedIn(info) = client.state() else {
+        panic!()
+    };
+    let store = shell::preferred_store(&info.stores, None).unwrap();
+    let err = block_on(client.store(store).me()).unwrap_err();
+    assert_eq!(shell::leave_store_on(&err, info.stores.len()), None);
+    assert_eq!(shell::leave_store_on(&err, 2).as_deref(), Some("/admin/"));
+    assert_eq!(
+        shell::leave_store_on(&ClientError::Network("down".into()), 2),
+        None
+    );
+}
+
+#[test]
+fn automatic_redirects_settle() {
+    let paths = [
+        "/admin/setup",
+        "/admin/login",
+        "/admin/",
+        "/admin/s1",
+        "/admin/s1/orders",
+        "/admin/s1/x",
+    ];
+    for path in paths {
+        for search in [
+            "",
+            "next=/admin/setup",
+            "next=/admin/login",
+            "next=/admin/s1/orders",
+        ] {
+            for (signed_in, setup) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (mut path, mut search) = (path.to_owned(), search.to_owned());
+                let mut hops = 0;
+                while let Some(next) = guard(&path, &search, signed_in, setup) {
+                    hops += 1;
+                    assert!(hops < 3, "redirect loop at {next}");
+                    let (p, q) = next.split_once('?').unwrap_or((&next, ""));
+                    (path, search) = (p.to_owned(), q.to_owned());
+                }
+            }
+        }
+    }
+    for entry in navigation(&Permissions::new([
+        "read_products".into(),
+        "read_orders".into(),
+    ])) {
+        assert!(matches!(
+            match_path(&store_href("s1", entry.path)),
+            Matched::Page { .. }
+        ));
+    }
+}
+
+#[test]
+fn refresh_waits_before_retrying_a_conflict() {
+    let (fake, client) = signed_in();
+    fake.error("POST /auth/refresh", 409, "refresh_in_progress");
+    fake.reply("POST /auth/refresh", 200, auth("t2"));
+    block_on(client.refresh()).unwrap();
+    assert_eq!(
+        *fake.sleeps.borrow(),
+        [std::time::Duration::from_millis(500)]
+    );
+    assert_eq!(fake.calls("/auth/refresh").len(), 3);
+
+    fake.error("POST /auth/refresh", 409, "refresh_in_progress");
+    fake.error("POST /auth/refresh", 409, "refresh_in_progress");
+    assert!(block_on(client.refresh()).is_err());
+    assert!(client.is_signed_in());
+}
+
+#[test]
+fn login_redirect_keeps_encoded_query_values() {
+    let login = guard("/admin/s1/orders", "q=a%26b%20c%2Bd&x=50%25", false, false).unwrap();
+    let search = login.split_once('?').unwrap().1;
+    assert_eq!(
+        guard("/admin/login", search, true, false).unwrap(),
+        "/admin/s1/orders?q=a%26b%20c%2Bd&x=50%25"
+    );
+    assert_eq!(
+        guard("/admin/login", "next=%2F%2Fevil.test", true, false).unwrap(),
+        "/admin/"
+    );
+}
+
+#[test]
+fn signing_in_again_waits_for_a_pending_logout() {
+    let (fake, client) = signed_in();
+    fake.reply("POST /auth/refresh", 200, auth("t2"));
+    fake.reply("POST /auth/logout", 204, Value::Null);
+    fake.reply("POST /auth/login", 200, auth("t3"));
+    fake.reply("POST /auth/setup", 200, auth("t4"));
+    let stale = client.refresh();
+    let (_, login) = block_on(join(stale, async {
+        let mut poll = Box::pin(client.logout());
+        assert!((&mut poll).now_or_never().is_none());
+        drop(poll);
+        client.login("a@example.com", "pw").await
+    }));
+    login.unwrap();
+    assert!(client.is_signed_in());
+    let order: Vec<_> = fake
+        .calls
+        .borrow()
+        .iter()
+        .map(|c| c.url[API_BASE.len()..].to_owned())
+        .collect();
+    assert_eq!(order[2..], ["/auth/refresh", "/auth/logout", "/auth/login"]);
+
+    fake.reply("POST /auth/logout", 204, Value::Null);
+    drop(client.logout());
+    block_on(client.setup(&SetupRequest::default())).unwrap();
+    let calls = fake.calls.borrow();
+    assert!(calls[calls.len() - 2].url.ends_with("/auth/logout"));
+    assert!(calls[calls.len() - 1].url.ends_with("/auth/setup"));
+    assert!(client.is_signed_in());
 }

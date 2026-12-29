@@ -82,14 +82,8 @@ pub fn match_path(path: &str) -> Matched {
 }
 
 /// Where to send the user instead of `path`, or `None` to render it.
-/// `search` is the raw query string without `?`; `next` is its decoded `next` value.
-pub fn guard(
-    path: &str,
-    search: &str,
-    next: Option<&str>,
-    signed_in: bool,
-    setup_required: bool,
-) -> Option<String> {
+/// `search` is the raw query string without `?`.
+pub fn guard(path: &str, search: &str, signed_in: bool, setup_required: bool) -> Option<String> {
     let home = format!("{BASE_PATH}/");
     match match_path(path) {
         Matched::Page {
@@ -99,7 +93,11 @@ pub fn guard(
         Matched::Page {
             route: Route::Login,
             ..
-        } => signed_in.then(|| next.and_then(safe_next).unwrap_or(home)),
+        } => signed_in.then(|| {
+            query_param(search, "next")
+                .and_then(|next| safe_next(&next))
+                .unwrap_or(home)
+        }),
         _ if signed_in => None,
         Matched::Page {
             route: Route::StorePicker,
@@ -114,6 +112,33 @@ pub fn guard(
             Some(format!("{BASE_PATH}/login?next={}", encode(&target)))
         }
     }
+}
+
+/// Decodes a query value once, as `URLSearchParams` does.
+fn query_param(search: &str, name: &str) -> Option<String> {
+    search.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (decode(key) == name).then(|| decode(value))
+    })
+}
+
+fn decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if hex(i + 1).is_some() && hex(i + 2).is_some() => {
+                out.push((hex(i + 1).unwrap() * 16 + hex(i + 2).unwrap()) as u8);
+                i += 2;
+            }
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Accepts only a same-origin path inside `/admin`.

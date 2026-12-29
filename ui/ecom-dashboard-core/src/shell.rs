@@ -39,6 +39,17 @@ struct App {
 }
 
 impl App {
+    /// Replaces the URL after the current render, unless the user already left.
+    fn redirect(&self, target: String, pathname: Memo<String>) {
+        let from = pathname.get_untracked();
+        let go = self.go.clone();
+        spawn_local(async move {
+            if pathname.try_get_untracked() == Some(from) {
+                go(target, true);
+            }
+        });
+    }
+
     fn page(&self, route: Route, tenant: Option<TenantCtx>, id: Option<String>) -> AnyView {
         let Some(page) = self.pages.get(&route) else {
             return message(text("shell.not_found"));
@@ -88,7 +99,6 @@ fn root(client: AdminClient, pages: Arc<HashMap<Route, PageFn>>) -> impl IntoVie
         guard(
             &pathname.get(),
             &location.search.get(),
-            location.query.with(|query| query.get("next")).as_deref(),
             signed_in,
             app.with_value(|app| app.client.setup_required()),
         )
@@ -124,7 +134,7 @@ fn root(client: AdminClient, pages: Arc<HashMap<Route, PageFn>>) -> impl IntoVie
             let app = app.get_value();
             match screen.get() {
                 None => loading(),
-                Some(Screen::NotFound) => standalone(message(text("shell.not_found"))),
+                Some(Screen::NotFound) => exit_screen(message(text("shell.not_found")), true, app),
                 Some(Screen::Top(route)) if route.is_public() => {
                     standalone(app.page(route, None, None))
                 }
@@ -132,9 +142,7 @@ fn root(client: AdminClient, pages: Arc<HashMap<Route, PageFn>>) -> impl IntoVie
                     if let SessionState::SignedIn(info) = &session
                         && let Some(store) = preferred_store(&info.stores, last_store())
                     {
-                        let go = app.go.clone();
-                        let target = crate::store_href(&store, "");
-                        spawn_local(async move { go(target, true) });
+                        app.redirect(crate::store_href(&store, ""), pathname);
                         return loading();
                     }
                     standalone(view! {
@@ -142,19 +150,14 @@ fn root(client: AdminClient, pages: Arc<HashMap<Route, PageFn>>) -> impl IntoVie
                         {account(app.clone())}
                     })
                 }
-                Some(Screen::Store(store)) => {
-                    let member = matches!(&session, SessionState::SignedIn(info)
-                        if info.stores.iter().any(|known| known.id == store));
-                    if member {
-                        store_shell(app, store, pathname)
-                    } else {
-                        standalone(view! {
-                            {message(text("shell.no_access"))}
-                            <a href=format!("{BASE_PATH}/")>{text("shell.stores")}</a>
-                            {account(app.clone())}
-                        })
+                Some(Screen::Store(store)) => match &session {
+                    SessionState::SignedIn(info)
+                        if info.stores.iter().any(|known| known.id == store) =>
+                    {
+                        store_shell(app, store, info.stores.len(), pathname)
                     }
-                }
+                    _ => exit_screen(message(text("shell.no_access")), true, app),
+                },
             }
         }
     }
@@ -174,6 +177,20 @@ pub(crate) fn preferred_store(stores: &[crate::Store], last: Option<String>) -> 
     }
 }
 
+fn forget_last_store() {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(LAST_STORE);
+    }
+}
+
+fn exit_screen(content: impl IntoView + 'static, choose: bool, app: App) -> AnyView {
+    standalone(view! {
+        {content}
+        {choose.then(|| view! { <a href=format!("{BASE_PATH}/")>{text("shell.stores")}</a> })}
+        {account(app)}
+    })
+}
+
 fn storage() -> Option<web_sys::Storage> {
     window().local_storage().ok().flatten()
 }
@@ -182,7 +199,17 @@ fn last_store() -> Option<String> {
     storage()?.get_item(LAST_STORE).ok().flatten()
 }
 
-fn store_shell(app: App, store: String, pathname: Memo<String>) -> AnyView {
+/// Where a `/me` failure sends the user. `None` keeps them on this store's error screen.
+pub(crate) fn leave_store_on(err: &ClientError, stores: usize) -> Option<String> {
+    (membership_lost(err) && stores > 1).then(|| format!("{BASE_PATH}/"))
+}
+
+fn membership_lost(err: &ClientError) -> bool {
+    matches!(err, ClientError::Api { status: 403, details, .. }
+        if details.get("required_permission").is_none())
+}
+
+fn store_shell(app: App, store: String, stores: usize, pathname: Memo<String>) -> AnyView {
     let attempt = RwSignal::new(0);
     let tenant = RwSignal::new(None::<Result<TenantCtx, ClientError>>);
     let shell_app = StoredValue::new(app);
@@ -195,18 +222,20 @@ fn store_shell(app: App, store: String, pathname: Memo<String>) -> AnyView {
         let api = app.client.store(store.get_value());
         spawn_local(async move {
             let result = api.me().await;
-            if let Err(ClientError::Api {
-                status: 403,
-                details,
-                ..
-            }) = &result
-                && details.get("required_permission").is_none()
-            {
-                if let Some(storage) = storage() {
-                    let _ = storage.remove_item(LAST_STORE);
-                }
-                (app.go)(format!("{BASE_PATH}/"), true);
+            if tenant.is_disposed() {
                 return;
+            }
+            if let Err(err) = &result
+                && membership_lost(err)
+            {
+                forget_last_store();
+                // A store still remembered would be reopened by the picker.
+                if last_store().is_none()
+                    && let Some(target) = leave_store_on(err, stores)
+                {
+                    (app.go)(target, true);
+                    return;
+                }
             }
             if result.is_ok()
                 && let Some(storage) = storage()
@@ -223,7 +252,21 @@ fn store_shell(app: App, store: String, pathname: Memo<String>) -> AnyView {
 
     (move || match tenant.get() {
         None => loading(),
-        Some(Err(_)) => retry(move || attempt.update(|n| *n += 1)),
+        Some(Err(err)) if membership_lost(&err) => exit_screen(
+            message(text("shell.no_access")),
+            false,
+            shell_app.get_value(),
+        ),
+        Some(Err(_)) => exit_screen(
+            view! {
+                <ErrorState
+                    message=text("shell.load_error")
+                    on_retry=Callback::new(move |()| attempt.update(|n| *n += 1))
+                />
+            },
+            false,
+            shell_app.get_value(),
+        ),
         Some(Ok(tenant)) => frame(shell_app.get_value(), tenant, pathname),
     })
     .into_any()
@@ -232,12 +275,7 @@ fn store_shell(app: App, store: String, pathname: Memo<String>) -> AnyView {
 fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
     let nav = navigation(&tenant.permissions);
     let home = nav.first().map(|entry| tenant.href(entry.path));
-    let store_name = tenant
-        .me
-        .stores
-        .iter()
-        .find(|store| store.id == tenant.api.store_id())
-        .map(|store| store.name.clone());
+    let store_name = tenant.me.current.as_ref().map(|store| store.name.clone());
 
     let items = nav
         .into_iter()
@@ -281,7 +319,9 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
         .collect_view();
 
     let go = StoredValue::new(app.go.clone());
-    let switch = (tenant.me.stores.len() > 1).then(|| {
+    let several =
+        matches!(app.client.state(), SessionState::SignedIn(info) if info.stores.len() > 1);
+    let switch = several.then(|| {
         view! {
             <a
                 class="eu-sidebar-item"
@@ -289,9 +329,7 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
                 on:click=move |event: leptos::ev::MouseEvent| {
                     event.prevent_default();
                     event.stop_propagation();
-                    if let Some(storage) = storage() {
-                        let _ = storage.remove_item(LAST_STORE);
-                    }
+                    forget_last_store();
                     go.with_value(|go| go(format!("{BASE_PATH}/"), false));
                 }
             >
@@ -316,8 +354,7 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
                 {move || match match_path(&pathname.get()) {
                     Matched::StoreHome(_) => match home.clone() {
                         Some(target) => {
-                            let go = app.go.clone();
-                            spawn_local(async move { go(target, true) });
+                            app.redirect(target, pathname);
                             loading()
                         }
                         None => message(text("shell.nothing_available")),
@@ -384,7 +421,7 @@ fn message(content: String) -> AnyView {
 
 fn loading() -> AnyView {
     standalone(view! {
-        <div class="eu-card" role="status" aria-busy="true">
+        <div class="eu-card" role="status" aria-busy="true" aria-label=text("shell.loading")>
             <Skeleton/>
             <Skeleton/>
             <Skeleton/>
@@ -398,7 +435,7 @@ fn retry(on_retry: impl Fn() + Send + Sync + 'static) -> AnyView {
     })
 }
 
-// shortcut: tabs refresh independently and fall back to the 409 retry, add Web Locks when that shows up in logs
+// shortcut: tabs serialize refresh with a Web Lock but do not share tokens over BroadcastChannel
 fn schedule_refresh(client: AdminClient) {
     fn arm(client: AdminClient, seen: u64, left: u64) {
         set_timeout(

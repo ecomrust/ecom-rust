@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::future::{LocalBoxFuture, Shared};
@@ -45,6 +46,16 @@ pub struct Response {
 pub trait Transport {
     /// Fails only when no response arrived.
     fn send(&self, request: Request) -> LocalBoxFuture<'static, Result<Response, ClientError>>;
+
+    /// Pauses before a retried refresh. The default returns at once for fakes.
+    fn sleep(&self, _duration: Duration) -> LocalBoxFuture<'static, ()> {
+        async {}.boxed_local()
+    }
+
+    /// Serializes refresh across tabs until the returned guard drops.
+    fn refresh_lock(&self) -> LocalBoxFuture<'static, Option<Box<dyn std::any::Any>>> {
+        async { None }.boxed_local()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +90,7 @@ impl ClientError {
     fn is_transient(&self) -> bool {
         match self {
             Self::Network(_) => true,
-            Self::Api { status, .. } => *status >= 500 || *status == 429,
+            Self::Api { status, .. } => *status >= 500 || *status == 429 || *status == 409,
             Self::Decode(_) => false,
         }
     }
@@ -123,8 +134,8 @@ struct AuthResponse {
 pub struct MeResponse {
     pub user: User,
     pub stores: Vec<Store>,
-    /// Null without a store header; the shape is left to the server.
-    pub current: Value,
+    /// The selected store, or `None` without a store header.
+    pub current: Option<Store>,
     pub permissions: Vec<String>,
 }
 
@@ -176,6 +187,7 @@ struct Inner {
     setup_required: Cell<bool>,
     booted: Cell<bool>,
     refresh: RefCell<Option<SharedRefresh>>,
+    logout: RefCell<Option<Shared<LocalBoxFuture<'static, ()>>>>,
     generation: Cell<u64>,
     expires_in: Cell<u64>,
     refreshes: Cell<u64>,
@@ -190,6 +202,7 @@ impl AdminClient {
             setup_required: Cell::new(false),
             booted: Cell::new(false),
             refresh: RefCell::new(None),
+            logout: RefCell::new(None),
             generation: Cell::new(0),
             expires_in: Cell::new(0),
             refreshes: Cell::new(0),
@@ -252,6 +265,7 @@ impl AdminClient {
     pub async fn login(&self, email: &str, password: &str) -> Result<(), ClientError> {
         let body = json!({ "email": email, "password": password });
         let generation = self.0.generation.get();
+        self.finish_logout().await;
         let auth = self.auth("POST", "/auth/login", Some(body)).await?;
         self.install_if_current(auth, generation)
     }
@@ -268,6 +282,7 @@ impl AdminClient {
     pub async fn setup(&self, request: &SetupRequest) -> Result<(), ClientError> {
         let body = serde_json::to_value(request).map_err(decode)?;
         let generation = self.0.generation.get();
+        self.finish_logout().await;
         let auth = self.auth("POST", "/auth/setup", Some(body)).await?;
         self.0.setup_required.set(false);
         self.install_if_current(auth, generation)
@@ -278,11 +293,36 @@ impl AdminClient {
         self.clear();
         let client = self.clone();
         let pending = self.0.refresh.take();
-        async move {
+        let previous = self.0.logout.take();
+        let logout = async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
             if let Some(pending) = pending {
                 let _ = pending.await;
             }
             let _ = client.auth::<Value>("POST", "/auth/logout", None).await;
+        }
+        .boxed_local()
+        .shared();
+        self.0.logout.replace(Some(logout));
+        let client = self.clone();
+        async move { client.finish_logout().await }
+    }
+
+    /// A login sent before logout lands would lose its fresh cookie.
+    async fn finish_logout(&self) {
+        loop {
+            let pending = self.0.logout.borrow().clone();
+            let Some(pending) = pending else { return };
+            pending.clone().await;
+            let mut slot = self.0.logout.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|current| current.ptr_eq(&pending))
+            {
+                *slot = None;
+            }
         }
     }
 
@@ -296,10 +336,17 @@ impl AdminClient {
                 let client = self.clone();
                 let generation = self.0.generation.get();
                 async move {
+                    let transport = &client.0.transport;
+                    let lock = transport.refresh_lock().await;
+                    if client.0.generation.get() != generation {
+                        return Err(signed_out());
+                    }
                     let mut result = client.auth("POST", "/auth/refresh", None).await;
                     if matches!(&result, Err(err) if err.status() == Some(409)) {
+                        transport.sleep(Duration::from_millis(500)).await;
                         result = client.auth("POST", "/auth/refresh", None).await;
                     }
+                    drop(lock);
                     match result {
                         Ok(auth) => client.install_if_current(auth, generation)?,
                         Err(err) => {
@@ -567,6 +614,26 @@ fn idempotency_key() -> String {
 struct FetchTransport;
 
 impl Transport for FetchTransport {
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()> {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        set_timeout(
+            move || {
+                let _ = tx.send(());
+            },
+            duration,
+        );
+        rx.map(|_| ()).boxed_local()
+    }
+
+    fn refresh_lock(&self) -> LocalBoxFuture<'static, Option<Box<dyn std::any::Any>>> {
+        async move {
+            web_lock("ecom-admin-refresh")
+                .await
+                .map(|guard| Box::new(guard) as _)
+        }
+        .boxed_local()
+    }
+
     fn send(&self, mut request: Request) -> LocalBoxFuture<'static, Result<Response, ClientError>> {
         use leptos::wasm_bindgen::JsCast;
         use wasm_bindgen_futures::JsFuture;
@@ -607,4 +674,38 @@ impl Transport for FetchTransport {
         }
         .boxed_local()
     }
+}
+
+/// Holds a Web Lock until the returned sender drops. web-sys gates LockManager
+/// behind unstable APIs, and insecure origins have none, so it is looked up dynamically.
+async fn web_lock(name: &str) -> Option<futures_channel::oneshot::Sender<()>> {
+    use futures_channel::oneshot::channel;
+    use leptos::wasm_bindgen::{JsCast, JsValue, closure::Closure};
+    use wasm_bindgen_futures::{JsFuture, future_to_promise};
+    use web_sys::js_sys::{Function, Promise, Reflect};
+
+    let navigator = web_sys::window()?.navigator();
+    let locks = Reflect::get(&navigator, &"locks".into())
+        .ok()
+        .filter(JsValue::is_object)?;
+    let request: Function = Reflect::get(&locks, &"request".into())
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    let (granted_tx, granted) = channel();
+    let (release, released) = channel::<()>();
+    let callback = Closure::once_into_js(move || -> Promise {
+        let _ = granted_tx.send(());
+        future_to_promise(async move {
+            let _ = released.await;
+            Ok(JsValue::UNDEFINED)
+        })
+    });
+    let done: Promise = request
+        .call2(&locks, &name.into(), &callback)
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    let held = futures_util::future::select(granted, JsFuture::from(done)).await;
+    matches!(held, futures_util::future::Either::Left((Ok(()), _))).then_some(release)
 }
