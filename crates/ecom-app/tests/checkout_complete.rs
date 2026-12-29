@@ -2682,6 +2682,15 @@ impl ecom_kernel::ports::FulfillmentPort for StalingFulfillment {
     async fn fulfillments(&self, tx: &ecom_kernel::Tx, owner: Uuid) -> Outcome<Vec<ecom_kernel::ports::dto::FulfillmentView>> {
         self.inner.fulfillments(tx, owner).await
     }
+    async fn transfer_owner(&self, tx: &mut ecom_kernel::Tx, cart: Uuid, order: Uuid) -> Outcome<()> {
+        self.inner.transfer_owner(tx, cart, order).await
+    }
+    async fn return_to_cart(&self, tx: &mut ecom_kernel::Tx, order: Uuid, cart: Uuid) -> Outcome<()> {
+        self.inner.return_to_cart(tx, order, cart).await
+    }
+    async fn status_summary(&self, tx: &ecom_kernel::Tx, order: Uuid) -> Outcome<ecom_kernel::ports::dto::FulfillmentSummary> {
+        self.inner.status_summary(tx, order).await
+    }
 }
 
 #[tokio::test]
@@ -2722,4 +2731,57 @@ async fn completion_requotes_a_delivery_quote_staled_midway() {
             assert_eq!(requotes, 1);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placed_order_has_fulfillment() {
+    use std::sync::atomic::Ordering;
+    let (shop, provider) = fake_shop("fulfill@example.com", "Fulfill Shop").await;
+    let variant = live_variant(&shop, "Fulfill Tote", 10).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 2).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let before = cart_of(&shop, &cart_id, &token).await["fulfillments"][0]["id"].clone();
+    assert!(before.is_string());
+
+    // While the payment runs, the draft owns the fulfillment and the cart still shows it.
+    provider.decline.store(true, Ordering::SeqCst);
+    provider.blocked.store(true, Ordering::SeqCst);
+    let attempt = spawn_complete(&shop, &cart_id, &token);
+    eventually(&shop, "fulfillments", "order_id IS NOT NULL", 1).await;
+    assert_eq!(count(&shop, "fulfillment_items", "quantity = 2").await, 1);
+    assert_eq!(cart_of(&shop, &cart_id, &token).await["fulfillments"][0]["id"], before);
+    provider.blocked.store(false, Ordering::SeqCst);
+    let (status, declined) = attempt.await.unwrap();
+    assert_eq!(status, 422, "{declined}");
+
+    assert_eq!(count(&shop, "fulfillments", "1 = 1").await, 0);
+    assert_eq!(count(&shop, "fulfillment_items", "1 = 1").await, 0);
+    assert_eq!(count(&shop, "delivery_rates", "order_id IS NOT NULL").await, 0);
+    assert_eq!(cart_of(&shop, &cart_id, &token).await["fulfillments"][0]["id"], before);
+
+    // An abandoned draft returns its fulfillment when the cart is edited.
+    let cart = Uuid::parse_str(&cart_id).unwrap();
+    let mut tx = begin(&shop).await;
+    let draft = ecom_orders::create_from_cart(&mut tx, cart).await.unwrap().order_id;
+    shop.ports.fulfillment.transfer_owner(&mut tx, cart, draft).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = begin(&shop).await;
+    shop.ports.cart.lock_for_edit(&mut tx, cart).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count(&shop, "fulfillments", "1 = 1").await, 0);
+    assert_eq!(count(&shop, "delivery_rates", "order_id IS NOT NULL").await, 0);
+
+    provider.decline.store(false, Ordering::SeqCst);
+    let (first, second) = tokio::join!(complete(&shop, &cart_id, &token), complete(&shop, &cart_id, &token));
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(second.0, 200, "{}", second.1);
+    assert_eq!(first.1["order"]["id"], second.1["order"]["id"]);
+    assert_eq!(count(&shop, "fulfillments", "status = 'unfulfilled'").await, 1);
+    assert_eq!(count(&shop, "fulfillment_items", "finalized AND quantity = 2").await, 1);
+    assert_eq!(count(&shop, "orders", "fulfillment_status = 'unfulfilled'").await, 1);
+    let order = Uuid::parse_str(first.1["order"]["id"].as_str().unwrap()).unwrap();
+    let tx = begin(&shop).await;
+    let views = shop.ports.fulfillment.fulfillments(&tx, order).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(serde_json::json!(views[0].id), before);
 }

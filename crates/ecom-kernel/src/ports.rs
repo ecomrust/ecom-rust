@@ -325,6 +325,20 @@ pub mod dto {
         pub delivery_rates: Vec<DeliveryRateView>,
     }
 
+    #[derive(Clone, Debug, Default)]
+    pub struct FulfillmentSummary {
+        pub statuses: Vec<String>,
+        pub backordered: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct OrderState {
+        pub status: String,
+        pub number: String,
+        /// Whether checkout payment is still owed.
+        pub unpaid: bool,
+    }
+
     #[derive(Clone, Debug)]
     pub struct DeliveryRateView {
         pub id: Uuid,
@@ -506,6 +520,16 @@ pub trait OrderPort: Send + Sync {
     async fn for_cart(&self, tx: &Tx, cart: Uuid) -> Result<Option<PlacedOrders>, WorkflowError>;
     async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError>;
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
+    /// Lock the order row, which every fulfillment write takes before stock levels.
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
+    /// Recompute the order's fulfillment status.
+    async fn refresh_status(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, ports, id);
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -585,6 +609,21 @@ pub trait FulfillmentPort: Send + Sync {
     ) -> Result<Vec<FulfillmentView>, WorkflowError> {
         let _ = (tx, owner);
         Ok(Vec::new())
+    }
+    /// Move the cart's fulfillment onto its new draft order. The caller has locked the cart.
+    async fn transfer_owner(&self, tx: &mut Tx, cart: Uuid, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, cart, order);
+        Ok(())
+    }
+    /// Undo `transfer_owner` before a draft order is deleted.
+    async fn return_to_cart(&self, tx: &mut Tx, order: Uuid, cart: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, order, cart);
+        Ok(())
+    }
+    /// The order's fulfillment statuses and whether a live item is backordered.
+    async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<dto::FulfillmentSummary, WorkflowError> {
+        let _ = (tx, order);
+        Ok(dto::FulfillmentSummary::default())
     }
 }
 

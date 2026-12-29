@@ -2,6 +2,7 @@
 
 mod calculator;
 mod config;
+mod fulfill;
 mod quoting;
 mod sql;
 
@@ -9,12 +10,14 @@ use std::sync::Arc;
 
 use ecom_kernel::ports::FulfillmentPort;
 use ecom_kernel::ports::dto::{
-    DeliveryPlan, DeliveryRateView, FulfillmentView, PurchaseView, Requirement, StockLine,
+    DeliveryPlan, DeliveryRateView, FulfillmentSummary, FulfillmentView, PurchaseView, Requirement,
+    StockLine,
 };
 use ecom_kernel::{Db, Plugins, TenantContext, Tx};
 use uuid::Uuid;
 
 pub use config::*;
+pub use fulfill::*;
 use sql::Result;
 
 #[derive(Clone)]
@@ -40,7 +43,7 @@ impl FulfillmentPort for Fulfillment {
     }
 
     async fn finalize(&self, tx: &mut Tx, order: Uuid) -> Result<()> {
-        quoting::finalize(tx, order).await
+        fulfill::finalize(tx, order).await
     }
 
     async fn stock_lines(&self, tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {
@@ -77,5 +80,17 @@ impl FulfillmentPort for Fulfillment {
 
     async fn fulfillments(&self, tx: &Tx, owner: Uuid) -> Result<Vec<FulfillmentView>> {
         quoting::fulfillments(tx, owner).await
+    }
+
+    async fn transfer_owner(&self, tx: &mut Tx, cart: Uuid, order: Uuid) -> Result<()> {
+        fulfill::transfer_owner(tx, cart, order).await
+    }
+
+    async fn return_to_cart(&self, tx: &mut Tx, order: Uuid, cart: Uuid) -> Result<()> {
+        fulfill::return_to_cart(tx, order, cart).await
+    }
+
+    async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<FulfillmentSummary> {
+        fulfill::status_summary(tx, order).await
     }
 }

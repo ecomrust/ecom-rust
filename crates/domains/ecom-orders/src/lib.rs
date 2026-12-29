@@ -5,7 +5,7 @@ mod sql;
 use std::str::FromStr;
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{PlacedOrders, PurchaseView, WorkflowError};
+use ecom_kernel::ports::dto::{FulfillmentSummary, OrderState, PlacedOrders, PurchaseView, WorkflowError};
 use ecom_kernel::ports::{OrderPort, Ports};
 use ecom_kernel::Tx;
 use rust_decimal::Decimal;
@@ -27,6 +27,7 @@ pub struct OrderBody {
     pub number: String,
     pub status: String,
     pub payment_status: String,
+    pub fulfillment_status: Option<String>,
     pub cart_id: Option<Uuid>,
     pub email: Option<String>,
     pub currency: String,
@@ -428,7 +429,7 @@ async fn read_orders(tx: &Tx, only: Option<Uuid>, drafts: bool) -> Result<Vec<Or
         (false, true) => "",
     };
     let sql = format!(
-        "SELECT id, number, status, payment_status, cart_id, email, currency, total, total_quantity, \
+        "SELECT id, number, status, payment_status, fulfillment_status, cart_id, email, currency, total, total_quantity, \
          item_total, delivery_total, discount_total, additional_tax_total, {}, {}, {} \
          FROM orders WHERE store_id = $1{filter} ORDER BY created_at DESC, id DESC",
         stamp("completed_at"),
@@ -446,6 +447,7 @@ async fn read_orders(tx: &Tx, only: Option<Uuid>, drafts: bool) -> Result<Vec<Or
                 number: text("number")?,
                 status: text("status")?,
                 payment_status: text("payment_status")?,
+                fulfillment_status: opt("fulfillment_status")?,
                 cart_id: opt_uuid(dialect, row, "cart_id").map_err(parse_err)?,
                 email: opt("email")?,
                 currency: text("currency")?,
@@ -650,8 +652,94 @@ async fn ecom_payments_in_flight(tx: &Tx, order_id: Uuid) -> Result<bool, Workfl
     Ok(row.is_some())
 }
 
+fn fulfillment_status(order: &str, summary: &FulfillmentSummary) -> Option<&'static str> {
+    if summary.statuses.is_empty() {
+        return None;
+    }
+    if summary.backordered {
+        return Some("backorder");
+    }
+    let live: Vec<&str> = summary
+        .statuses
+        .iter()
+        .map(String::as_str)
+        .filter(|status| *status != "canceled")
+        .collect();
+    Some(match live.first() {
+        None if order == "canceled" => "canceled",
+        None => "unfulfilled",
+        Some(first) if live.iter().all(|status| status == first) => match *first {
+            "fulfilled" => "fulfilled",
+            "delivered" => "delivered",
+            _ => "unfulfilled",
+        },
+        Some(_) => "partial",
+    })
+}
+
+/// Whether completed payments and payments awaiting a manual capture fall short of the total.
+async fn unpaid(tx: &Tx, order_id: Uuid, payment_status: &str, total: Decimal) -> Result<bool, WorkflowError> {
+    if matches!(payment_status, "paid" | "overcharged" | "partially_refunded") || total <= Decimal::ZERO {
+        return Ok(false);
+    }
+    let dialect = tx.dialect();
+    let rows = tx
+        .conn()
+        .query_all_raw(ids_statement(
+            dialect,
+            "SELECT p.amount, p.status, m.capture_method FROM payments p \
+             LEFT JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
+             WHERE p.store_id = $1 AND p.order_id = $2 AND p.status IN ('completed', 'pending')",
+            &[tx.store_id(), order_id],
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut covered = Decimal::ZERO;
+    for row in rows {
+        let status: String = row.try_get("", "status").map_err(db_err)?;
+        let capture: Option<String> = row.try_get("", "capture_method").map_err(db_err)?;
+        if status == "pending" && !matches!(capture.as_deref(), None | Some("manual" | "on_dispatch")) {
+            continue;
+        }
+        covered += Decimal::from_str(&money_text(dialect, &row, "amount")?).map_err(|e| parse_err(e.to_string()))?;
+    }
+    Ok(covered < total)
+}
+
 #[async_trait::async_trait]
 impl OrderPort for Orders {
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<OrderState, WorkflowError> {
+        let status = lock_status(tx, id).await?;
+        let body = read_orders(tx, Some(id), true).await?.pop().ok_or_else(missing)?;
+        let total = Decimal::from_str(&body.total).map_err(|e| parse_err(e.to_string()))?;
+        Ok(OrderState {
+            unpaid: unpaid(tx, id, &body.payment_status, total).await?,
+            status,
+            number: body.number,
+        })
+    }
+
+    async fn refresh_status(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
+        let status = status_of(tx, id).await?;
+        let summary = ports.fulfillment.status_summary(tx, id).await?;
+        let next: Option<String> = fulfillment_status(&status, &summary).map(str::to_string);
+        let dialect = tx.dialect();
+        let sql = match dialect {
+            Dialect::Postgres => "UPDATE orders SET fulfillment_status = $3 WHERE store_id = $1::uuid AND id = $2::uuid",
+            Dialect::Sqlite => "UPDATE orders SET fulfillment_status = ?3 WHERE store_id = ?1 AND id = ?2",
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [uuid_val(dialect, tx.store_id()), uuid_val(dialect, id), next.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+
     async fn create_from_cart(
         &self,
         tx: &mut Tx,

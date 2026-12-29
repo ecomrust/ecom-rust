@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 41] = [
+const TENANT_TABLES: [&str; 44] = [
     "channels",
     "markets",
     "outbox_events",
@@ -36,6 +36,9 @@ const TENANT_TABLES: [&str; 41] = [
     "delivery_zones",
     "delivery_zone_members",
     "delivery_rates",
+    "fulfillments",
+    "fulfillment_items",
+    "deliveries",
     "orders",
     "line_items",
     "stock_reservations",
@@ -315,6 +318,18 @@ async fn seed_commerce_rows(
         format!(
             "INSERT INTO delivery_rates (id, store_id, cart_id, fulfillment_id, delivery_method_id, name, currency, created_at, updated_at) \
              VALUES ('{method_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{method_id}'::uuid, '{method_id}'::uuid, 'Standard', 'USD', now(), now())"
+        ),
+        format!(
+            "INSERT INTO fulfillments (id, store_id, order_id, sequence, number, stock_location_id, currency, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 1, 'R{tag}-F1', '{order_id}'::uuid, 'USD', now(), now())"
+        ),
+        format!(
+            "INSERT INTO fulfillment_items (id, store_id, fulfillment_id, line_item_id, variant_id, order_id, quantity, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{line_id}'::uuid, '{variant_id}'::uuid, '{order_id}'::uuid, 1, now(), now())"
+        ),
+        format!(
+            "INSERT INTO deliveries (id, store_id, fulfillment_id, tracking_number, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 'TRACK{tag}', now(), now())"
         ),
         format!(
             "INSERT INTO carts (id, store_id, channel_id, market_id, token_hash, created_at, updated_at) \
