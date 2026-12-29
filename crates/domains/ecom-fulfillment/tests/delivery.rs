@@ -438,3 +438,6 @@ async fn shipping_guest_quotes_currencies_without_decimals() {
     let calls = recorder.calls.lock().unwrap();
     assert_eq!(calls[0].payload[0]["calculator_amount"]["amount"], "500");
 }
+
+#[path = "delivery/fulfill.rs"]
+mod fulfill;

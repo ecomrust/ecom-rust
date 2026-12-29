@@ -615,30 +615,6 @@ pub(crate) async fn requirements(tx: &Tx, cart: Uuid) -> Result<Vec<Requirement>
     Ok(vec![Requirement { code: code.into() }])
 }
 
-/// Moves the cart's rates onto its order. Running it again changes nothing.
-pub(crate) async fn finalize(tx: &mut Tx, order: Uuid) -> Result<()> {
-    let Some(row) = one(
-        tx,
-        "SELECT cart_id FROM orders WHERE store_id = $1 AND id = $2",
-        vec![order.into()],
-    )
-    .await?
-    else {
-        return Err(WorkflowError::new("not_found", "order was not found"));
-    };
-    let Some(cart) = sql::opt_id(&row, "cart_id")? else {
-        return Ok(());
-    };
-    exec(
-        tx,
-        "UPDATE delivery_rates SET order_id = $3, cart_id = NULL, updated_at = now() \
-         WHERE store_id = $1 AND cart_id = $2",
-        vec![cart.into(), order.into()],
-    )
-    .await?;
-    Ok(())
-}
-
 pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {
     all(
         tx,

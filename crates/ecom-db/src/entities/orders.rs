@@ -44,6 +44,7 @@ pub struct Model {
     pub number: String,
     pub status: String,
     pub payment_status: String,
+    pub fulfillment_status: Option<String>,
     pub cart_id: Option<Uuid>,
     pub order_group_id: Option<Uuid>,
     pub seller_id: Option<Uuid>,

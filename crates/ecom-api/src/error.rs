@@ -244,6 +244,43 @@ impl ApiError {
                 "Rate is not on this fulfillment",
             )
             .with_field("selected_delivery_rate_id", "is not on this fulfillment"),
+            "order_not_paid" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "order_not_paid",
+                "Order is not paid",
+            ),
+            "backordered_units" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "backordered_units",
+                "Some units are backordered",
+            ),
+            "dispatch_in_progress" => Self::new(
+                StatusCode::CONFLICT,
+                "dispatch_in_progress",
+                "Fulfillment is being dispatched",
+            ),
+            "order_not_placed" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "order_not_placed",
+                "Order is not placed",
+            ),
+            "cannot_fulfill" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cannot_fulfill",
+                "Fulfillment cannot be fulfilled",
+            ),
+            "not_in_fulfillment" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_in_fulfillment",
+                "Item is not in this fulfillment",
+            )
+            .with_field("items", "names an item outside this fulfillment"),
+            "insufficient_quantity" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "insufficient_quantity",
+                "More units than the fulfillment holds",
+            )
+            .with_field("items", "exceeds the fulfillment quantity"),
             "checkout_incomplete" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "checkout_incomplete",

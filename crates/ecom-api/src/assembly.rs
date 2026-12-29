@@ -11,9 +11,11 @@ pub fn commerce_ports(db: Db, plugins: Arc<Plugins>) -> Ports {
     ports.catalog_domain = Arc::new(ecom_catalog::Catalog);
     ports.inventory = Arc::new(ecom_inventory::Inventory::new(db.clone()));
     ports.pricing = Arc::new(ecom_pricing::Pricing);
-    ports.cart = Arc::new(ecom_checkout::Checkout);
     ports.order = Arc::new(ecom_orders::Orders);
     ports.fulfillment = Arc::new(ecom_fulfillment::Fulfillment::new(db.clone(), plugins.clone()));
+    ports.cart = Arc::new(ecom_checkout::Checkout {
+        fulfillment: ports.fulfillment.clone(),
+    });
     ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins));
     ports.customer = Arc::new(ecom_customers::Customers);
     ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files_root));

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
-use ecom_kernel::ports::{CartPort, Ports};
+use ecom_kernel::ports::{CartPort, FulfillmentPort, Ports};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
 use rust_decimal::Decimal;
@@ -86,8 +86,11 @@ pub struct AddressInput {
     pub state_code: Option<String>,
 }
 
+/// The cart port, holding fulfillment so edits can return a discarded draft's fulfillment.
 #[derive(Clone)]
-pub struct Checkout;
+pub struct Checkout {
+    pub fulfillment: std::sync::Arc<dyn FulfillmentPort>,
+}
 
 fn db_err(err: sea_orm::DbErr) -> WorkflowError {
     WorkflowError::new("internal_error", err.to_string())
@@ -187,7 +190,7 @@ pub async fn add_item(
             "quantity is invalid",
         ));
     }
-    guard_edit(tx, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -291,7 +294,7 @@ pub async fn update(
     cart_id: Uuid,
     patch: UpdateCart,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
     if let Some(email) = patch.email.as_deref() {
         let email = email.trim().to_ascii_lowercase();
         if email.is_empty() || email.len() > 254 || !email.contains('@') {
@@ -383,7 +386,7 @@ pub async fn associate(
     customer_id: Uuid,
     email: &str,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -530,7 +533,7 @@ async fn exists(tx: &Tx, statement: Statement) -> Result<bool, WorkflowError> {
 }
 
 /// Lock the cart and refuse edits while it is completed or being completed.
-async fn guard_edit(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, cart_id: Uuid) -> Result<(), WorkflowError> {
     lock_cart(tx, cart_id).await?;
     let completed = stmt(
         tx,
@@ -568,7 +571,7 @@ async fn guard_edit(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
             if draft_is_live(tx, cart_id, order_id).await? {
                 return Err(in_progress());
             }
-            rollback_draft(tx, cart_id, order_id).await?;
+            rollback_draft(tx, fulfillment, cart_id, order_id).await?;
             let still = stmt(
                 tx,
                 "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
@@ -640,7 +643,12 @@ async fn draft_is_live(tx: &Tx, cart_id: Uuid, order_id: Uuid) -> Result<bool, W
 }
 
 /// Discard a draft that holds no money and reopen its cart. The caller holds the cart lock.
-async fn rollback_draft(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), WorkflowError> {
+async fn rollback_draft(
+    tx: &mut Tx,
+    fulfillment: &dyn FulfillmentPort,
+    cart_id: Uuid,
+    order_id: Uuid,
+) -> Result<(), WorkflowError> {
     let draft = stmt(
         tx,
         "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid AND status = 'draft'",
@@ -667,6 +675,7 @@ async fn rollback_draft(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<()
     if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
         return Ok(());
     }
+    fulfillment.return_to_cart(tx, order_id, cart_id).await?;
     let values = [
         uuid_val(dialect, cart_id),
         uuid_val(dialect, tx.store_id()),
@@ -1091,6 +1100,20 @@ async fn load_body(
     })
 }
 
+/// The order's shipping address and its id.
+pub async fn order_shipping_address(tx: &Tx, order_id: Uuid) -> Result<Option<(Uuid, AddressInput)>, WorkflowError> {
+    let row = tx
+        .conn()
+        .query_one_raw(sql::query(tx, "SELECT ship_address_id FROM orders WHERE store_id = $1 AND id = $2", vec![order_id.into()]))
+        .await
+        .map_err(db_err)?;
+    let Some(row) = row else { return Ok(None) };
+    let Some(id) = opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)? else {
+        return Ok(None);
+    };
+    Ok(load_address(tx, id).await?.map(|address| (id, address)))
+}
+
 async fn load_address(tx: &Tx, id: Uuid) -> Result<Option<AddressInput>, WorkflowError> {
     let sql = "SELECT first_name, last_name, address1, address2, city, postal_code, country_code, state_code \
                FROM addresses WHERE store_id = $1 AND id = $2";
@@ -1395,7 +1418,7 @@ impl CartPort for Checkout {
     }
 
     async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        guard_edit(tx, id).await?;
+        guard_edit(tx, &*self.fulfillment, id).await?;
         self.cart(tx, id).await
     }
 
@@ -1595,7 +1618,7 @@ async fn complete_once(
         if draft_is_live(&tx, cart_id, existing.order_id).await? {
             live = Some(existing);
         } else {
-            rollback_draft(&mut tx, cart_id, existing.order_id).await?;
+            rollback_draft(&mut tx, &*ports.fulfillment, cart_id, existing.order_id).await?;
         }
     }
     let draft = match live {
@@ -1648,7 +1671,9 @@ async fn complete_once(
             }
             let view = ports.cart.cart(&tx, cart_id).await?;
             mark_completing(&mut tx, cart_id).await?;
-            ports.order.create_from_cart(&mut tx, &view).await?
+            let draft = ports.order.create_from_cart(&mut tx, &view).await?;
+            ports.fulfillment.transfer_owner(&mut tx, cart_id, draft.order_id).await?;
+            draft
         }
     };
     ports.payment.sync_owner(&mut tx, draft.order_id).await?;
@@ -1662,12 +1687,12 @@ async fn complete_once(
         let outcome = match ports.payment.process(ctx, draft.order_id).await {
             Ok(outcome) => outcome,
             Err(err) if err.code == "payment_failed" => {
-                abandon_draft(db, ctx, cart_id, draft.order_id).await?;
+                abandon_draft(db, ports, ctx, cart_id, draft.order_id).await?;
                 return Err(err);
             }
             Err(err) if err.code == "no_payment_found" => {
                 // Another complete of this draft saw the payment fail and discarded it.
-                if abandon_draft(db, ctx, cart_id, draft.order_id).await? {
+                if abandon_draft(db, ports, ctx, cart_id, draft.order_id).await? {
                     return Err(err);
                 }
                 return Err(WorkflowError::new("payment_failed", "payment failed"));
@@ -1690,7 +1715,7 @@ async fn complete_once(
     }
     let free = outcome.status == "not_required" && Decimal::from_str(&body.total).is_ok_and(|t| t.is_zero());
     if !free && outcome.status != "pending" && outcome.status != "completed" && outcome.status != "covered" {
-        abandon_draft(db, ctx, cart_id, draft.order_id).await?;
+        abandon_draft(db, ports, ctx, cart_id, draft.order_id).await?;
         return Err(WorkflowError::new("payment_failed", "payment failed"));
     }
 
@@ -1700,6 +1725,7 @@ async fn complete_once(
 /// Roll back a failed draft. Returns whether the draft still existed.
 async fn abandon_draft(
     db: &Db,
+    ports: &Ports,
     ctx: &TenantContext,
     cart_id: Uuid,
     order_id: Uuid,
@@ -1719,7 +1745,7 @@ async fn abandon_draft(
         ),
     )
     .await?;
-    rollback_draft(&mut tx, cart_id, order_id).await?;
+    rollback_draft(&mut tx, &*ports.fulfillment, cart_id, order_id).await?;
     tx.commit()
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
@@ -1757,6 +1783,7 @@ async fn finish_order(
     ports.inventory.allocate(&mut tx, order_id, &items).await?;
     ports.fulfillment.finalize(&mut tx, order_id).await?;
     ports.order.complete(&mut tx, order_id).await?;
+    ports.order.refresh_status(&mut tx, ports, order_id).await?;
     finalize_cart(&mut tx, cart_id).await?;
     let placed = load_placed(&tx, order_id).await?;
     tx.commit()

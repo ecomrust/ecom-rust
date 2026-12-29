@@ -204,6 +204,22 @@ fn pricing_routes_declare_their_access() {
 }
 
 #[test]
+fn fulfillment_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    for (method, path, key) in [
+        (".get(", "/orders/{id}/fulfillments", "read_fulfillments"),
+        (".post(", "/orders/{id}/fulfillments/{fulfillment_id}/fulfill", "write_fulfillments"),
+        (".patch(", "/orders/{id}/fulfillments/{fulfillment_id}", "write_fulfillments"),
+        (".post(", "/orders/{id}/fulfillments/{fulfillment_id}/mark_delivered", "write_fulfillments"),
+        (".post(", "/orders/{id}/fulfillments/{fulfillment_id}/cancel", "write_fulfillments"),
+    ] {
+        let registration = format!("{method}\n            \"{path}\"");
+        let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);
+        assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
+    }
+}
+
+#[test]
 fn payment_routes_declare_their_access() {
     let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
     for (method, path, key) in [

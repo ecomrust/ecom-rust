@@ -23,7 +23,19 @@ pub(crate) async fn record(
     reason: Option<&str>,
     order_id: Option<Uuid>,
 ) -> Result<(), WorkflowError> {
-    insert(tx, level_id, kind, quantity, reason, order_id, None).await
+    insert(tx, level_id, kind, quantity, reason, order_id, None, None).await
+}
+
+/// Record a movement caused by an order's fulfillment.
+pub(crate) async fn fulfillment(
+    tx: &Tx,
+    level_id: Uuid,
+    kind: &str,
+    quantity: i32,
+    order_id: Uuid,
+    fulfillment_id: Uuid,
+) -> Result<(), WorkflowError> {
+    insert(tx, level_id, kind, quantity, None, Some(order_id), None, Some(fulfillment_id)).await
 }
 
 async fn insert(
@@ -34,6 +46,7 @@ async fn insert(
     reason: Option<&str>,
     order_id: Option<Uuid>,
     transfer_id: Option<Uuid>,
+    fulfillment_id: Option<Uuid>,
 ) -> Result<(), WorkflowError> {
     if quantity == 0 {
         return Ok(());
@@ -42,8 +55,8 @@ async fn insert(
     exec(
         tx,
         "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, reason, order_id, \
-         stock_transfer_id, actor_type, actor_id, created_at, updated_at) \
-         VALUES ($2, $1, $3, $4, $5, $6, $7, $8, $9, $10, now(), now())",
+         stock_transfer_id, fulfillment_id, actor_type, actor_id, created_at, updated_at) \
+         VALUES ($2, $1, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), now())",
         args![
             Uuid::now_v7(),
             level_id,
@@ -52,6 +65,7 @@ async fn insert(
             reason.map(str::to_string),
             order_id,
             transfer_id,
+            fulfillment_id,
             actor_type,
             actor_id
         ],
@@ -95,6 +109,7 @@ pub(crate) async fn transfer(
         Some(reason),
         None,
         Some(transfer_id),
+        None,
     )
     .await
 }

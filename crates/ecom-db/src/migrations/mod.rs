@@ -15,6 +15,7 @@ mod m20261229_000014_lease_outbox;
 mod m20261229_000030_stock_ledger;
 mod m20261229_000035_delivery_rates;
 mod m20261229_000040_stock_transfers;
+mod m20261229_000045_fulfillments;
 mod m20261229_000050_promotions;
 mod m20261229_000055_payment_references;
 mod m20261229_000056_payment_captures_refunds;
@@ -44,6 +45,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000030_stock_ledger::Migration),
             Box::new(m20261229_000035_delivery_rates::Migration),
             Box::new(m20261229_000040_stock_transfers::Migration),
+            Box::new(m20261229_000045_fulfillments::Migration),
             Box::new(m20261229_000050_promotions::Migration),
             Box::new(m20261229_000055_payment_references::Migration),
             Box::new(m20261229_000056_payment_captures_refunds::Migration),
