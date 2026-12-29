@@ -177,6 +177,73 @@ fn concurrent_401s_share_one_refresh_and_retry_once() {
 }
 
 #[test]
+fn keyed_request_reuses_key() {
+    let (fake, client) = signed_in();
+    let store = client.store("s1");
+    let path = "/orders/o1/refunds";
+    let call = "POST /orders/o1/refunds";
+    let body = || Some(json!({ "payment_id": "p1", "amount": "500" }));
+    fake.push(call, Err(ClientError::Network("down".into())));
+    for _ in 0..3 {
+        fake.reply(call, 201, json!({ "id": "r1" }));
+    }
+
+    let key = new_idempotency_key();
+    assert_ne!(key, new_idempotency_key());
+    let lost = block_on(store.request_with_key::<Value>("POST", path, body(), &key));
+    assert_eq!(lost.unwrap_err().code(), "network_error");
+    block_on(store.request_with_key::<Value>("POST", path, body(), &key)).unwrap();
+    for _ in 0..2 {
+        block_on(store.request::<Value>("POST", path, body())).unwrap();
+    }
+
+    let posts = fake.calls(path);
+    assert_eq!(posts.len(), 4);
+    assert_eq!(posts[0].header("Idempotency-Key"), Some(key.as_str()));
+    assert_eq!(posts[1].header("Idempotency-Key"), Some(key.as_str()));
+    assert_eq!(posts[0].body, posts[1].body);
+    let fresh = posts[2].header("Idempotency-Key").unwrap();
+    assert_ne!(fresh, key);
+    assert_ne!(posts[3].header("Idempotency-Key").unwrap(), fresh);
+
+    let long = "k".repeat(256);
+    for bad in ["", "two words", "clé", long.as_str()] {
+        let err = block_on(store.request_with_key::<Value>("POST", path, body(), bad)).unwrap_err();
+        assert_eq!(err.code(), "invalid_idempotency_key");
+    }
+    assert_eq!(fake.calls(path).len(), 4);
+}
+
+#[test]
+fn keyed_request_survives_refresh() {
+    let (fake, client) = signed_in();
+    fake.error("POST /orders/o1/refunds", 401, "invalid_token");
+    fake.reply("POST /auth/refresh", 200, auth("t2"));
+    fake.reply("POST /orders/o1/refunds", 201, json!({ "id": "r1" }));
+
+    let store = client.store("s1");
+    block_on(store.request_with_key::<Value>(
+        "POST",
+        "/orders/o1/refunds",
+        Some(json!({ "payment_id": "p1", "amount": "500" })),
+        "held-refund-key",
+    ))
+    .unwrap();
+
+    let posts = fake.calls("/orders/o1/refunds");
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[1].header("Authorization"), Some("Bearer t2"));
+    for post in &posts {
+        assert_eq!(post.header("Idempotency-Key"), Some("held-refund-key"));
+    }
+    assert!(
+        fake.calls("/auth/refresh")[1]
+            .header("Idempotency-Key")
+            .is_none()
+    );
+}
+
+#[test]
 fn uploads_and_me_use_the_contract_headers() {
     let (fake, client) = signed_in();
     fake.reply("POST /files", 201, json!({ "id": "f1" }));
