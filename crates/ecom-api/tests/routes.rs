@@ -218,3 +218,18 @@ fn fulfillment_routes_declare_their_access() {
         assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
     }
 }
+
+#[test]
+fn payment_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    for (method, path, key) in [
+        (".post(", "/orders/{id}/payments/{payment_id}/capture", "write_payments"),
+        (".post(", "/orders/{id}/payments/{payment_id}/void", "write_payments"),
+        (".get(", "/orders/{id}/refunds", "read_refunds"),
+        (".post(", "/orders/{id}/refunds", "write_refunds"),
+    ] {
+        let registration = format!("{method}\n            \"{path}\"");
+        let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);
+        assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
+    }
+}

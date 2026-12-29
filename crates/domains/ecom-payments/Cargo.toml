@@ -17,6 +17,7 @@ ecom-types = { path = "../../ecom-types" }
 rust_decimal = { workspace = true }
 sea-orm = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 tracing = "0.1.45"
 uuid = { workspace = true }
 

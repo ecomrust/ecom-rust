@@ -1205,6 +1205,7 @@ async fn evaluate(
         out.push(req("delivery", "delivery_method_required"));
     }
     let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
+    // A zero total needs no payment; completion reports it as not_required.
     if amount > Decimal::ZERO {
         if !has_checkout_payment(tx, cart_id).await? {
             out.push(req("payment", "payment_required"));
@@ -1436,8 +1437,14 @@ impl CartPort for Checkout {
             .collect())
     }
 
-    async fn complete_after_payment(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
-        finalize_cart(tx, id).await
+    async fn complete_after_payment(
+        &self,
+        db: &Db,
+        ports: &Ports,
+        ctx: &TenantContext,
+        id: Uuid,
+    ) -> Result<(), WorkflowError> {
+        complete_as(db, ports, ctx, id, None, None).await.map(|_| ())
     }
 }
 
@@ -1460,9 +1467,33 @@ pub async fn complete(
     customer_id: Option<Uuid>,
     expected_total: Option<&str>,
 ) -> Result<CompletedOrder, WorkflowError> {
+    complete_as(db, ports, ctx, cart_id, Some((token, customer_id)), expected_total).await
+}
+
+/// The shopper's cart token and customer. `None` is a trusted caller such as a payment webhook.
+type Shopper<'a> = Option<(Option<&'a str>, Option<Uuid>)>;
+
+async fn authorize_shopper(tx: &Tx, cart_id: Uuid, shopper: Shopper<'_>) -> Result<(), WorkflowError> {
+    match shopper {
+        Some((token, customer_id)) => authorize(tx, cart_id, token, customer_id).await,
+        None => load_access(tx, cart_id)
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| WorkflowError::new("not_found", "cart was not found")),
+    }
+}
+
+async fn complete_as(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    shopper: Shopper<'_>,
+    expected_total: Option<&str>,
+) -> Result<CompletedOrder, WorkflowError> {
     let changed = || WorkflowError::new("cart_changed", "cart delivery keeps changing");
     for _ in 0..4 {
-        let attempt = complete_once(db, ports, ctx, cart_id, token, customer_id, expected_total).await;
+        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected_total).await;
         match attempt {
             Err(err) if err.code == delivery::STALE => {
                 match refresh_delivery(db, ports, ctx, cart_id).await {
@@ -1481,15 +1512,14 @@ async fn complete_once(
     ports: &Ports,
     ctx: &TenantContext,
     cart_id: Uuid,
-    token: Option<&str>,
-    customer_id: Option<Uuid>,
+    shopper: Shopper<'_>,
     expected_total: Option<&str>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let tx = db
         .begin(ctx)
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-    if let Err(err) = authorize(&tx, cart_id, token, customer_id).await {
+    if let Err(err) = authorize_shopper(&tx, cart_id, shopper).await {
         let _ = tx.rollback().await;
         return Err(err);
     }
@@ -1567,7 +1597,7 @@ async fn complete_once(
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     lock_cart(&mut tx, cart_id).await?;
-    authorize(&tx, cart_id, token, customer_id).await?;
+    authorize_shopper(&tx, cart_id, shopper).await?;
     match replay_complete(&tx, ports, cart_id).await? {
         Replay::Placed(placed) => {
             tx.commit()
@@ -1683,7 +1713,8 @@ async fn complete_once(
             "payment outcome is unknown",
         ));
     }
-    if outcome.status != "pending" && outcome.status != "completed" && outcome.status != "covered" {
+    let free = outcome.status == "not_required" && Decimal::from_str(&body.total).is_ok_and(|t| t.is_zero());
+    if !free && outcome.status != "pending" && outcome.status != "completed" && outcome.status != "covered" {
         abandon_draft(db, ports, ctx, cart_id, draft.order_id).await?;
         return Err(WorkflowError::new("payment_failed", "payment failed"));
     }

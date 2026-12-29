@@ -301,6 +301,24 @@ impl ApiError {
                 "payment_in_flight",
                 "Payment is still processing",
             ),
+            code @ ("payment_in_progress" | "capture_in_flight") => {
+                Self::new(StatusCode::CONFLICT, code, "Payment is still processing")
+            }
+            "refund_amount_exceeds_balance" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refund_amount_exceeds_balance",
+                "The refund is more than the remaining balance",
+            )
+            .with_field("amount", "is more than the remaining balance"),
+            code @ ("payment_not_capturable"
+            | "payment_not_voidable"
+            | "payment_not_refundable"
+            | "capture_exceeds_payment_amount"
+            | "capture_exceeds_amount_owed"
+            | "partial_capture_unsupported"
+            | "currency_mismatch") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The payment action is not allowed")
+            }
             "not_cancellable" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "not_cancellable",

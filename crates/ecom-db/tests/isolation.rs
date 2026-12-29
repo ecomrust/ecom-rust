@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 55] = [
+const TENANT_TABLES: [&str; 57] = [
     "channels",
     "markets",
     "outbox_events",
@@ -55,6 +55,8 @@ const TENANT_TABLES: [&str; 55] = [
     "stock_reservations",
     "payment_methods",
     "payments",
+    "payment_captures",
+    "refunds",
     "customer_credentials",
     "customer_sessions",
     "number_sequences",
@@ -415,6 +417,14 @@ async fn seed_commerce_rows(
             Uuid::now_v7()
         ),
         format!(
+            "INSERT INTO payment_captures (id, store_id, payment_id, amount, currency, status, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, 10.0000, 'USD', 'completed', now(), now())"
+        ),
+        format!(
+            "INSERT INTO refunds (id, store_id, payment_id, order_id, amount, currency, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, 5.0000, 'USD', now(), now())"
+        ),
+        format!(
             "INSERT INTO customer_credentials (id, store_id, customer_id, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, now(), now())",
             Uuid::now_v7()
@@ -539,7 +549,7 @@ async fn cross_store_raw_sql_returns_zero() {
 async fn force_rls_on_products_and_payments() {
     require_postgres_isolation();
     let db = TestDb::new().await;
-    for table in ["products", "payments"] {
+    for table in ["products", "payments", "payment_captures", "refunds"] {
         let row = db
             .db()
             .conn()
@@ -622,7 +632,7 @@ async fn orders_and_payments_stay_in_store() {
     .await
     .expect("set store A");
 
-    for table in ["orders", "payments"] {
+    for table in ["orders", "payments", "payment_captures", "refunds"] {
         let foreign = count_sql(
             &txn,
             &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),
