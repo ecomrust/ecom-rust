@@ -1918,7 +1918,6 @@ dependencies = [
 name = "ecom-test-support"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "axum",
  "ecom-db",
  "ecom-identity",

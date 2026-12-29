@@ -22,6 +22,7 @@ pub struct TestDb {
 
 impl TestDb {
     pub async fn new() -> Self {
+        sinks().0 += 1;
         let dialect = test_dialect();
         match dialect {
             Dialect::Sqlite => Self::sqlite().await,
@@ -120,6 +121,13 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
+        {
+            let mut held = sinks();
+            held.0 -= 1;
+            if held.0 == 0 {
+                held.1.clear();
+            }
+        }
         if let Some(path) = &self.sqlite_path {
             let _ = std::fs::remove_file(path);
             let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -335,48 +343,11 @@ impl Drop for MailSink {
     }
 }
 
-/// A host that removes its own mail sink when the last handle drops.
-#[cfg(feature = "plugin-host")]
-struct FixtureHost {
-    host: ecom_plugin_host::Host,
-    _sink: Option<MailSink>,
-}
+/// Fixture sinks live until the last `TestDb` drops, because the host and its ports hold each other.
+static SINKS: std::sync::Mutex<(usize, Vec<MailSink>)> = std::sync::Mutex::new((0, Vec::new()));
 
-#[cfg(feature = "plugin-host")]
-#[async_trait::async_trait]
-impl ecom_kernel::PluginHost for FixtureHost {
-    fn snapshot(&self) -> ecom_kernel::PluginSnapshot {
-        self.host.snapshot()
-    }
-
-    async fn invoke_provider(
-        &self,
-        tenant: &ecom_kernel::TenantContext,
-        call: ecom_kernel::ProviderCall,
-    ) -> Result<serde_json::Value, ecom_kernel::PluginInvokeError> {
-        self.host.invoke_provider(tenant, call).await
-    }
-
-    async fn provider_info(&self, contract: &str, provider: &str) -> Option<ecom_kernel::ProviderInfo> {
-        self.host.provider_info(contract, provider).await
-    }
-
-    async fn providers(&self, contract: &str) -> Vec<ecom_kernel::ProviderInfo> {
-        self.host.providers(contract).await
-    }
-
-    fn attach_core_services(&self, services: std::sync::Arc<dyn ecom_kernel::CoreServices>) {
-        self.host.attach_core_services(services)
-    }
-
-    async fn invoke_payment_provider(
-        &self,
-        provider: &str,
-        operation: &str,
-        input: &str,
-    ) -> Result<String, ecom_kernel::PluginInvokeError> {
-        self.host.invoke_payment_provider(provider, operation, input).await
-    }
+fn sinks() -> std::sync::MutexGuard<'static, (usize, Vec<MailSink>)> {
+    SINKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(feature = "plugin-host")]
@@ -386,15 +357,22 @@ async fn fixture_host(
     stripe: Option<&stripe_mock::StripeMock>,
 ) -> std::sync::Arc<ecom_kernel::Plugins> {
     let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
-    let own = sink.is_none().then(MailSink::new);
-    let dir = sink.or(own.as_ref().map(MailSink::path)).map(Into::into);
+    let dir = match sink {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            let own = MailSink::new();
+            let dir = own.path().to_path_buf();
+            sinks().1.push(own);
+            dir
+        }
+    };
     host.configure(ecom_plugin_host::HostConfig {
         development: true,
         dev_http_overrides: stripe
             .map(|mock| ("api.stripe.com".into(), mock.url()))
             .into_iter()
             .collect(),
-        mail_sink_dir: dir,
+        mail_sink_dir: Some(dir),
         ..Default::default()
     });
     host.ensure_default_bundled()
@@ -404,7 +382,7 @@ async fn fixture_host(
         host.install("bundled:ecom.stripe").await.expect("install stripe");
     }
     host.reload_installed().await.expect("reload plugins");
-    std::sync::Arc::new(ecom_kernel::Plugins::new(std::sync::Arc::new(FixtureHost { host, _sink: own })))
+    std::sync::Arc::new(host.plugins())
 }
 
 /// A real plugin host with the bundled plugins the server loads at boot.
