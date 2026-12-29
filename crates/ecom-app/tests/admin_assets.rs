@@ -127,3 +127,19 @@ fn portal_directory_without_index_fails() {
     let err = ecom_app::router(&fixture.config(), None).unwrap_err();
     assert!(err.to_string().contains("index.html was not found"));
 }
+
+#[test]
+fn mislaid_portal_builds_fail_startup() {
+    let fixture = Fixture::new();
+    std::fs::remove_dir_all(fixture.0.join("admin/assets")).unwrap();
+    let err = ecom_app::router(&fixture.config(), None).unwrap_err();
+    assert!(err.to_string().contains("assets directory was not found"));
+
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("admin/index.html"), "<html></html>").unwrap();
+    let err = ecom_app::router(&fixture.config(), None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("<!--ecom-config--> marker is missing")
+    );
+}

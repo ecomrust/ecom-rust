@@ -12,6 +12,8 @@ use axum::routing::get;
 
 use crate::Config;
 
+const CONFIG_MARKER: &str = "<!--ecom-config-->";
+
 const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
 style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; \
 media-src 'self' blob:; connect-src 'self'; \
@@ -61,6 +63,12 @@ impl AdminPortal {
             return Err(fail(dir, &"index.html was not found"));
         }
         let index = std::fs::read_to_string(&index_path).map_err(|err| fail(&index_path, &err))?;
+        if !index.contains(CONFIG_MARKER) {
+            return Err(fail(
+                &index_path,
+                &format!("the {CONFIG_MARKER} marker is missing"),
+            ));
+        }
         let settings = serde_json::json!({
             "portal": "admin",
             "base_path": "/admin",
@@ -72,7 +80,7 @@ impl AdminPortal {
         .replace('<', "\\u003c");
         let block =
             format!("<script type=\"application/json\" id=\"ecom-config\">{settings}</script>");
-        let index = Bytes::from(index.replacen("<!--ecom-config-->", &block, 1));
+        let index = Bytes::from(index.replacen(CONFIG_MARKER, &block, 1));
 
         let mut hasher = DefaultHasher::new();
         index.hash(&mut hasher);
@@ -81,9 +89,10 @@ impl AdminPortal {
 
         let mut assets = HashMap::new();
         let root = dir.join("assets");
-        if root.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            collect(&root, "", &mut assets).map_err(|err| fail(&root, &err))?;
+        if !root.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err(fail(&root, &"assets directory was not found"));
         }
+        collect(&root, "", &mut assets).map_err(|err| fail(&root, &err))?;
         Ok(Self {
             index,
             etag,
