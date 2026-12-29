@@ -3,7 +3,7 @@ use crate::state::AppState;
 use axum::Router;
 use axum::extract::Request;
 use axum::middleware::Next;
-use axum::routing::{MethodRouter, get, patch, post};
+use axum::routing::{MethodRouter, delete, get, patch, post};
 use ecom_kernel::permissions::PermissionKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +22,9 @@ pub enum Access {
     Purchase,
 }
 
+pub const DEFAULT_BODY_LIMIT: usize = 256 * 1024;
+pub const UPLOAD_BODY_LIMIT: usize = 6 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct RouteSpec {
     pub surface: Surface,
@@ -31,6 +34,7 @@ pub struct RouteSpec {
     pub method: &'static str,
     #[allow(dead_code)]
     pub path: &'static str,
+    pub body_limit: usize,
 }
 
 pub struct SurfaceRouter {
@@ -79,6 +83,14 @@ impl SurfaceRouter {
         self.route("PATCH", path, access, patch(handler))
     }
 
+    pub fn delete<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        self.route("DELETE", path, access, delete(handler))
+    }
+
     fn route(
         mut self,
         method: &'static str,
@@ -86,7 +98,12 @@ impl SurfaceRouter {
         access: Access,
         method_router: MethodRouter<AppState>,
     ) -> Self {
+        let body_limit = match (self.surface, method, path) {
+            (Surface::Admin, "POST", "/files") => UPLOAD_BODY_LIMIT,
+            _ => DEFAULT_BODY_LIMIT,
+        };
         let spec = RouteSpec {
+            body_limit,
             surface: self.surface,
             group: self.group,
             access,

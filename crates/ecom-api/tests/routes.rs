@@ -52,13 +52,16 @@ fn route_table_is_valid() {
 }
 
 fn next_registration(src: &str) -> Option<usize> {
-    let get = src.find(".get(");
-    let post = src.find(".post(");
-    match (get, post) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    [".get(", ".post(", ".patch(", ".delete("]
+        .iter()
+        .filter_map(|method| src.find(method))
+        .min()
+}
+
+#[test]
+fn registration_scan_sees_every_method() {
+    for method in [".get(", ".post(", ".patch(", ".delete("] {
+        assert_eq!(next_registration(&format!("x{method}")), Some(1), "{method}");
     }
 }
 

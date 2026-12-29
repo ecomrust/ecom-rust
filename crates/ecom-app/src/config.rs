@@ -175,19 +175,52 @@ impl Default for Config {
 }
 
 pub fn load_config() -> Result<Config, figment::Error> {
-    let config: Config = Figment::from(Serialized::defaults(Config::default()))
-        .merge(Toml::file("ecom.toml"))
-        .merge(Env::prefixed("ECOM_").split("__"))
-        .extract()?;
+    let config = extract_config(
+        Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::file("ecom.toml"))
+            .merge(Env::prefixed("ECOM_").split("__")),
+    )?;
     validate_mode(&config.mode)?;
     Ok(config)
 }
 
+fn extract_config(figment: Figment) -> Result<Config, figment::Error> {
+    figment
+        .extract()
+        .map_err(|err| figment::Error::from(describe(&err)))
+}
+
+/// Where a config error is, without the value, which may be a secret.
+fn describe(err: &figment::Error) -> String {
+    let mut out = String::from("invalid configuration");
+    if !err.path.is_empty() {
+        out.push_str(&format!(" at {}", err.path.join(".")));
+    }
+    for origin in err.origins() {
+        out.push_str(&format!(" in {}", origin.metadata.name));
+        if let Some(source) = &origin.metadata.source {
+            out.push_str(&format!(" {source}"));
+        }
+        if origin.profile.is_none()
+            && let Some((line, column)) = toml_position(&err.kind.to_string())
+        {
+            out.push_str(&format!(" line {line}, column {column}"));
+        }
+    }
+    out
+}
+
+fn toml_position(message: &str) -> Option<(u32, u32)> {
+    let rest = message.lines().next()?.strip_prefix("TOML parse error at line ")?;
+    let (line, column) = rest.split_once(", column ")?;
+    Some((line.parse().ok()?, column.trim().parse().ok()?))
+}
+
 pub fn validate_mode(mode: &str) -> Result<(), figment::Error> {
     if mode != "development" && mode != "production" {
-        return Err(figment::Error::from(format!(
-            "mode must be development or production, got {mode}"
-        )));
+        return Err(figment::Error::from(
+            "invalid configuration at mode: mode must be development or production",
+        ));
     }
     Ok(())
 }
@@ -201,6 +234,25 @@ mod tests {
             .merge(figment)
             .extract()
             .unwrap()
+    }
+
+    #[test]
+    fn config_errors_name_the_place_without_the_value() {
+        let load = |figment: Figment| {
+            let err = extract_config(Figment::from(Serialized::defaults(Config::default())).merge(figment))
+                .unwrap_err();
+            format!("{err} {err:?}")
+        };
+        let syntax = load(Figment::from(Toml::string("[auth]\ntoken_pepper=hunter2secret\n")));
+        assert!(!syntax.contains("hunter2secret"), "{syntax}");
+        assert!(syntax.contains("line 2, column"), "{syntax}");
+        let typed = load(Figment::from(Toml::string("auth = \"hunter2secret\"\n")));
+        assert!(!typed.contains("hunter2secret"), "{typed}");
+        assert!(typed.contains("at auth") && typed.contains("TOML"), "{typed}");
+        let env = load(Figment::from(Serialized::default("secrets", "hunter2secret")));
+        assert!(!env.contains("hunter2secret") && env.contains("at secrets"), "{env}");
+        let mode = validate_mode("hunter2secret").unwrap_err().to_string();
+        assert!(!mode.contains("hunter2secret"));
     }
 
     #[test]

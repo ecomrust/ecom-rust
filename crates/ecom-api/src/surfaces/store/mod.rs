@@ -1,6 +1,7 @@
 use crate::error::ApiError;
 use crate::idempotency::{self, IdempotencyClaim};
 use crate::middleware::{LocaleContext, RequestAuth};
+use crate::query::{query_pairs, query_value};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -131,98 +132,58 @@ pub async fn product_show(
     let product = ecom_catalog::store_product(&tx, &state.kernel.ports, locale.channel_id, &id_or_slug)
         .await
         .map_err(ApiError::from_workflow)?;
+    let types = ecom_catalog::product_option_types(&tx, &product)
+        .await
+        .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    let price = product
+    let mut body = store_product_json(&state, &product);
+    body["variants"] = product
         .variants
         .iter()
-        .find_map(|variant| variant.price.clone());
-    Ok(Json(serde_json::json!({
-        "id": product.id,
-        "name": product.name,
-        "slug": product.slug,
-        "description": product.description,
-        "purchasable": product.purchasable,
-        "default_variant_id": product.default_variant_id,
-        "price": price.map(|price| serde_json::json!({
-            "amount": price.amount,
-            "currency": price.currency,
-        })),
-    })))
+        .map(|variant| {
+            serde_json::json!({
+                "id": variant.id,
+                "sku": variant.sku,
+                "price": variant.price.as_ref().map(money_json),
+                "options_text": variant.options_text(&types),
+                "option_value_ids": variant.option_value_ids,
+                "in_stock": variant.in_stock(),
+                "purchasable": variant.purchasable(),
+            })
+        })
+        .collect();
+    body["option_types"] = types.iter().map(crate::surfaces::admin::option_type_json).collect();
+    body["media"] = product
+        .media
+        .iter()
+        .map(|media| {
+            serde_json::json!({
+                "id": media.id,
+                "alt": media.alt,
+                "position": media.position,
+                "original_url": crate::files::public_url(&state, &media.storage_key),
+            })
+        })
+        .collect();
+    Ok(Json(body))
 }
 
-fn store_product_json(product: &ecom_catalog::ProductView) -> serde_json::Value {
-    let price = product
-        .variants
-        .iter()
-        .find_map(|variant| variant.price.clone());
+fn money_json(price: &ecom_kernel::ports::dto::BasePrice) -> serde_json::Value {
+    serde_json::json!({ "amount": price.amount, "currency": price.currency })
+}
+
+fn store_product_json(state: &crate::state::AppState, product: &ecom_catalog::ProductView) -> serde_json::Value {
     serde_json::json!({
         "id": product.id,
         "name": product.name,
         "slug": product.slug,
         "description": product.description,
         "purchasable": product.purchasable,
+        "in_stock": product.in_stock(),
         "default_variant_id": product.default_variant_id,
-        "price": price.map(|price| serde_json::json!({
-            "amount": price.amount,
-            "currency": price.currency,
-        })),
+        "price": product.price.as_ref().map(money_json),
+        "thumbnail_url": product.thumbnail().map(|m| crate::files::public_url(state, &m.storage_key)),
     })
-}
-
-fn query_pairs(req: &axum::extract::Request) -> Vec<(String, String)> {
-    req.uri()
-        .query()
-        .map(|query| {
-            url_decode_pairs(query)
-        })
-        .unwrap_or_default()
-}
-
-fn url_decode_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            (percent_decode(key), percent_decode(value))
-        })
-        .collect()
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hex = &raw[i + 1..i + 3];
-                if let Ok(value) = u8::from_str_radix(hex, 16) {
-                    out.push(value);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    pairs
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
 }
 
 fn request_scope(req: &axum::extract::Request) -> Result<(Uuid, Uuid), ApiError> {
@@ -255,9 +216,9 @@ async fn store_scope(
     Ok(tx)
 }
 
-fn list_body(page: ecom_catalog::StoreProductPage) -> serde_json::Value {
+fn list_body(state: &crate::state::AppState, page: ecom_catalog::StoreProductPage) -> serde_json::Value {
     serde_json::json!({
-        "data": page.products.iter().map(store_product_json).collect::<Vec<_>>(),
+        "data": page.products.iter().map(|p| store_product_json(state, p)).collect::<Vec<_>>(),
         "meta": {
             "next_cursor": page.next_cursor.map(|id| id.to_string()),
             "has_more": page.has_more,
@@ -327,7 +288,7 @@ pub async fn products_index(
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(list_body(page)))
+    Ok(Json(list_body(&state, page)))
 }
 
 #[utoipa::path(
@@ -386,6 +347,8 @@ pub async fn categories_index(
 #[utoipa::path(
     get,
     path = "/api/v1/store/categories/{id_or_permalink}",
+    description = "Send a permalink that contains a slash as one percent-encoded segment, such as `shoes%2Fboots`.",
+    params(("id_or_permalink" = String, Path, description = "Category id, or its permalink as one percent-encoded segment")),
     responses((status = 200, description = "Published category")),
     tag = "store"
 )]

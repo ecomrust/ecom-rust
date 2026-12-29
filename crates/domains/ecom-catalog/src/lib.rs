@@ -1,12 +1,15 @@
 //! First-slice catalog workflows: products, variants, options, categories, and media.
 
 mod browse;
+mod media;
 mod sql;
 
 pub use browse::{
     index_product, store_categories, store_category, store_products, StoreListQuery, StoreProductPage,
     STORE_PAGE_SIZE,
 };
+
+pub use media::{MediaView, UpdateMedia, attach_media, destroy_media, list_media, media_for_file, update_media};
 
 use std::collections::HashMap;
 
@@ -19,7 +22,7 @@ use ecom_kernel::Tx;
 use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
 
-use sql::{backend, opt_uuid, parse_uuid, uuid_val};
+use sql::{all, args, backend, exec, in_list, one, opt_uuid, parse_uuid, uid, uuid_val};
 
 pub fn name() -> &'static str {
     "ecom-catalog"
@@ -55,6 +58,14 @@ pub struct CreateVariant {
     pub options: Vec<(Uuid, Uuid)>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UpdateVariant {
+    pub sku: Option<String>,
+    pub price: Option<String>,
+    pub stock: Option<i32>,
+    pub options: Option<Vec<(Uuid, Uuid)>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProductView {
     pub id: Uuid,
@@ -66,6 +77,20 @@ pub struct ProductView {
     pub category_ids: Vec<Uuid>,
     pub variants: Vec<VariantView>,
     pub purchasable: bool,
+    pub price: Option<BasePrice>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub media: Vec<MediaView>,
+}
+
+impl ProductView {
+    pub fn in_stock(&self) -> bool {
+        self.variants.iter().any(VariantView::in_stock)
+    }
+
+    pub fn thumbnail(&self) -> Option<&MediaView> {
+        self.media.first()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,7 +99,60 @@ pub struct VariantView {
     pub sku: Option<String>,
     pub price: Option<BasePrice>,
     pub stock: i32,
+    pub available_stock: i32,
     pub option_value_ids: Vec<Uuid>,
+}
+
+impl VariantView {
+    pub fn in_stock(&self) -> bool {
+        self.available_stock > 0
+    }
+
+    pub fn purchasable(&self) -> bool {
+        self.price.is_some() && self.in_stock()
+    }
+}
+
+async fn emit(tx: &mut Tx, name: &str, payload: serde_json::Value) -> Result<(), WorkflowError> {
+    tx.emit(name, &payload.to_string())
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    Ok(())
+}
+
+fn product_name(name: &str) -> Result<String, WorkflowError> {
+    require_name(name).map_err(|e| WorkflowError::new("invalid_name", e.message))
+}
+
+/// SQLite cannot upgrade a transaction that already read, so writers take the lock first.
+async fn begin_write(tx: &Tx, table: &str) -> Result<(), WorkflowError> {
+    if tx.dialect() == Dialect::Sqlite {
+        exec(tx, &format!("UPDATE {table} SET updated_at = updated_at WHERE store_id = $1 AND 0"), vec![])
+            .await?;
+    }
+    Ok(())
+}
+
+/// Serialize catalog writers of one product. Returns its status.
+async fn lock_product(tx: &Tx, id: Uuid) -> Result<String, WorkflowError> {
+    begin_write(tx, "products").await?;
+    let lock = match tx.dialect() {
+        Dialect::Postgres => " FOR UPDATE",
+        Dialect::Sqlite => "",
+    };
+    let row = one(
+        tx,
+        &format!("SELECT status FROM products WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL{lock}"),
+        args![id],
+    )
+    .await?
+    .ok_or_else(|| WorkflowError::new("not_found", "product was not found"))?;
+    row.try_get("", "status").map_err(db_err)
+}
+
+async fn touch_product(tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
+    exec(tx, "UPDATE products SET updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -98,14 +176,6 @@ pub struct CategoryView {
     pub name: String,
     pub permalink: String,
     pub parent_id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug)]
-pub struct MediaView {
-    pub id: Uuid,
-    pub product_id: Uuid,
-    pub file_id: Uuid,
-    pub alt: Option<String>,
 }
 
 fn db_err(err: sea_orm::DbErr) -> WorkflowError {
@@ -193,7 +263,8 @@ pub async fn create_product(
     ports: &Ports,
     input: CreateProduct,
 ) -> Result<ProductView, WorkflowError> {
-    let name = require_name(&input.name)?;
+    let name = product_name(&input.name)?;
+    begin_write(tx, "products").await?;
     let explicit = input.slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let slug = if let Some(slug) = explicit {
         let slug = slugify(slug);
@@ -314,6 +385,15 @@ async fn insert_variant(
 }
 
 async fn sku_taken(tx: &Tx, sku: &str, except: Option<Uuid>) -> Result<(), WorkflowError> {
+    if tx.dialect() == Dialect::Postgres {
+        // SKU has no unique index, so writers of one SKU queue here.
+        exec(
+            tx,
+            "SELECT pg_advisory_xact_lock(hashtextextended('sku:' || $1::text || ':' || lower($2), 0))",
+            args![sku],
+        )
+        .await?;
+    }
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "SELECT id FROM variants WHERE store_id = $1::uuid AND lower(sku) = lower($2) AND deleted_at IS NULL"
@@ -367,7 +447,8 @@ async fn apply_price_and_stock(
                     amount: amount.to_string(),
                 }],
             )
-            .await?;
+            .await
+            .map_err(field_code("invalid_price"))?;
     }
     if let Some(count) = stock {
         let location = ports.inventory.ensure_default_location(tx).await?;
@@ -381,7 +462,41 @@ async fn apply_price_and_stock(
                     count_on_hand: count,
                 }],
             )
-            .await?;
+            .await
+            .map_err(field_code("invalid_stock"))?;
+    }
+    Ok(())
+}
+
+fn field_code(code: &'static str) -> impl Fn(WorkflowError) -> WorkflowError {
+    move |err| {
+        if err.code == "validation_error" {
+            WorkflowError::new(code, err.message)
+        } else {
+            err
+        }
+    }
+}
+
+async fn attach_options(
+    tx: &mut Tx,
+    product_id: Uuid,
+    variant_id: Uuid,
+    options: &[(Uuid, Uuid)],
+) -> Result<(), WorkflowError> {
+    let mut ordered = options.to_vec();
+    ordered.sort();
+    if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(WorkflowError::new("validation_error", "one value per option type"));
+    }
+    if tx.dialect() == Dialect::Postgres {
+        for (option_type_id, _) in &ordered {
+            // Waits out an option type edit that may be removing a value.
+            one(tx, "SELECT id FROM option_types WHERE store_id = $1 AND id = $2 FOR SHARE", args![*option_type_id]).await?;
+        }
+    }
+    for &(option_type_id, option_value_id) in options {
+        attach_option(tx, product_id, variant_id, option_type_id, option_value_id).await?;
     }
     Ok(())
 }
@@ -392,14 +507,14 @@ pub async fn create_variant(
     product_id: Uuid,
     input: CreateVariant,
 ) -> Result<VariantView, WorkflowError> {
-    require_product(tx, product_id).await?;
+    lock_product(tx, product_id).await?;
     let variant_id = Uuid::now_v7();
     let position = next_position(tx, product_id).await?;
     insert_variant(tx, product_id, variant_id, input.sku.as_deref(), position).await?;
-    for (option_type_id, option_value_id) in &input.options {
-        attach_option(tx, product_id, variant_id, *option_type_id, *option_value_id).await?;
-    }
+    attach_options(tx, product_id, variant_id, &input.options).await?;
     apply_price_and_stock(tx, ports, variant_id, input.price.as_deref(), input.stock).await?;
+    touch_product(tx, product_id).await?;
+    index_product(tx, product_id).await?;
     tx.emit(
         "variant.created",
         &format!("{{\"variant_id\":\"{variant_id}\",\"product_id\":\"{product_id}\"}}"),
@@ -407,6 +522,77 @@ pub async fn create_variant(
     .await
     .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     load_variant(tx, ports, variant_id).await
+}
+
+/// The variant's current SKU, provided it is live under `product_id`.
+async fn require_variant(tx: &Tx, product_id: Uuid, id: Uuid) -> Result<Option<String>, WorkflowError> {
+    let row = one(
+        tx,
+        "SELECT sku FROM variants WHERE store_id = $1 AND id = $2 AND product_id = $3 AND deleted_at IS NULL",
+        args![id, product_id],
+    )
+    .await?
+    .ok_or_else(|| WorkflowError::new("not_found", "variant was not found"))?;
+    row.try_get("", "sku").map_err(db_err)
+}
+
+pub async fn update_variant(
+    tx: &mut Tx,
+    ports: &Ports,
+    product_id: Uuid,
+    id: Uuid,
+    patch: UpdateVariant,
+) -> Result<VariantView, WorkflowError> {
+    lock_product(tx, product_id).await?;
+    let current = require_variant(tx, product_id, id).await?;
+    let mut reindex = false;
+    if let Some(sku) = patch.sku {
+        let sku = Some(sku.trim().to_string()).filter(|s| !s.is_empty());
+        if sku != current {
+            if let Some(sku) = &sku {
+                sku_taken(tx, sku, Some(id)).await?;
+            }
+            exec(tx, "UPDATE variants SET sku = $3 WHERE store_id = $1 AND id = $2", args![id, sku]).await?;
+            reindex = true;
+        }
+    }
+    if let Some(options) = patch.options {
+        exec(tx, "DELETE FROM variant_option_values WHERE store_id = $1 AND variant_id = $2", args![id]).await?;
+        attach_options(tx, product_id, id, &options).await?;
+    }
+    apply_price_and_stock(tx, ports, id, patch.price.as_deref(), patch.stock).await?;
+    exec(tx, "UPDATE variants SET updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
+    touch_product(tx, product_id).await?;
+    if reindex {
+        index_product(tx, product_id).await?;
+    }
+    emit(tx, "variant.updated", serde_json::json!({"variant_id": id, "product_id": product_id})).await?;
+    load_variant(tx, ports, id).await
+}
+
+pub async fn destroy_variant(tx: &mut Tx, product_id: Uuid, id: Uuid) -> Result<(), WorkflowError> {
+    lock_product(tx, product_id).await?;
+    require_variant(tx, product_id, id).await?;
+    let next = one(
+        tx,
+        "SELECT id FROM variants WHERE store_id = $1 AND product_id = $2 AND id <> $3 \
+         AND deleted_at IS NULL ORDER BY position, id LIMIT 1",
+        args![product_id, id],
+    )
+    .await?
+    .ok_or_else(|| WorkflowError::new("last_variant", "a product keeps at least one variant"))?;
+    let next = uid(tx, &next, "id")?;
+    exec(
+        tx,
+        "UPDATE products SET default_variant_id = $3 WHERE store_id = $1 AND id = $2 AND default_variant_id = $4",
+        args![product_id, next, id],
+    )
+    .await?;
+    exec(tx, "UPDATE variants SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![id])
+        .await?;
+    touch_product(tx, product_id).await?;
+    index_product(tx, product_id).await?;
+    emit(tx, "variant.deleted", serde_json::json!({"variant_id": id, "product_id": product_id})).await
 }
 
 async fn next_position(tx: &Tx, product_id: Uuid) -> Result<i32, WorkflowError> {
@@ -561,9 +747,9 @@ pub async fn update_product(
     id: Uuid,
     patch: UpdateProduct,
 ) -> Result<ProductView, WorkflowError> {
-    require_product(tx, id).await?;
+    lock_product(tx, id).await?;
     if let Some(name) = patch.name.as_deref() {
-        let name = require_name(name)?;
+        let name = product_name(name)?;
         let sql = match tx.dialect() {
             Dialect::Postgres => {
                 "UPDATE products SET name = $1, updated_at = now() WHERE store_id = $2::uuid AND id = $3::uuid"
@@ -696,6 +882,7 @@ pub async fn activate_product(
     ports: &Ports,
     id: Uuid,
 ) -> Result<ProductView, WorkflowError> {
+    lock_product(tx, id).await?;
     let current = load_product(tx, ports, id).await?;
     if current.status == "active" {
         return Ok(current);
@@ -739,31 +926,86 @@ pub async fn activate_product(
     load_product(tx, ports, id).await
 }
 
-pub async fn list_products(tx: &Tx, ports: &Ports) -> Result<Vec<ProductView>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM products WHERE store_id = $1::uuid AND deleted_at IS NULL ORDER BY created_at, id"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM products WHERE store_id = ? AND deleted_at IS NULL ORDER BY created_at, id"
-        }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [uuid_val(tx.dialect(), tx.store_id())],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let id = parse_uuid(tx.dialect(), &row, "id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?;
-        out.push(load_product(tx, ports, id).await?);
+pub async fn archive_product(tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<ProductView, WorkflowError> {
+    hide_product(tx, ports, id, "archived", "product.archived").await
+}
+
+pub async fn draft_product(tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<ProductView, WorkflowError> {
+    hide_product(tx, ports, id, "draft", "product.drafted").await
+}
+
+/// Publications stay; storefront visibility already requires `active`.
+async fn hide_product(
+    tx: &mut Tx,
+    ports: &Ports,
+    id: Uuid,
+    status: &str,
+    event: &str,
+) -> Result<ProductView, WorkflowError> {
+    if lock_product(tx, id).await? != status {
+        exec(tx, "UPDATE products SET status = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![id, status])
+            .await?;
+        emit(tx, event, serde_json::json!({"product_id": id})).await?;
     }
-    Ok(out)
+    load_product(tx, ports, id).await
+}
+
+/// Soft-deletes a product and its variants. Stock levels stay so older orders can still be canceled.
+pub async fn destroy_product(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+    lock_product(tx, id).await?;
+    exec(tx, "UPDATE products SET deleted_at = now(), updated_at = now() WHERE store_id = $1 AND id = $2", args![id])
+        .await?;
+    let variants = all(
+        tx,
+        "UPDATE variants SET deleted_at = now(), updated_at = now() \
+         WHERE store_id = $1 AND product_id = $2 AND deleted_at IS NULL RETURNING id",
+        args![id],
+    )
+    .await?;
+    replace_categories(tx, id, &[]).await?;
+    browse::unindex_product(tx, id).await?;
+    exec(
+        tx,
+        "DELETE FROM variant_media_items WHERE store_id = $1 AND media_id IN \
+         (SELECT id FROM media_items WHERE store_id = $1 AND product_id = $2)",
+        args![id],
+    )
+    .await?;
+    exec(tx, "DELETE FROM media_items WHERE store_id = $1 AND product_id = $2", args![id]).await?;
+    emit(tx, "product.deleted", serde_json::json!({"product_id": id})).await?;
+    for row in variants {
+        let variant = uid(tx, &row, "id")?;
+        emit(tx, "variant.deleted", serde_json::json!({"variant_id": variant, "product_id": id})).await?;
+    }
+    Ok(())
+}
+
+pub async fn list_products(
+    tx: &Tx,
+    ports: &Ports,
+    search: Option<&str>,
+) -> Result<Vec<ProductView>, WorkflowError> {
+    let search = search.unwrap_or("").trim();
+    if search.chars().count() > 256 {
+        return Err(WorkflowError::new("validation_error", "search is longer than 256 characters"));
+    }
+    let rows = if search.is_empty() {
+        all(tx, "SELECT id FROM products WHERE store_id = $1 AND deleted_at IS NULL ORDER BY id DESC", vec![]).await?
+    } else {
+        let escaped = search.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        all(
+            tx,
+            "SELECT p.id FROM products p WHERE p.store_id = $1 AND p.deleted_at IS NULL \
+             AND (lower(p.name) LIKE lower($2) ESCAPE '!' OR EXISTS ( \
+               SELECT 1 FROM variants v WHERE v.store_id = p.store_id AND v.product_id = p.id \
+               AND v.deleted_at IS NULL AND lower(v.sku) LIKE lower($2) ESCAPE '!')) \
+             ORDER BY p.id DESC",
+            args![format!("%{escaped}%")],
+        )
+        .await?
+    };
+    let ids = rows.iter().map(|row| uid(tx, row, "id")).collect::<Result<Vec<_>, _>>()?;
+    load_products(tx, ports, &ids).await
 }
 
 pub async fn get_product(tx: &Tx, ports: &Ports, id: Uuid) -> Result<ProductView, WorkflowError> {
@@ -885,142 +1127,217 @@ async fn require_category(tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
 }
 
 async fn load_product(tx: &Tx, ports: &Ports, id: Uuid) -> Result<ProductView, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, name, slug, description, status, default_variant_id FROM products \
-             WHERE store_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, name, slug, description, status, default_variant_id FROM products \
-             WHERE store_id = ? AND id = ? AND deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("not_found", "product was not found"))?;
-    let variants = load_variants(tx, ports, id).await?;
-    let purchasable = variants.iter().any(|variant| variant.price.is_some() && variant.stock > 0);
-    Ok(ProductView {
-        id,
-        name: row.try_get("", "name").map_err(db_err)?,
-        slug: row.try_get("", "slug").map_err(db_err)?,
-        description: row.try_get("", "description").ok(),
-        status: row.try_get("", "status").map_err(db_err)?,
-        default_variant_id: opt_uuid(tx.dialect(), &row, "default_variant_id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?,
-        category_ids: category_ids(tx, id).await?,
-        variants,
-        purchasable,
-    })
+    load_products(tx, ports, &[id])
+        .await?
+        .pop()
+        .ok_or_else(|| WorkflowError::new("not_found", "product was not found"))
 }
 
-async fn category_ids(tx: &Tx, product_id: Uuid) -> Result<Vec<Uuid>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT category_id FROM product_categories WHERE store_id = $1::uuid AND product_id = $2::uuid ORDER BY position"
+/// Loads live products in the order of `ids`.
+async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<ProductView>, WorkflowError> {
+    use ecom_db::dialect::rfc3339_expr;
+    let dialect = tx.dialect();
+    let mut variants = variants_of(tx, ports, ids).await?;
+    let mut media = media::media_of(tx, ports, ids).await?;
+    let mut categories: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut found = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let (list, binds) = in_list(2, chunk);
+        for row in all(
+            tx,
+            &format!(
+                "SELECT product_id, category_id FROM product_categories \
+                 WHERE store_id = $1 AND product_id IN ({list}) ORDER BY position"
+            ),
+            binds,
+        )
+        .await?
+        {
+            categories.entry(uid(tx, &row, "product_id")?).or_default().push(uid(tx, &row, "category_id")?);
         }
-        Dialect::Sqlite => {
-            "SELECT category_id FROM product_categories WHERE store_id = ? AND product_id = ? ORDER BY position"
+        let (list, binds) = in_list(2, chunk);
+        let rows = all(
+            tx,
+            &format!(
+                "SELECT id, name, slug, description, status, default_variant_id, \
+                 {} AS created_at, {} AS updated_at FROM products \
+                 WHERE store_id = $1 AND id IN ({list}) AND deleted_at IS NULL",
+                rfc3339_expr(dialect, "created_at"),
+                rfc3339_expr(dialect, "updated_at"),
+            ),
+            binds,
+        )
+        .await?;
+        for row in rows {
+            let id = uid(tx, &row, "id")?;
+            let variants = variants.remove(&id).unwrap_or_default();
+            let default_variant_id = opt_uuid(dialect, &row, "default_variant_id")
+                .map_err(|e| WorkflowError::new("internal_error", e))?;
+            let price = variants
+                .iter()
+                .find(|v| Some(v.id) == default_variant_id)
+                .and_then(|v| v.price.clone())
+                .or_else(|| variants.iter().find_map(|v| v.price.clone()));
+            found.insert(
+                id,
+                ProductView {
+                    id,
+                    name: row.try_get("", "name").map_err(db_err)?,
+                    slug: row.try_get("", "slug").map_err(db_err)?,
+                    description: row.try_get("", "description").map_err(db_err)?,
+                    status: row.try_get("", "status").map_err(db_err)?,
+                    default_variant_id,
+                    category_ids: categories.remove(&id).unwrap_or_default(),
+                    purchasable: variants.iter().any(VariantView::purchasable),
+                    variants,
+                    price,
+                    media: media.remove(&id).unwrap_or_default(),
+                    created_at: row.try_get("", "created_at").map_err(db_err)?,
+                    updated_at: row.try_get("", "updated_at").map_err(db_err)?,
+                },
+            );
         }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), product_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(
-            parse_uuid(tx.dialect(), &row, "category_id")
-                .map_err(|e| WorkflowError::new("internal_error", e))?,
-        );
     }
-    Ok(out)
-}
-
-async fn load_variants(
-    tx: &Tx,
-    ports: &Ports,
-    product_id: Uuid,
-) -> Result<Vec<VariantView>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM variants WHERE store_id = $1::uuid AND product_id = $2::uuid AND deleted_at IS NULL ORDER BY position, id"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM variants WHERE store_id = ? AND product_id = ? AND deleted_at IS NULL ORDER BY position, id"
-        }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), product_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let id = parse_uuid(tx.dialect(), &row, "id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?;
-        out.push(load_variant(tx, ports, id).await?);
-    }
-    Ok(out)
+    Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
 }
 
 async fn load_variant(tx: &Tx, ports: &Ports, id: Uuid) -> Result<VariantView, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, sku FROM variants WHERE store_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, sku FROM variants WHERE store_id = ? AND id = ? AND deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
+    let row = one(tx, "SELECT id, sku FROM variants WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL", args![id])
+        .await?
         .ok_or_else(|| WorkflowError::new("not_found", "variant was not found"))?;
-    let prices = ports.pricing.base_prices(tx, &[id]).await?;
-    let price = prices.get(&id).and_then(|rows| rows.first().cloned());
-    let stock = stock_count(tx, id).await?;
-    Ok(VariantView {
-        id,
-        sku: row.try_get("", "sku").ok(),
-        price,
-        stock,
-        option_value_ids: variant_options(tx, id).await?,
-    })
+    let mut views = variant_views(tx, ports, &[row]).await?;
+    Ok(views.remove(0))
+}
+
+async fn variants_of(
+    tx: &Tx,
+    ports: &Ports,
+    products: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<VariantView>>, WorkflowError> {
+    let mut out: HashMap<Uuid, Vec<VariantView>> = HashMap::new();
+    for chunk in products.chunks(500) {
+        let (list, binds) = in_list(2, chunk);
+        let rows = all(
+            tx,
+            &format!(
+                "SELECT id, product_id, sku FROM variants WHERE store_id = $1 \
+                 AND product_id IN ({list}) AND deleted_at IS NULL ORDER BY position, id"
+            ),
+            binds,
+        )
+        .await?;
+        let views = variant_views(tx, ports, &rows).await?;
+        for (row, view) in rows.iter().zip(views) {
+            out.entry(uid(tx, row, "product_id")?).or_default().push(view);
+        }
+    }
+    Ok(out)
+}
+
+/// The option types and values that `product`'s live variants use.
+pub async fn product_option_types(tx: &Tx, product: &ProductView) -> Result<Vec<OptionTypeView>, WorkflowError> {
+    let used: Vec<Uuid> = product.variants.iter().flat_map(|v| v.option_value_ids.iter().copied()).collect();
+    let mut out: Vec<OptionTypeView> = Vec::new();
+    let used: Vec<Uuid> = {
+        let mut seen = std::collections::HashSet::new();
+        used.into_iter().filter(|id| seen.insert(*id)).collect()
+    };
+    if used.is_empty() {
+        return Ok(out);
+    }
+    let (list, binds) = in_list(3, &used);
+    let mut values = args![product.id];
+    values.extend(binds);
+    let rows = all(
+        tx,
+        &format!(
+            "SELECT t.id AS type_id, t.name AS type_name, t.label AS type_label, v.id, v.name, v.label \
+             FROM option_values v JOIN option_types t ON t.store_id = v.store_id AND t.id = v.option_type_id \
+             LEFT JOIN product_option_types l ON l.store_id = t.store_id AND l.option_type_id = t.id AND l.product_id = $2 \
+             WHERE v.store_id = $1 AND v.id IN ({list}) \
+             ORDER BY l.id, t.position, t.id, v.position, v.id"
+        ),
+        values,
+    )
+    .await?;
+    for row in rows {
+        let type_id = uid(tx, &row, "type_id")?;
+        if out.last().is_none_or(|t| t.id != type_id) {
+            out.push(OptionTypeView {
+                id: type_id,
+                name: row.try_get("", "type_name").map_err(db_err)?,
+                label: row.try_get("", "type_label").map_err(db_err)?,
+                values: Vec::new(),
+            });
+        }
+        let value = OptionValueView {
+            id: uid(tx, &row, "id")?,
+            name: row.try_get("", "name").map_err(db_err)?,
+            label: row.try_get("", "label").map_err(db_err)?,
+        };
+        if let Some(last) = out.last_mut() {
+            last.values.push(value);
+        }
+    }
+    Ok(out)
+}
+
+impl VariantView {
+    pub fn options_text(&self, types: &[OptionTypeView]) -> String {
+        types
+            .iter()
+            .flat_map(|t| {
+                t.values
+                    .iter()
+                    .filter(|v| self.option_value_ids.contains(&v.id))
+                    .map(move |v| format!("{}: {}", t.label, v.label))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+async fn variant_views(
+    tx: &Tx,
+    ports: &Ports,
+    rows: &[sea_orm::QueryResult],
+) -> Result<Vec<VariantView>, WorkflowError> {
+    let ids = rows.iter().map(|row| uid(tx, row, "id")).collect::<Result<Vec<_>, _>>()?;
+    let prices = ports.pricing.base_prices(tx, &ids).await?;
+    let stock = ports.inventory.stock(tx, &ids).await?;
+    let mut options: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let (list, binds) = in_list(2, chunk);
+        for row in all(
+            tx,
+            &format!(
+                "SELECT variant_id, option_value_id FROM variant_option_values \
+                 WHERE store_id = $1 AND variant_id IN ({list}) ORDER BY created_at, id"
+            ),
+            binds,
+        )
+        .await?
+        {
+            options
+                .entry(uid(tx, &row, "variant_id")?)
+                .or_default()
+                .push(uid(tx, &row, "option_value_id")?);
+        }
+    }
+    rows.iter()
+        .zip(ids)
+        .map(|(row, id)| {
+            let count = stock.get(&id).copied().unwrap_or_default();
+            Ok(VariantView {
+                id,
+                sku: row.try_get("", "sku").map_err(db_err)?,
+                price: prices.get(&id).and_then(|rows| rows.first().cloned()),
+                stock: count.on_hand,
+                available_stock: count.available,
+                option_value_ids: options.remove(&id).unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 async fn stock_count(tx: &Tx, variant_id: Uuid) -> Result<i32, WorkflowError> {
@@ -1049,37 +1366,6 @@ async fn stock_count(tx: &Tx, variant_id: Uuid) -> Result<i32, WorkflowError> {
         .ok_or_else(|| WorkflowError::new("internal_error", "stock missing"))?;
     let stock: i64 = row.try_get("", "stock").map_err(db_err)?;
     Ok(stock as i32)
-}
-
-async fn variant_options(tx: &Tx, variant_id: Uuid) -> Result<Vec<Uuid>, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT option_value_id FROM variant_option_values WHERE store_id = $1::uuid AND variant_id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "SELECT option_value_id FROM variant_option_values WHERE store_id = ? AND variant_id = ?"
-        }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), variant_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(
-            parse_uuid(tx.dialect(), &row, "option_value_id")
-                .map_err(|e| WorkflowError::new("internal_error", e))?,
-        );
-    }
-    Ok(out)
 }
 
 pub async fn create_option_type(
@@ -1125,6 +1411,90 @@ pub async fn create_option_type(
     load_option_type(tx, id).await
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UpdateOptionType {
+    pub label: Option<String>,
+    /// The full set of values: `Some(id)` keeps and relabels one, `None` adds one.
+    pub option_values: Option<Vec<(Option<Uuid>, String)>>,
+}
+
+pub async fn update_option_type(
+    tx: &mut Tx,
+    id: Uuid,
+    patch: UpdateOptionType,
+) -> Result<OptionTypeView, WorkflowError> {
+    begin_write(tx, "option_types").await?;
+    let lock = match tx.dialect() {
+        Dialect::Postgres => " FOR UPDATE",
+        Dialect::Sqlite => "",
+    };
+    one(tx, &format!("SELECT id FROM option_types WHERE store_id = $1 AND id = $2{lock}"), args![id])
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "option type was not found"))?;
+    let current = load_option_type(tx, id).await?;
+    let label = match patch.label {
+        Some(label) => require_name(&label)?,
+        None => current.label.clone(),
+    };
+    if let Some(values) = patch.option_values {
+        let mut kept = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for (value_id, value_label) in &values {
+            let value_label = require_name(value_label)?;
+            let name = match value_id {
+                Some(value_id) => {
+                    let existing = current
+                        .values
+                        .iter()
+                        .find(|v| v.id == *value_id)
+                        .ok_or_else(|| WorkflowError::new("not_found", "option value was not found"))?;
+                    kept.insert(*value_id);
+                    existing.name.clone()
+                }
+                None => slugify(&value_label),
+            };
+            if !names.insert(name) {
+                return Err(WorkflowError::new("validation_error", "option value is duplicated"));
+            }
+        }
+        for removed in current.values.iter().filter(|v| !kept.contains(&v.id)) {
+            let used = one(
+                tx,
+                "SELECT 1 AS used FROM variant_option_values o \
+                 JOIN variants v ON v.store_id = o.store_id AND v.id = o.variant_id \
+                 WHERE o.store_id = $1 AND o.option_value_id = $2 AND v.deleted_at IS NULL LIMIT 1",
+                args![removed.id],
+            )
+            .await?;
+            if used.is_some() {
+                return Err(WorkflowError::new("option_value_in_use", "a live variant uses this option value"));
+            }
+            // variant_option_values has no foreign key, so clear rows left by removed variants.
+            exec(tx, "DELETE FROM variant_option_values WHERE store_id = $1 AND option_value_id = $2", args![removed.id])
+                .await?;
+            exec(tx, "DELETE FROM option_values WHERE store_id = $1 AND id = $2", args![removed.id]).await?;
+        }
+        for (position, (value_id, value_label)) in values.iter().enumerate() {
+            match value_id {
+                Some(value_id) => {
+                    exec(
+                        tx,
+                        "UPDATE option_values SET label = $3, position = $4, updated_at = now() \
+                         WHERE store_id = $1 AND id = $2",
+                        args![*value_id, value_label.trim(), position as i32],
+                    )
+                    .await?;
+                }
+                None => create_option_value(tx, id, value_label, position as i32).await?,
+            }
+        }
+    }
+    exec(tx, "UPDATE option_types SET label = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![id, label])
+        .await?;
+    emit(tx, "option_type.updated", serde_json::json!({"option_type_id": id})).await?;
+    load_option_type(tx, id).await
+}
+
 async fn create_option_value(
     tx: &mut Tx,
     option_type_id: Uuid,
@@ -1157,7 +1527,7 @@ async fn create_option_value(
             ],
         ))
         .await
-        .map_err(db_err)?;
+        .map_err(|_| WorkflowError::new("validation_error", "option value is duplicated"))?;
     Ok(())
 }
 
@@ -1425,87 +1795,6 @@ async fn load_category(tx: &Tx, id: Uuid) -> Result<CategoryView, WorkflowError>
         .ok_or_else(|| WorkflowError::new("not_found", "category was not found"))
 }
 
-pub async fn attach_media(
-    tx: &mut Tx,
-    ports: &Ports,
-    product_id: Uuid,
-    file_id: Uuid,
-    alt: Option<String>,
-) -> Result<MediaView, WorkflowError> {
-    require_product(tx, product_id).await?;
-    ports.file.claim(tx, file_id).await?;
-    let id = Uuid::now_v7();
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "INSERT INTO media_items (id, store_id, owner_type, product_id, media_type, file_id, alt, position, metadata, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'product', $3::uuid, 'image', $4::uuid, $5, 0, '{}'::jsonb, now(), now())"
-        }
-        Dialect::Sqlite => {
-            "INSERT INTO media_items (id, store_id, owner_type, product_id, media_type, file_id, alt, position, metadata, created_at, updated_at) \
-             VALUES (?, ?, 'product', ?, 'image', ?, ?, 0, '{}', datetime('now'), datetime('now'))"
-        }
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), id),
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), product_id),
-                uuid_val(tx.dialect(), file_id),
-                alt.clone().into(),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    // shortcut: originals ship this slice; renditions wait for catalog.render_media
-    tx.emit(
-        "media_item.created",
-        &format!("{{\"media_id\":\"{id}\",\"product_id\":\"{product_id}\"}}"),
-    )
-    .await
-    .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-    Ok(MediaView {
-        id,
-        product_id,
-        file_id,
-        alt,
-    })
-}
-
-pub async fn media_for_file(tx: &Tx, media_id: Uuid) -> Result<MediaView, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id, product_id, file_id, alt FROM media_items WHERE store_id = $1::uuid AND id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "SELECT id, product_id, file_id, alt FROM media_items WHERE store_id = ? AND id = ?"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), media_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("not_found", "media was not found"))?;
-    Ok(MediaView {
-        id: media_id,
-        product_id: parse_uuid(tx.dialect(), &row, "product_id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?,
-        file_id: parse_uuid(tx.dialect(), &row, "file_id")
-            .map_err(|e| WorkflowError::new("internal_error", e))?,
-        alt: row.try_get("", "alt").ok(),
-    })
-}
-
 #[async_trait::async_trait]
 impl CatalogDomainPort for Catalog {
     async fn variants(
@@ -1571,45 +1860,33 @@ impl CatalogDomainPort for Catalog {
         channel: Uuid,
         ids: &[Uuid],
     ) -> Result<Vec<Uuid>, WorkflowError> {
-        let mut out = Vec::new();
-        for id in ids {
-            let sql = match tx.dialect() {
-                Dialect::Postgres => {
-                    "SELECT status FROM products WHERE store_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL"
-                }
-                Dialect::Sqlite => {
-                    "SELECT status FROM products WHERE store_id = ? AND id = ? AND deleted_at IS NULL"
-                }
-            };
-            let Some(row) = tx
-                .conn()
-                .query_one_raw(Statement::from_sql_and_values(
-                    backend(tx.dialect()),
-                    sql,
-                    [
-                        uuid_val(tx.dialect(), tx.store_id()),
-                        uuid_val(tx.dialect(), *id),
-                    ],
-                ))
-                .await
-                .map_err(db_err)?
-            else {
-                continue;
-            };
-            let status: String = row.try_get("", "status").map_err(db_err)?;
-            if status != "active" {
-                continue;
+        let mut visible = std::collections::HashSet::new();
+        for chunk in ids.chunks(500) {
+            let (list, binds) = in_list(3, chunk);
+            let mut values = args![channel];
+            values.extend(binds);
+            let rows = all(
+                tx,
+                &format!(
+                    "SELECT p.id FROM products p WHERE p.store_id = $1 AND p.id IN ({list}) \
+                     AND p.deleted_at IS NULL AND p.status = 'active' \
+                     AND EXISTS (SELECT 1 FROM product_publications pp WHERE pp.store_id = p.store_id \
+                       AND pp.product_id = p.id AND pp.channel_id = $2 \
+                       AND (pp.unpublished_at IS NULL OR pp.unpublished_at > now()) \
+                       AND (pp.published_at IS NULL OR pp.published_at <= now())) \
+                     AND EXISTS (SELECT 1 FROM prices pr JOIN variants v \
+                       ON v.store_id = pr.store_id AND v.id = pr.variant_id \
+                       WHERE pr.store_id = p.store_id AND v.product_id = p.id AND v.deleted_at IS NULL \
+                       AND pr.price_list_id IS NULL AND pr.deleted_at IS NULL)"
+                ),
+                values,
+            )
+            .await?;
+            for row in rows {
+                visible.insert(uid(tx, &row, "id")?);
             }
-            let published = published_on(tx, channel, *id).await?;
-            if !published {
-                continue;
-            }
-            if !product_has_price(tx, *id).await? {
-                continue;
-            }
-            out.push(*id);
         }
-        Ok(out)
+        Ok(ids.iter().copied().filter(|id| visible.contains(id)).collect())
     }
 
     async fn product_variants(
@@ -1651,61 +1928,4 @@ impl CatalogDomainPort for Catalog {
         }
         Ok(out)
     }
-}
-
-async fn published_on(tx: &Tx, channel: Uuid, product_id: Uuid) -> Result<bool, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT id FROM product_publications WHERE store_id = $1::uuid AND product_id = $2::uuid \
-             AND channel_id = $3::uuid AND (unpublished_at IS NULL OR unpublished_at > now()) \
-             AND (published_at IS NULL OR published_at <= now())"
-        }
-        Dialect::Sqlite => {
-            "SELECT id FROM product_publications WHERE store_id = ? AND product_id = ? \
-             AND channel_id = ? AND (unpublished_at IS NULL OR unpublished_at > datetime('now')) \
-             AND (published_at IS NULL OR published_at <= datetime('now'))"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), product_id),
-                uuid_val(tx.dialect(), channel),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    Ok(row.is_some())
-}
-
-async fn product_has_price(tx: &Tx, product_id: Uuid) -> Result<bool, WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT p.id FROM prices p JOIN variants v ON v.store_id = p.store_id AND v.id = p.variant_id \
-             WHERE p.store_id = $1::uuid AND v.product_id = $2::uuid AND v.deleted_at IS NULL \
-             AND p.price_list_id IS NULL AND p.deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT p.id FROM prices p JOIN variants v ON v.store_id = p.store_id AND v.id = p.variant_id \
-             WHERE p.store_id = ? AND v.product_id = ? AND v.deleted_at IS NULL \
-             AND p.price_list_id IS NULL AND p.deleted_at IS NULL"
-        }
-    };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), product_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    Ok(row.is_some())
 }

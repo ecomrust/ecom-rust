@@ -3,11 +3,13 @@
 mod sql;
 
 use ecom_db::Dialect;
-use ecom_kernel::ports::dto::{LevelUpsert, StockAnswer, StockLine, StockQuery, WorkflowError};
+use ecom_kernel::ports::dto::{LevelUpsert, StockAnswer, StockCount, StockLine, StockQuery, WorkflowError};
 use ecom_kernel::ports::InventoryPort;
 use ecom_kernel::{Db, TenantContext, Tx};
 use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
+
+use std::collections::HashMap;
 
 use sql::{backend, parse_uuid, uuid_val};
 
@@ -194,40 +196,64 @@ pub async fn upsert_levels(tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, Wor
 }
 
 async fn available_count(tx: &Tx, variant: Uuid) -> Result<i32, WorkflowError> {
-    // Expired cart holds stay counted in reserved_count until their level is next locked.
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
-               SELECT SUM(r.quantity) FROM stock_reservations r \
-               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
-               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= now() \
-             ), 0)), 0)::bigint AS available \
-             FROM stock_levels l WHERE l.store_id = $1::uuid AND l.variant_id = $2::uuid AND l.deleted_at IS NULL"
-        }
-        Dialect::Sqlite => {
-            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
-               SELECT SUM(r.quantity) FROM stock_reservations r \
-               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
-               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= datetime('now') \
-             ), 0)), 0) AS available \
-             FROM stock_levels l WHERE l.store_id = ? AND l.variant_id = ? AND l.deleted_at IS NULL"
-        }
+    Ok(stock_counts(tx, &[variant])
+        .await?
+        .get(&variant)
+        .map_or(0, |count| count.available))
+}
+
+async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockCount>, WorkflowError> {
+    let mut out = HashMap::new();
+    let dialect = tx.dialect();
+    let (now, cast) = match dialect {
+        Dialect::Postgres => ("now()", "::bigint"),
+        Dialect::Sqlite => ("datetime('now')", ""),
     };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), variant),
-            ],
-        ))
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| WorkflowError::new("internal_error", "stock sum missing"))?;
-    let available: i64 = row.try_get("", "available").map_err(db_err)?;
-    Ok(available.max(0) as i32)
+    let param = |n: usize| match dialect {
+        Dialect::Postgres => format!("${n}::uuid"),
+        Dialect::Sqlite => format!("?{n}"),
+    };
+    for chunk in variants.chunks(500) {
+        let list = (2..chunk.len() + 2).map(param).collect::<Vec<_>>().join(", ");
+        // Expired cart holds stay counted in reserved_count until their level is next locked.
+        let sql = format!(
+            "SELECT l.variant_id, COALESCE(SUM(l.count_on_hand), 0){cast} AS on_hand, \
+             COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+               SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= {now} \
+             ), 0)), 0){cast} AS available \
+             FROM stock_levels l WHERE l.store_id = {} AND l.variant_id IN ({list}) \
+             AND l.deleted_at IS NULL GROUP BY l.variant_id",
+            param(1)
+        );
+        let values: Vec<sea_orm::Value> = std::iter::once(tx.store_id())
+            .chain(chunk.iter().copied())
+            .map(|id| uuid_val(dialect, id))
+            .collect();
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(backend(dialect), sql, values))
+            .await
+            .map_err(db_err)?;
+        for row in rows {
+            let id = parse_uuid(dialect, &row, "variant_id")
+                .map_err(|e| WorkflowError::new("internal_error", e))?;
+            let on_hand: i64 = row.try_get("", "on_hand").map_err(db_err)?;
+            let available: i64 = row.try_get("", "available").map_err(db_err)?;
+            out.insert(
+                id,
+                StockCount {
+                    on_hand: on_hand as i32,
+                    available: available.max(0) as i32,
+                },
+            );
+        }
+    }
+    for variant in variants {
+        out.entry(*variant).or_default();
+    }
+    Ok(out)
 }
 
 /// Replace a cart's holds with `items`.
@@ -986,6 +1012,14 @@ impl InventoryPort for Inventory {
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
         Ok(out)
+    }
+
+    async fn stock(
+        &self,
+        tx: &Tx,
+        variants: &[Uuid],
+    ) -> Result<HashMap<Uuid, StockCount>, WorkflowError> {
+        stock_counts(tx, variants).await
     }
 
     async fn reserve(

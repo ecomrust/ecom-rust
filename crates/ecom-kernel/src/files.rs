@@ -93,6 +93,7 @@ fn file_from_row(dialect: ecom_db::Dialect, row: &sea_orm::QueryResult) -> Resul
             filename,
             content_type,
             byte_size: byte_size as u64,
+            storage_key: storage_key.clone(),
         },
         storage_key,
         status,
@@ -123,6 +124,28 @@ async fn load_file(tx: &Tx, id: Uuid) -> Result<(FileInfo, String, String), Work
     file_from_row(tx.dialect(), &row)
 }
 
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+async fn public_ready(tx: &Tx, id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id FROM files WHERE store_id = $1::uuid AND id = $2::uuid \
+             AND deleted_at IS NULL AND visibility = 'public' AND status = 'ready'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT id FROM files WHERE store_id = ? AND id = ? \
+             AND deleted_at IS NULL AND visibility = 'public' AND status = 'ready'"
+        }
+    };
+    let values = [uuid_val(tx.dialect(), tx.store_id()), uuid_val(tx.dialect(), id)];
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend(tx.dialect()), sql, values))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
 #[async_trait::async_trait]
 impl FilePort for LocalFiles {
     async fn put(
@@ -132,7 +155,7 @@ impl FilePort for LocalFiles {
         meta: FileMeta,
     ) -> Result<FileInfo, WorkflowError> {
         if bytes.len() as u64 > MAX_BYTES {
-            return Err(WorkflowError::new("validation_error", "file is too large"));
+            return Err(WorkflowError::new("file_too_large", "file is too large"));
         }
         let sniffed = sniff(bytes).ok_or_else(|| {
             WorkflowError::new("unsupported_file_type", "file type is not an accepted image")
@@ -181,7 +204,7 @@ impl FilePort for LocalFiles {
                 [
                     uuid_val(tx.dialect(), id),
                     uuid_val(tx.dialect(), tenant.store_id()),
-                    storage_key.into(),
+                    storage_key.clone().into(),
                     filename.clone().into(),
                     sniffed.to_string().into(),
                     (bytes.len() as i64).into(),
@@ -197,17 +220,77 @@ impl FilePort for LocalFiles {
             filename,
             content_type: sniffed.to_string(),
             byte_size: bytes.len() as u64,
+            storage_key,
         })
     }
 
     async fn get_many(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, FileInfo>, WorkflowError> {
+        let dialect = tx.dialect();
+        let param = |n: usize| match dialect {
+            ecom_db::Dialect::Postgres => format!("${n}::uuid"),
+            ecom_db::Dialect::Sqlite => format!("?{n}"),
+        };
         let mut out = HashMap::new();
-        for id in ids {
-            if let Ok((info, _, _)) = load_file(tx, *id).await {
-                out.insert(*id, info);
+        for chunk in ids.chunks(500) {
+            let list = (2..chunk.len() + 2).map(param).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT id, filename, content_type, byte_size, storage_key, status \
+                 FROM files WHERE store_id = {} AND id IN ({list}) AND deleted_at IS NULL",
+                param(1)
+            );
+            let values: Vec<sea_orm::Value> = std::iter::once(tx.store_id())
+                .chain(chunk.iter().copied())
+                .map(|id| uuid_val(dialect, id))
+                .collect();
+            let rows = tx
+                .conn()
+                .query_all_raw(Statement::from_sql_and_values(backend(dialect), sql, values))
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                let (info, _, _) = file_from_row(dialect, &row)?;
+                out.insert(info.id, info);
             }
         }
         Ok(out)
+    }
+
+    async fn open_public(&self, storage_key: &str) -> Result<(FileInfo, Vec<u8>), WorkflowError> {
+        let missing = || WorkflowError::new("not_found", "file was not found");
+        let segments: Vec<&str> = storage_key.split('/').collect();
+        let [store, month, file] = segments[..] else {
+            return Err(missing());
+        };
+        let canonical = |raw: &str| Uuid::parse_str(raw).ok().filter(|id| id.to_string() == raw);
+        let (Some(store), Some(file)) = (canonical(store), canonical(file)) else {
+            return Err(missing());
+        };
+        let month_ok = month.len() == 7
+            && month
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| if i == 4 { b == b'-' } else { b.is_ascii_digit() });
+        if !month_ok {
+            return Err(missing());
+        }
+        let tx = self
+            .db
+            .begin_read(&TenantContext::new(store, "public:files"))
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let public = public_ready(&tx, file).await?;
+        let (info, stored, _) = load_file(&tx, file).await?;
+        tx.rollback()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        if !public || stored != storage_key || !IMAGE_TYPES.contains(&info.content_type.as_str()) {
+            return Err(missing());
+        }
+        let bytes = std::fs::read(self.path_for(&stored)).map_err(|_| missing())?;
+        if sniff(&bytes) != Some(info.content_type.as_str()) {
+            return Err(missing());
+        }
+        Ok((info, bytes))
     }
 
     async fn verify(&self, tenant: &TenantContext, id: Uuid) -> Result<FileInfo, WorkflowError> {
@@ -245,6 +328,9 @@ impl FilePort for LocalFiles {
         let (info, _, status) = load_file(tx, id).await?;
         if status != "ready" {
             return Err(WorkflowError::new("validation_error", "file is not ready"));
+        }
+        if !public_ready(tx, id).await? {
+            return Err(WorkflowError::new("validation_error", "file is not public"));
         }
         let sql = match tx.dialect() {
             ecom_db::Dialect::Postgres => {

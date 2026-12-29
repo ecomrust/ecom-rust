@@ -171,4 +171,5 @@ async fn live_commerce_ports_search_returns_published_priced_matches() {
         .map(|row| row["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["Hello Lamp"], "{hits}");
+    assert_eq!(hits["data"][0]["in_stock"], true, "{hits}");
 }

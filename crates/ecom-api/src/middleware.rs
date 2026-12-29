@@ -92,17 +92,18 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         .and_then(|value| value.to_str().ok())
         .map(ToOwned::to_owned);
     let mut body_bytes = Vec::new();
-    if mutating && !spec.path.starts_with("/auth/") {
+    if spec.method != "GET" {
         let (parts, body) = req.into_parts();
-        body_bytes = axum::body::to_bytes(body, 256 * 1024)
+        body_bytes = axum::body::to_bytes(body, spec.body_limit)
             .await
-            .map_err(|_| ApiError::internal())?
+            .map_err(|_| ApiError::request_too_large())?
             .to_vec();
         req = Request::from_parts(parts, axum::body::Body::from(body_bytes.clone()));
     }
 
     let mut claim = None;
-    if mutating && !spec.path.starts_with("/auth/") {
+    let upload = spec.surface == Surface::Admin && spec.path == "/files";
+    if mutating && !upload && !spec.path.starts_with("/auth/") {
         if let Some(key) = idem_key.as_deref() {
             if !crate::idempotency::key_is_valid(key) {
                 return Err(ApiError::invalid_idempotency_key());

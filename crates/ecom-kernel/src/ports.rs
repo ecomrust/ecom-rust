@@ -90,6 +90,12 @@ pub mod dto {
         pub available: i32,
     }
 
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct StockCount {
+        pub on_hand: i32,
+        pub available: i32,
+    }
+
     #[derive(Clone, Debug)]
     pub struct StockLine {
         pub variant_id: Uuid,
@@ -186,6 +192,7 @@ pub mod dto {
         pub filename: String,
         pub content_type: String,
         pub byte_size: u64,
+        pub storage_key: String,
     }
 
     #[derive(Clone, Debug)]
@@ -263,6 +270,12 @@ pub trait InventoryPort: Send + Sync {
         tenant: &TenantContext,
         items: &[StockQuery],
     ) -> Result<Vec<StockAnswer>, WorkflowError>;
+    /// On-hand and available counts per variant, read on the caller's transaction.
+    async fn stock(
+        &self,
+        tx: &Tx,
+        variants: &[Uuid],
+    ) -> Result<HashMap<Uuid, StockCount>, WorkflowError>;
     /// Replace every hold `owner` has with `items`.
     async fn reserve(
         &self,
@@ -406,6 +419,8 @@ pub trait FilePort: Send + Sync {
     ) -> Result<HashMap<Uuid, FileInfo>, WorkflowError>;
     async fn verify(&self, tenant: &TenantContext, id: Uuid) -> Result<FileInfo, WorkflowError>;
     async fn claim(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError>;
+    /// Bytes of a live, public, ready image named exactly by `storage_key`.
+    async fn open_public(&self, storage_key: &str) -> Result<(FileInfo, Vec<u8>), WorkflowError>;
 }
 
 #[async_trait::async_trait]
@@ -542,6 +557,13 @@ impl InventoryPort for Unimplemented {
         _tenant: &TenantContext,
         _items: &[StockQuery],
     ) -> Result<Vec<StockAnswer>, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    async fn stock(
+        &self,
+        _tx: &Tx,
+        _variants: &[Uuid],
+    ) -> Result<HashMap<Uuid, StockCount>, WorkflowError> {
         Err(missing("InventoryPort"))
     }
     async fn reserve(
@@ -757,6 +779,9 @@ impl FilePort for Unimplemented {
         Err(missing("FilePort"))
     }
     async fn claim(&self, _tx: &mut Tx, _id: Uuid) -> Result<FileInfo, WorkflowError> {
+        Err(missing("FilePort"))
+    }
+    async fn open_public(&self, _storage_key: &str) -> Result<(FileInfo, Vec<u8>), WorkflowError> {
         Err(missing("FilePort"))
     }
 }

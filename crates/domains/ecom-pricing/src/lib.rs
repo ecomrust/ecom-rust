@@ -123,41 +123,43 @@ impl PricingPort for Pricing {
         tx: &Tx,
         variants: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<BasePrice>>, WorkflowError> {
-        let mut out = HashMap::new();
-        for variant in variants {
-            let sql = match tx.dialect() {
-                Dialect::Postgres => {
-                    "SELECT currency, amount::text AS amount FROM prices \
-                     WHERE store_id = $1::uuid AND variant_id = $2::uuid \
-                     AND price_list_id IS NULL AND deleted_at IS NULL"
-                }
-                Dialect::Sqlite => {
-                    "SELECT currency, amount FROM prices \
-                     WHERE store_id = ? AND variant_id = ? \
-                     AND price_list_id IS NULL AND deleted_at IS NULL"
-                }
-            };
+        let mut out: HashMap<Uuid, Vec<BasePrice>> =
+            variants.iter().map(|id| (*id, Vec::new())).collect();
+        let dialect = tx.dialect();
+        let param = |n: usize| match dialect {
+            Dialect::Postgres => format!("${n}::uuid"),
+            Dialect::Sqlite => format!("?{n}"),
+        };
+        let amount = match dialect {
+            Dialect::Postgres => "amount::text AS amount",
+            Dialect::Sqlite => "amount",
+        };
+        for chunk in variants.chunks(500) {
+            let list = (2..chunk.len() + 2).map(param).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT variant_id, currency, {amount} FROM prices \
+                 WHERE store_id = {} AND variant_id IN ({list}) \
+                 AND price_list_id IS NULL AND deleted_at IS NULL",
+                param(1)
+            );
+            let values: Vec<sea_orm::Value> = std::iter::once(tx.store_id())
+                .chain(chunk.iter().copied())
+                .map(|id| uuid_val(dialect, id))
+                .collect();
             let rows = tx
                 .conn()
-                .query_all_raw(Statement::from_sql_and_values(
-                    backend(tx.dialect()),
-                    sql,
-                    [
-                        uuid_val(tx.dialect(), tx.store_id()),
-                        uuid_val(tx.dialect(), *variant),
-                    ],
-                ))
+                .query_all_raw(Statement::from_sql_and_values(backend(dialect), sql, values))
                 .await
                 .map_err(db_err)?;
-            let mut prices = Vec::new();
             for row in rows {
+                let id = parse_uuid(dialect, &row, "variant_id")
+                    .map_err(|e| WorkflowError::new("internal_error", e))?;
                 let currency: String = row.try_get("", "currency").map_err(db_err)?;
-                prices.push(BasePrice {
+                out.entry(id).or_default().push(BasePrice {
                     currency,
-                    amount: amount_text(tx.dialect(), &row)?,
+                    amount: amount_text(dialect, &row)?,
                 });
             }
-            out.insert(*variant, prices);
         }
         Ok(out)
     }

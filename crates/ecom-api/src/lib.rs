@@ -1,7 +1,9 @@
 mod error;
+mod files;
 mod idempotency;
 mod middleware;
 mod openapi;
+mod query;
 mod routing;
 mod state;
 mod surfaces;
@@ -74,7 +76,7 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::order_cancel,
         )
         .finish();
-    let admin = SurfaceRouter::new(Surface::Admin, state)
+    let admin = SurfaceRouter::new(Surface::Admin, state.clone())
         .layer_group(Group::Public)
         .get("/openapi.json", Access::Public, openapi::admin_openapi)
         .post("/auth/login", Access::Public, surfaces::admin::auth::login)
@@ -120,10 +122,35 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::products_update,
         )
+        .delete(
+            "/products/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::products_destroy,
+        )
+        .post(
+            "/products/{id}/archive",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::products_archive,
+        )
+        .post(
+            "/products/{id}/draft",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::products_draft,
+        )
         .post(
             "/products/{id}/variants",
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::variants_create,
+        )
+        .patch(
+            "/products/{id}/variants/{vid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::variants_update,
+        )
+        .delete(
+            "/products/{id}/variants/{vid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::variants_destroy,
         )
         .post(
             "/products/{id}/activate",
@@ -140,6 +167,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_products")),
             surfaces::admin::option_types_create,
         )
+        .patch(
+            "/option_types/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::option_types_update,
+        )
         .get(
             "/categories",
             Access::Permission(PermissionKey::from_static("read_categories")),
@@ -154,6 +186,21 @@ pub fn build_router(state: AppState) -> Router {
             "/files",
             Access::Permission(PermissionKey::from_static("write_media")),
             surfaces::admin::files_upload,
+        )
+        .get(
+            "/products/{id}/media",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::media_index,
+        )
+        .patch(
+            "/products/{id}/media/{mid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::media_update,
+        )
+        .delete(
+            "/products/{id}/media/{mid}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::media_destroy,
         )
         .post(
             "/products/{id}/media",
@@ -184,4 +231,5 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1/store", store)
         .nest("/api/v1/admin", admin)
+        .merge(files::router(state))
 }
