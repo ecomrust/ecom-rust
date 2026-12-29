@@ -29,6 +29,7 @@ pub struct ProductInput {
     pub price: Option<MoneyInput>,
     pub stock: Option<i32>,
     pub category_ids: Option<Vec<Uuid>>,
+    pub tax_category_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,6 +44,8 @@ pub struct ProductPatch {
     pub slug: Option<String>,
     pub description: Option<String>,
     pub category_ids: Option<Vec<Uuid>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub tax_category_id: Option<Option<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +54,8 @@ pub struct VariantInput {
     pub price: Option<MoneyInput>,
     pub stock: Option<i32>,
     pub options: Option<Vec<OptionPick>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub tax_category_id: Option<Option<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +91,7 @@ pub struct ProductBody {
     pub status: String,
     pub default_variant_id: Option<Uuid>,
     pub category_ids: Vec<Uuid>,
+    pub tax_category_id: Option<Uuid>,
     pub purchasable: bool,
     pub price: Option<MoneyBody>,
     pub created_at: String,
@@ -105,6 +111,7 @@ pub struct VariantBody {
     pub in_stock: bool,
     pub purchasable: bool,
     pub option_value_ids: Vec<Uuid>,
+    pub tax_category_id: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -163,6 +170,7 @@ fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
         status: view.status,
         default_variant_id: view.default_variant_id,
         category_ids: view.category_ids,
+        tax_category_id: view.tax_category_id,
         purchasable: view.purchasable,
         price: view.price.map(money_body),
         created_at: view.created_at,
@@ -188,6 +196,7 @@ fn variant_body(variant: ecom_catalog::VariantView) -> VariantBody {
         stock: variant.stock,
         available_stock: variant.available_stock,
         option_value_ids: variant.option_value_ids,
+        tax_category_id: variant.tax_category_id,
     }
 }
 
@@ -267,6 +276,7 @@ pub async fn products_create(
             price: input.price.map(|price| price.amount),
             stock: input.stock,
             category_ids: input.category_ids.unwrap_or_default(),
+            tax_category_id: input.tax_category_id,
         },
     )
     .await
@@ -315,6 +325,7 @@ pub async fn products_update(
             slug: input.slug,
             description: input.description,
             category_ids: input.category_ids,
+            tax_category_id: input.tax_category_id,
         },
     )
     .await
@@ -341,6 +352,7 @@ pub async fn variants_create(
             price: input.price.map(|price| price.amount),
             stock: input.stock,
             options: option_pairs(input.options.unwrap_or_default()),
+            tax_category_id: input.tax_category_id.flatten(),
         },
     )
     .await
@@ -363,6 +375,7 @@ pub async fn variants_update(
         price: input.price.map(|price| price.amount),
         stock: input.stock,
         options: input.options.map(option_pairs),
+        tax_category_id: input.tax_category_id,
     };
     let variant = update_variant(&mut tx, &state.kernel.ports, id, vid, patch)
         .await
@@ -738,8 +751,8 @@ pub struct MediaPatch {
     pub position: Option<i32>,
 }
 
-fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 #[utoipa::path(patch, path = "/api/v1/admin/products/{id}/media/{mid}", responses((status = 200, description = "Media updated")), tag = "admin")]

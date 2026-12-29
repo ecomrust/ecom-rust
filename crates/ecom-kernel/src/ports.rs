@@ -387,6 +387,51 @@ pub mod dto {
         pub value_type: Option<String>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TaxTarget {
+        Line(Uuid),
+        Fulfillment(Uuid),
+        Fee(Uuid),
+    }
+
+    /// One amount a tax provider is asked to tax.
+    #[derive(Clone, Debug)]
+    pub struct TaxableItem {
+        pub target: TaxTarget,
+        pub product_id: Option<Uuid>,
+        pub sku: Option<String>,
+        pub quantity: i32,
+        pub amount: String,
+        /// A non-negative magnitude taken off `amount`.
+        pub discount: String,
+        /// `None` uses the store's default category.
+        pub tax_category_id: Option<Uuid>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct TaxRequest {
+        pub owner: PurchaseRef,
+        pub currency: String,
+        /// `None` uses the store's country.
+        pub destination: Option<TaxDestination>,
+        pub items: Vec<TaxableItem>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TaxQuote {
+        pub target: TaxTarget,
+        pub amount: String,
+        pub rate: String,
+        pub label: String,
+        pub included: bool,
+        pub pre_tax_amount: String,
+        pub taxability_reason: String,
+        pub country_code: Option<String>,
+        pub state_code: Option<String>,
+        pub tax_rate_id: Option<Uuid>,
+        pub provider: String,
+    }
+
     /// Marketplace company surface. Left unset until that phase.
     pub trait CompanyPort: Send + Sync {}
 
@@ -448,6 +493,16 @@ pub trait CatalogDomainPort: Send + Sync {
     async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
         let _ = (tx, ids);
         Err(missing("CatalogDomainPort"))
+    }
+    /// The tax category of each variant that has one, its own or else its product's.
+    async fn tax_categories(&self, tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, Uuid>, WorkflowError> {
+        let _ = (tx, variants);
+        Ok(HashMap::new())
+    }
+    /// Drop references to a tax category being deleted.
+    async fn clear_tax_category(&self, tx: &mut Tx, category: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, category);
+        Ok(())
     }
 }
 
@@ -556,6 +611,21 @@ pub trait PricingPort: Send + Sync {
         categories: &[Uuid],
     ) -> Result<Vec<TaxRateInfo>, WorkflowError> {
         let _ = (tenant, dest, categories);
+        Err(missing("PricingPort"))
+    }
+    /// Quote tax through the tax provider. Callers hold no transaction.
+    async fn taxes(&self, tenant: &TenantContext, request: &TaxRequest) -> Result<Vec<TaxQuote>, WorkflowError> {
+        let _ = (tenant, request);
+        Err(missing("PricingPort"))
+    }
+    /// Replace the owner's sale tax lines. The caller has locked the purchase.
+    async fn store_taxes(&self, tx: &mut Tx, owner: PurchaseRef, currency: &str, quotes: &[TaxQuote]) -> Result<(), WorkflowError> {
+        let _ = (tx, owner, currency, quotes);
+        Err(missing("PricingPort"))
+    }
+    /// Refuse an id that names no live tax category and hold the category until commit.
+    async fn require_tax_category(&self, tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, id);
         Err(missing("PricingPort"))
     }
     /// Evaluate the purchase's promotions and record which apply. The caller has locked the purchase.
@@ -938,6 +1008,16 @@ impl CatalogDomainPort for Unimplemented {
         _products: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<VariantInfo>>, WorkflowError> {
         Err(missing("CatalogDomainPort"))
+    }
+    /// The tax category of each variant that has one, its own or else its product's.
+    async fn tax_categories(&self, tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, Uuid>, WorkflowError> {
+        let _ = (tx, variants);
+        Ok(HashMap::new())
+    }
+    /// Drop references to a tax category being deleted.
+    async fn clear_tax_category(&self, tx: &mut Tx, category: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, category);
+        Ok(())
     }
 }
 

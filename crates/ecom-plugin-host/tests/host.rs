@@ -583,3 +583,51 @@ async fn nested_bindings_must_match_the_call() {
     let err = estimates(other).await.expect_err("foreign binding");
     assert_eq!(err.code, "invalid");
 }
+
+#[tokio::test]
+async fn tax_guest_estimates_rate() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install("bundled:ecom.tax").await.expect("install");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let usd = |amount: &str| json!({"amount": amount, "currency": "USD"});
+    let estimate = |inclusive: bool| {
+        host.invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "tax".into(),
+                provider: "ecom.tax:internal".into(),
+                operation: "estimate".into(),
+                payload: json!({
+                    "purchase": {
+                        "id": "cart", "kind": "cart", "currency": "USD", "lines": [],
+                        "item_total": usd("20.00"), "discount_total": usd("0.00"),
+                        "shipping_total": usd("0.00"), "tax_total": usd("0.00"), "total": usd("20.00"),
+                        "custom_fields": "{}", "metadata": "{}",
+                    },
+                    "items": [{
+                        "id": "line", "kind": "line_item", "quantity": 1,
+                        "amount": usd("20.00"), "discount": usd("0.00"),
+                        "tax_category_id": Uuid::now_v7(),
+                        "destination": {"line1": "", "city": "Austin", "country": "US"},
+                    }],
+                    "tax_date": "2026-01-01",
+                    "exemptions": [],
+                    "inclusive": inclusive,
+                    "context": {"exponent": 2},
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    let out = estimate(false).await.expect("estimate");
+    assert_eq!(out[0]["lines"][0]["amount"], usd("2.00"));
+    assert_eq!(out[0]["lines"][0]["rate"], "0.1");
+    assert_eq!(out[0]["lines"][0]["label"], "Sales");
+    assert_eq!(out[0]["pre_tax_amount"], usd("20.00"));
+    let out = estimate(true).await.expect("inclusive estimate");
+    assert_eq!(out[0]["lines"][0]["amount"], usd("1.82"));
+    assert_eq!(out[0]["lines"][0]["included"], true);
+    assert_eq!(out[0]["pre_tax_amount"], usd("18.18"));
+}

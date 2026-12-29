@@ -26,6 +26,9 @@ pub enum Arg {
     Int(Option<i32>),
     Money(Option<Money>),
     Json(String),
+    Flag(bool),
+    /// A tax rate fraction at five decimals.
+    Rate(Decimal),
     /// RFC 3339 UTC timestamp.
     Time(Option<String>),
 }
@@ -52,6 +55,7 @@ from_arg! {
     Money => v => Arg::Money(Some(v)),
     Option<Money> => v => Arg::Money(v),
     &Json => v => Arg::Json(v.to_string()),
+    bool => v => Arg::Flag(v),
 }
 
 /// PostgreSQL-style SQL where `$1` is the store id and `$2..` are `args`.
@@ -72,7 +76,9 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Result<Statement> {
         match (dialect, &params[n - 1]) {
             (Dialect::Sqlite, _) => text.push_str(&format!("?{n}")),
             (Dialect::Postgres, Arg::Id(_)) => text.push_str(&format!("${n}::uuid")),
-            (Dialect::Postgres, Arg::Money(_)) => text.push_str(&format!("CAST(${n} AS numeric)")),
+            (Dialect::Postgres, Arg::Money(_) | Arg::Rate(_)) => {
+                text.push_str(&format!("CAST(${n} AS numeric)"))
+            }
             (Dialect::Postgres, Arg::Json(_)) => text.push_str(&format!("${n}::jsonb")),
             (Dialect::Postgres, Arg::Time(_)) => text.push_str(&format!("${n}::timestamptz")),
             (Dialect::Postgres, _) => text.push_str(&format!("${n}")),
@@ -87,6 +93,14 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Result<Statement> {
             (_, Arg::Text(v)) => v.into(),
             (_, Arg::Int(v)) => v.into(),
             (_, Arg::Json(v)) => v.into(),
+            (_, Arg::Flag(v)) => v.into(),
+            (Dialect::Postgres, Arg::Rate(v)) => {
+                DbDecimal::<5>::new(v).map_err(db_err)?.0.to_string().into()
+            }
+            (Dialect::Sqlite, Arg::Rate(v)) => DbDecimal::<5>::new(v)
+                .and_then(|d| d.sqlite_integer())
+                .map_err(db_err)?
+                .into(),
             (Dialect::Postgres, Arg::Time(v)) => v.into(),
             (Dialect::Sqlite, Arg::Time(v)) => v
                 .map(|v| v.trim_end_matches('Z').replacen('T', " ", 1))
@@ -293,4 +307,49 @@ pub async fn page<T>(
         data: items.into_iter().map(|(_, item)| item).collect(),
         next_cursor,
     })
+}
+
+pub fn flag(row: &QueryResult, col: &str) -> Result<bool> {
+    row.try_get::<bool>("", col)
+        .or_else(|_| row.try_get::<i32>("", col).map(|v| v != 0))
+        .map_err(db_err)
+}
+
+pub fn rate(tx: &Tx, row: &QueryResult, col: &str) -> Result<Decimal> {
+    match tx.dialect() {
+        Dialect::Postgres => get(row, col),
+        Dialect::Sqlite => Ok(DbDecimal::<5>::from_sqlite_integer(get(row, col)?).0),
+    }
+}
+
+pub fn rate_text(rate: Decimal) -> String {
+    rate.normalize().to_string()
+}
+
+pub fn for_share(tx: &Tx) -> &'static str {
+    match tx.dialect() {
+        Dialect::Postgres => " FOR SHARE",
+        Dialect::Sqlite => "",
+    }
+}
+
+/// Insert many rows of `table` in batches. `store_id`, `created_at`, and `updated_at` are added.
+pub async fn insert_all(tx: &Tx, table: &str, columns: &str, rows: Vec<Vec<Arg>>) -> Result<()> {
+    let mut rows = rows.into_iter().peekable();
+    while rows.peek().is_some() {
+        let mut q = Query::new(format!(
+            "INSERT INTO {table} (store_id, created_at, updated_at, {columns}) VALUES "
+        ));
+        let values: Vec<String> = rows
+            .by_ref()
+            .take(100)
+            .map(|row| {
+                let binds: Vec<String> = row.into_iter().map(|arg| q.bind(arg)).collect();
+                format!("($1, now(), now(), {})", binds.join(", "))
+            })
+            .collect();
+        q.sql.push_str(&values.join(", "));
+        exec(tx, &q.sql, q.args).await?;
+    }
+    Ok(())
 }

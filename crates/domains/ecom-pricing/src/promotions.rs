@@ -19,7 +19,7 @@ use crate::sql::{
 };
 use crate::{MoneyInput, store_currency};
 
-fn nullable<'de, D, T>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
+pub(crate) fn nullable<'de, D, T>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -437,7 +437,7 @@ fn action(input: &ActionInput, position: i32, store: CurrencyCode) -> Result<Act
     })
 }
 
-fn text(field: &'static str, raw: &str, max: usize) -> Result<Option<String>> {
+pub(crate) fn text(field: &'static str, raw: &str, max: usize) -> Result<Option<String>> {
     let value = raw.trim();
     if value.chars().count() > max || value.contains('\0') {
         return Err(WorkflowError::invalid(

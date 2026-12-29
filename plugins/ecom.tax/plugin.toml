@@ -1,5 +1,5 @@
 id = "ecom.tax"
-version = "0.2.0"
+version = "0.3.0"
 host_api = "^1.0"
 name = "Internal tax"
 description = "Bundled internal tax provider."

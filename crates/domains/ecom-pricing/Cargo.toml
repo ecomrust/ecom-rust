@@ -22,6 +22,6 @@ serde = { workspace = true }
 chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
-ecom-test-support = { path = "../../ecom-test-support" }
+ecom-test-support = { path = "../../ecom-test-support", features = ["plugin-host"] }
 tokio = { workspace = true }
 ecom-catalog = { path = "../ecom-catalog" }

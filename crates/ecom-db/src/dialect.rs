@@ -128,3 +128,11 @@ pub fn rfc3339_expr(dialect: Dialect, column: &str) -> String {
         Dialect::Sqlite => format!("strftime('%Y-%m-%dT%H:%M:%fZ', {column})"),
     }
 }
+
+/// Column type for tax rate fractions stored as `DbDecimal<5>`.
+pub fn rate_column(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "numeric(8,5)",
+        Dialect::Sqlite => "INTEGER",
+    }
+}

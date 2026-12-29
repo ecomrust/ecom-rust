@@ -84,18 +84,21 @@ async fn huge_price_is_invalid_price() {
         "1.001",
     ] {
         let mut tx = shop.tx().await;
-        let err = Pricing
+        let err = Pricing::default()
             .replace_base_prices(&mut tx, variant, &[base("USD", amount)])
             .await
             .unwrap_err();
         assert_eq!(err.code, "invalid_price", "{amount}");
     }
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .replace_base_prices(&mut tx, variant, &[base("USD", "922337203685477.58")])
         .await
         .unwrap();
-    let read = Pricing.base_prices(&tx, &[variant]).await.unwrap();
+    let read = Pricing::default()
+        .base_prices(&tx, &[variant])
+        .await
+        .unwrap();
     assert_eq!(read[&variant][0].amount, "922337203685477.58");
 }
 
@@ -104,18 +107,21 @@ async fn zero_decimal_prices_round_trip() {
     let shop = Shop::new("JPY").await;
     let variant = Uuid::now_v7();
     let mut tx = shop.tx().await;
-    let err = Pricing
+    let err = Pricing::default()
         .replace_base_prices(&mut tx, variant, &[base("JPY", "100.5")])
         .await
         .unwrap_err();
     assert_eq!(err.code, "invalid_price");
-    Pricing
+    Pricing::default()
         .replace_base_prices(&mut tx, variant, &[base("JPY", "1500")])
         .await
         .unwrap();
-    let read = Pricing.base_prices(&tx, &[variant]).await.unwrap();
+    let read = Pricing::default()
+        .base_prices(&tx, &[variant])
+        .await
+        .unwrap();
     assert_eq!(read[&variant][0].amount, "1500");
-    Pricing
+    Pricing::default()
         .replace_base_prices(&mut tx, variant, &read[&variant])
         .await
         .unwrap();
@@ -179,14 +185,17 @@ impl Shop {
 
     async fn evaluate(&self, purchase: &PromotionPurchase) -> Vec<PromotionDiscount> {
         let mut tx = self.tx().await;
-        let out = Pricing.promotions(&mut tx, purchase).await.unwrap();
+        let out = Pricing::default()
+            .promotions(&mut tx, purchase)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         out
     }
 
     async fn apply(&self, owner: PurchaseRef, code: &str) -> Result<Uuid, &'static str> {
         let mut tx = self.tx().await;
-        let id = Pricing
+        let id = Pricing::default()
             .apply_code(&mut tx, owner, code)
             .await
             .map_err(|e| e.code)?;
@@ -196,7 +205,7 @@ impl Shop {
 
     async fn consume(&self, order: Uuid, promotions: &[Uuid]) -> Result<(), &'static str> {
         let mut tx = self.tx().await;
-        Pricing
+        Pricing::default()
             .consume(&mut tx, order, promotions)
             .await
             .map_err(|e| e.code)?;
@@ -263,7 +272,7 @@ async fn coupon_applies_only_with_code() {
     assert_eq!(amounts(&out), ["5.00"]);
     assert_eq!(out[0].code.as_deref(), Some("save5"));
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .remove_code(&mut tx, purchase.owner, "save5")
         .await
         .unwrap();
@@ -388,7 +397,7 @@ async fn promotions_stay_in_their_store() {
     assert!(page.data.is_empty());
     let owner = PurchaseRef::Cart(Uuid::now_v7());
     assert_eq!(
-        Pricing
+        Pricing::default()
             .apply_code(&mut tx, owner, "mine")
             .await
             .unwrap_err()
@@ -435,11 +444,11 @@ async fn promotion_redeem_replay() {
 
     let order = Uuid::now_v7();
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .copy_purchase(&mut tx, purchase.owner, PurchaseRef::Order(order))
         .await
         .unwrap();
-    Pricing
+    Pricing::default()
         .copy_purchase(&mut tx, purchase.owner, PurchaseRef::Order(order))
         .await
         .unwrap();
@@ -458,7 +467,7 @@ async fn promotion_redeem_replay() {
     assert_eq!(amounts(&shop.evaluate(&placed).await), ["1.00"]);
 
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .release_purchase(&mut tx, placed.owner)
         .await
         .unwrap();
@@ -581,7 +590,7 @@ impl Shop {
 
     async fn copy(&self, from: PurchaseRef, order: Uuid) -> Result<(), &'static str> {
         let mut tx = self.tx().await;
-        Pricing
+        Pricing::default()
             .copy_purchase(&mut tx, from, PurchaseRef::Order(order))
             .await
             .map_err(|e| e.code)?;
@@ -626,7 +635,7 @@ async fn copy_purchase_reserves_usage_before_payment() {
     assert_eq!(shop.redemption(won).await, ["reserved"]);
 
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .release_purchase(&mut tx, PurchaseRef::Order(won))
         .await
         .unwrap();
@@ -673,7 +682,7 @@ async fn trailing_zeros_are_accepted() {
     let shop = Shop::new("JPY").await;
     let variant = shop.variant().await;
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .replace_base_prices(&mut tx, variant, &[base("JPY", "1500.00")])
         .await
         .unwrap();
@@ -726,7 +735,7 @@ async fn editor_save_keeps_concurrent_compare_at() {
                 .await
                 .unwrap();
         }
-        Pricing
+        Pricing::default()
             .replace_base_prices(&mut tx, variant, &[base("USD", "12")])
             .await
             .unwrap();
@@ -745,7 +754,7 @@ async fn prices_of_deleted_variants_are_hidden() {
     let shop = Shop::new("USD").await;
     let ports = {
         let mut ports = ports();
-        ports.pricing = std::sync::Arc::new(Pricing);
+        ports.pricing = std::sync::Arc::new(Pricing::default());
         ports
     };
     let (old, kept, gone) = (
@@ -769,7 +778,7 @@ async fn prices_of_deleted_variants_are_hidden() {
     ecom_catalog::destroy_product(&mut tx, &ports, product)
         .await
         .unwrap();
-    assert!(Pricing.base_prices(&tx, &[gone]).await.unwrap()[&gone].is_empty());
+    assert!(Pricing::default().base_prices(&tx, &[gone]).await.unwrap()[&gone].is_empty());
     tx.commit().await.unwrap();
 
     // Variants deleted before deletion cleared their prices, on both sides of the kept one.
@@ -821,7 +830,7 @@ async fn bad_dates_and_codes_are_not_internal_errors() {
         assert_eq!(err.code, "validation_error", "{date}");
     }
     let mut tx = shop.tx().await;
-    Pricing
+    Pricing::default()
         .remove_code(&mut tx, PurchaseRef::Cart(Uuid::now_v7()), "a\0b")
         .await
         .unwrap();
@@ -841,7 +850,7 @@ async fn concurrent_carts_share_promotion_locks() {
     if test_dialect() == Dialect::Postgres {
         // An open evaluation does not block another cart's evaluation.
         let mut held = shop.tx().await;
-        Pricing
+        Pricing::default()
             .promotions(&mut held, &cart("USD", vec![line(Uuid::now_v7(), "10.00")]))
             .await
             .unwrap();
@@ -859,11 +868,14 @@ async fn concurrent_carts_share_promotion_locks() {
         tasks.push(tokio::spawn(async move {
             let purchase = cart("USD", vec![line(Uuid::now_v7(), "10.00")]);
             let mut tx = shop.tx().await;
-            Pricing
+            Pricing::default()
                 .apply_code(&mut tx, purchase.owner, "code")
                 .await
                 .unwrap();
-            let out = Pricing.promotions(&mut tx, &purchase).await.unwrap();
+            let out = Pricing::default()
+                .promotions(&mut tx, &purchase)
+                .await
+                .unwrap();
             assert_eq!(out[0].promotion_id, coupon.id);
             tx.commit().await.unwrap();
             let order = Uuid::now_v7();
@@ -872,7 +884,7 @@ async fn concurrent_carts_share_promotion_locks() {
                 shop.consume(order, &[coupon.id, auto.id]).await.unwrap();
             } else {
                 let mut tx = shop.tx().await;
-                Pricing
+                Pricing::default()
                     .release_purchase(&mut tx, PurchaseRef::Order(order))
                     .await
                     .unwrap();
@@ -885,4 +897,293 @@ async fn concurrent_carts_share_promotion_locks() {
     }
     assert_eq!(shop.get(coupon.id).await.usage_count, 4);
     assert_eq!(shop.get(auto.id).await.usage_count, 4);
+}
+
+mod taxes {
+    use super::*;
+    use ecom_kernel::ports::dto::{TaxDestination, TaxQuote, TaxRequest, TaxTarget, TaxableItem};
+    use ecom_pricing::{TaxCategoryInput, TaxRateInput};
+
+    fn paging() -> ecom_pricing::Paging {
+        ecom_pricing::Paging {
+            cursor: None,
+            limit: 50,
+        }
+    }
+
+    impl Shop {
+        async fn taxer(&self) -> std::sync::Arc<Pricing> {
+            let plugins = ecom_test_support::fixture_plugins(&self.db).await;
+            let pricing = std::sync::Arc::new(Pricing::new(self.db.clone(), plugins.clone()));
+            let mut ports = Ports::unimplemented();
+            ports.pricing = pricing.clone();
+            ecom_kernel::Kernel::with_ports(self.db.clone(), plugins, ports);
+            pricing
+        }
+
+        async fn rate(&self, value: Value) -> ecom_pricing::TaxRate {
+            let mut tx = self.tx().await;
+            let input: TaxRateInput = serde_json::from_value(value).unwrap();
+            let rate = ecom_pricing::create_tax_rate(&mut tx, input).await.unwrap();
+            tx.commit().await.unwrap();
+            rate
+        }
+
+        async fn stored_taxes(&self, owner: PurchaseRef, quotes: &[TaxQuote]) -> Vec<String> {
+            let mut tx = self.tx().await;
+            Pricing::default()
+                .store_taxes(&mut tx, owner, "USD", quotes)
+                .await
+                .unwrap();
+            let PurchaseRef::Cart(cart) = owner else {
+                unreachable!()
+            };
+            let rows = tx
+                .conn()
+                .query_all_raw(sea_orm::Statement::from_string(
+                    tx.conn().get_database_backend(),
+                    format!(
+                        "SELECT CAST(amount AS TEXT) AS amount FROM tax_lines WHERE cart_id = {}",
+                        id(cart)
+                    ),
+                ))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            rows.iter()
+                .map(|r| {
+                    let raw: String = r.try_get("", "amount").unwrap();
+                    match test_dialect() {
+                        Dialect::Postgres => raw,
+                        Dialect::Sqlite => {
+                            ecom_db::DbDecimal::<4>::from_sqlite_integer(raw.parse().unwrap())
+                                .0
+                                .to_string()
+                        }
+                    }
+                })
+                .collect()
+        }
+    }
+
+    fn request(currency: &str, amount: &str) -> TaxRequest {
+        TaxRequest {
+            owner: PurchaseRef::Cart(Uuid::now_v7()),
+            currency: currency.into(),
+            destination: None,
+            items: vec![TaxableItem {
+                target: TaxTarget::Line(Uuid::now_v7()),
+                product_id: None,
+                sku: None,
+                quantity: 1,
+                amount: amount.into(),
+                discount: "0".into(),
+                tax_category_id: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_tax_line() {
+        let shop = Shop::new("USD").await;
+        let pricing = shop.taxer().await;
+        let req = request("USD", "20.00");
+        assert!(pricing.taxes(&shop.ctx, &req).await.unwrap().is_empty());
+
+        let rate = shop
+            .rate(json!({"name": "Sales", "rate": "0.1", "country_code": "us"}))
+            .await;
+        assert_eq!(rate.country_code.as_deref(), Some("US"));
+        let quotes = pricing.taxes(&shop.ctx, &req).await.unwrap();
+        assert_eq!(quotes.len(), 1);
+        let q = &quotes[0];
+        assert_eq!(
+            (q.amount.as_str(), q.rate.as_str(), q.included),
+            ("2.00", "0.1", false)
+        );
+        assert_eq!(q.country_code.as_deref(), Some("US"));
+        assert_eq!(q.tax_rate_id, Some(rate.id));
+        assert_eq!(shop.stored_taxes(req.owner, &quotes).await, ["2.0000"]);
+        assert_eq!(shop.stored_taxes(req.owner, &quotes).await, ["2.0000"]);
+
+        let mut abroad = request("USD", "20.00");
+        abroad.destination = Some(TaxDestination {
+            country_code: "CA".into(),
+            ..Default::default()
+        });
+        assert!(pricing.taxes(&shop.ctx, &abroad).await.unwrap().is_empty());
+
+        let mut discounted = request("USD", "20.00");
+        discounted.items[0].discount = "5.00".into();
+        assert_eq!(
+            pricing.taxes(&shop.ctx, &discounted).await.unwrap()[0].amount,
+            "1.50"
+        );
+
+        let us = TaxDestination {
+            country_code: "US".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            pricing
+                .tax_rates_for(&shop.ctx, &us, &[rate.tax_category_id])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            pricing
+                .tax_rates_for(&shop.other, &us, &[rate.tax_category_id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pricing.taxes(&shop.other, &req).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inclusive_tax_extracted() {
+        let shop = Shop::new("USD").await;
+        shop.sql("UPDATE markets SET tax_inclusive = TRUE").await;
+        let pricing = shop.taxer().await;
+        shop.rate(json!({"name": "VAT", "rate": "0.1"})).await;
+        let quotes = pricing
+            .taxes(&shop.ctx, &request("USD", "20.00"))
+            .await
+            .unwrap();
+        let q = &quotes[0];
+        assert!(q.included);
+        assert_eq!(
+            (q.amount.as_str(), q.pre_tax_amount.as_str()),
+            ("1.82", "18.18")
+        );
+        let usd = ecom_types::CurrencyCode::parse("USD").unwrap();
+        let money = |a: &str| ecom_types::Money::parse(a, usd).unwrap();
+        let fold =
+            ecom_types::fold_totals(money("20.00"), money("0"), &[], &[], &[], money(&q.amount))
+                .unwrap();
+        assert_eq!(fold.total, money("20.00"));
+        assert_eq!(fold.included_tax, money("1.82"));
+    }
+
+    #[tokio::test]
+    async fn zero_decimal_tax_and_category_rules() {
+        let shop = Shop::new("JPY").await;
+        let pricing = shop.taxer().await;
+        let mut tx = shop.tx().await;
+        let listed = ecom_pricing::list_tax_categories(&mut tx, paging())
+            .await
+            .unwrap();
+        assert_eq!(listed.data.len(), 1);
+        let default = listed.data[0].id;
+        assert!(listed.data[0].is_default);
+        let err = ecom_pricing::destroy_tax_category(&mut tx, &ports(), default)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "cannot_delete_default_tax_category");
+        let reduced = ecom_pricing::create_tax_category(
+            &mut tx,
+            TaxCategoryInput {
+                name: Some(" Reduced ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reduced.name, "Reduced");
+        let err = ecom_pricing::create_tax_category(
+            &mut tx,
+            TaxCategoryInput {
+                name: Some("reduced".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "name_taken");
+        tx.commit().await.unwrap();
+
+        let rate = shop
+            .rate(json!({"name": "Food", "rate": "0.08", "tax_category_id": reduced.id}))
+            .await;
+        let variant = shop.variant().await;
+        shop.sql(&format!(
+            "UPDATE variants SET tax_category_id = {} WHERE id = {}",
+            id(reduced.id),
+            id(variant)
+        ))
+        .await;
+        let tx = shop.tx().await;
+        assert_eq!(
+            ports()
+                .catalog_domain
+                .tax_categories(&tx, &[variant])
+                .await
+                .unwrap()[&variant],
+            reduced.id
+        );
+        tx.commit().await.unwrap();
+
+        let mut req = request("JPY", "1005");
+        req.items[0].tax_category_id = Some(reduced.id);
+        assert_eq!(
+            pricing.taxes(&shop.ctx, &req).await.unwrap()[0].amount,
+            "80"
+        );
+
+        let mut tx = shop.tx().await;
+        ecom_pricing::destroy_tax_category(&mut tx, &ports(), reduced.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            ecom_pricing::get_tax_rate(&tx, rate.id)
+                .await
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert!(
+            ports()
+                .catalog_domain
+                .tax_categories(&tx, &[variant])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.commit().await.unwrap();
+        assert!(pricing.taxes(&shop.ctx, &req).await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_default_category_changes_keep_one_default() {
+        let shop = std::sync::Arc::new(Shop::new("USD").await);
+        let mut tasks = Vec::new();
+        for n in 0..6 {
+            let shop = shop.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut tx = shop.tx().await;
+                ecom_pricing::create_tax_category(
+                    &mut tx,
+                    TaxCategoryInput {
+                        name: Some(format!("C{n}")),
+                        is_default: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let mut tx = shop.tx().await;
+        let listed = ecom_pricing::list_tax_categories(&mut tx, paging())
+            .await
+            .unwrap();
+        assert_eq!(listed.data.len(), 7);
+        assert_eq!(listed.data.iter().filter(|c| c.is_default).count(), 1);
+    }
 }

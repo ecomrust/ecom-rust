@@ -40,6 +40,7 @@ pub struct CreateProduct {
     pub price: Option<String>,
     pub stock: Option<i32>,
     pub category_ids: Vec<Uuid>,
+    pub tax_category_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -48,6 +49,7 @@ pub struct UpdateProduct {
     pub slug: Option<String>,
     pub description: Option<String>,
     pub category_ids: Option<Vec<Uuid>>,
+    pub tax_category_id: Option<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +58,7 @@ pub struct CreateVariant {
     pub price: Option<String>,
     pub stock: Option<i32>,
     pub options: Vec<(Uuid, Uuid)>,
+    pub tax_category_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,6 +67,7 @@ pub struct UpdateVariant {
     pub price: Option<String>,
     pub stock: Option<i32>,
     pub options: Option<Vec<(Uuid, Uuid)>>,
+    pub tax_category_id: Option<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +79,7 @@ pub struct ProductView {
     pub status: String,
     pub default_variant_id: Option<Uuid>,
     pub category_ids: Vec<Uuid>,
+    pub tax_category_id: Option<Uuid>,
     pub variants: Vec<VariantView>,
     pub purchasable: bool,
     pub price: Option<BasePrice>,
@@ -101,6 +106,7 @@ pub struct VariantView {
     pub stock: i32,
     pub available_stock: i32,
     pub option_value_ids: Vec<Uuid>,
+    pub tax_category_id: Option<Uuid>,
 }
 
 impl VariantView {
@@ -148,6 +154,23 @@ async fn lock_product(tx: &Tx, id: Uuid) -> Result<String, WorkflowError> {
     .await?
     .ok_or_else(|| WorkflowError::new("not_found", "product was not found"))?;
     row.try_get("", "status").map_err(db_err)
+}
+
+/// Hold a tax category before the product lock, the order deleting a category follows.
+async fn hold_tax_category(tx: &Tx, ports: &Ports, category: Option<Uuid>) -> Result<(), WorkflowError> {
+    if let Some(category) = category {
+        begin_write(tx, "products").await?;
+        ports.pricing.require_tax_category(tx, category).await?;
+    }
+    Ok(())
+}
+
+async fn set_tax_category(tx: &Tx, table: &str, id: Uuid, category: Option<Uuid>) -> Result<(), WorkflowError> {
+    match category {
+        Some(category) => exec(tx, &format!("UPDATE {table} SET tax_category_id = $3 WHERE store_id = $1 AND id = $2"), args![id, category]).await?,
+        None => exec(tx, &format!("UPDATE {table} SET tax_category_id = NULL WHERE store_id = $1 AND id = $2"), args![id]).await?,
+    };
+    Ok(())
 }
 
 async fn touch_product(tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
@@ -269,6 +292,7 @@ pub async fn create_product(
 ) -> Result<ProductView, WorkflowError> {
     let name = product_name(&input.name)?;
     begin_write(tx, "products").await?;
+    hold_tax_category(tx, ports, input.tax_category_id).await?;
     let explicit = input.slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let slug = if let Some(slug) = explicit {
         let slug = slugify(slug);
@@ -308,6 +332,9 @@ pub async fn create_product(
         .map_err(db_err)?;
 
     insert_variant(tx, product_id, variant_id, input.sku.as_deref(), 0).await?;
+    if input.tax_category_id.is_some() {
+        set_tax_category(tx, "products", product_id, input.tax_category_id).await?;
+    }
     let set_default = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE products SET default_variant_id = $1::uuid, updated_at = now() \
@@ -511,11 +538,15 @@ pub async fn create_variant(
     product_id: Uuid,
     input: CreateVariant,
 ) -> Result<VariantView, WorkflowError> {
+    hold_tax_category(tx, ports, input.tax_category_id).await?;
     lock_product(tx, product_id).await?;
     let variant_id = Uuid::now_v7();
     let position = next_position(tx, product_id).await?;
     insert_variant(tx, product_id, variant_id, input.sku.as_deref(), position).await?;
     attach_options(tx, product_id, variant_id, &input.options).await?;
+    if input.tax_category_id.is_some() {
+        set_tax_category(tx, "variants", variant_id, input.tax_category_id).await?;
+    }
     apply_price_and_stock(tx, ports, variant_id, input.price.as_deref(), input.stock).await?;
     touch_product(tx, product_id).await?;
     index_product(tx, product_id).await?;
@@ -547,8 +578,12 @@ pub async fn update_variant(
     id: Uuid,
     patch: UpdateVariant,
 ) -> Result<VariantView, WorkflowError> {
+    hold_tax_category(tx, ports, patch.tax_category_id.flatten()).await?;
     lock_product(tx, product_id).await?;
     let current = require_variant(tx, product_id, id).await?;
+    if let Some(category) = patch.tax_category_id {
+        set_tax_category(tx, "variants", id, category).await?;
+    }
     let mut reindex = false;
     if let Some(sku) = patch.sku {
         let sku = Some(sku.trim().to_string()).filter(|s| !s.is_empty());
@@ -752,7 +787,11 @@ pub async fn update_product(
     id: Uuid,
     patch: UpdateProduct,
 ) -> Result<ProductView, WorkflowError> {
+    hold_tax_category(tx, ports, patch.tax_category_id.flatten()).await?;
     lock_product(tx, id).await?;
+    if let Some(category) = patch.tax_category_id {
+        set_tax_category(tx, "products", id, category).await?;
+    }
     if let Some(name) = patch.name.as_deref() {
         let name = product_name(name)?;
         let sql = match tx.dialect() {
@@ -1171,7 +1210,7 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
         let rows = all(
             tx,
             &format!(
-                "SELECT id, name, slug, description, status, default_variant_id, \
+                "SELECT id, name, slug, description, status, default_variant_id, tax_category_id, \
                  {} AS created_at, {} AS updated_at FROM products \
                  WHERE store_id = $1 AND id IN ({list}) AND deleted_at IS NULL",
                 rfc3339_expr(dialect, "created_at"),
@@ -1199,6 +1238,7 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
                     description: row.try_get("", "description").map_err(db_err)?,
                     status: row.try_get("", "status").map_err(db_err)?,
                     default_variant_id,
+                    tax_category_id: opt_uuid(dialect, &row, "tax_category_id").map_err(|e| WorkflowError::new("internal_error", e))?,
                     category_ids: categories.remove(&id).unwrap_or_default(),
                     purchasable: variants.iter().any(VariantView::purchasable),
                     variants,
@@ -1214,7 +1254,7 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
 }
 
 async fn load_variant(tx: &Tx, ports: &Ports, id: Uuid) -> Result<VariantView, WorkflowError> {
-    let row = one(tx, "SELECT id, sku FROM variants WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL", args![id])
+    let row = one(tx, "SELECT id, sku, tax_category_id FROM variants WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL", args![id])
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "variant was not found"))?;
     let mut views = variant_views(tx, ports, &[row]).await?;
@@ -1232,7 +1272,7 @@ async fn variants_of(
         let rows = all(
             tx,
             &format!(
-                "SELECT id, product_id, sku FROM variants WHERE store_id = $1 \
+                "SELECT id, product_id, sku, tax_category_id FROM variants WHERE store_id = $1 \
                  AND product_id IN ({list}) AND deleted_at IS NULL ORDER BY position, id"
             ),
             binds,
@@ -1347,6 +1387,7 @@ async fn variant_views(
                 stock: count.on_hand,
                 available_stock: count.available,
                 option_value_ids: options.remove(&id).unwrap_or_default(),
+                tax_category_id: opt_uuid(tx.dialect(), row, "tax_category_id").map_err(|e| WorkflowError::new("internal_error", e))?,
             })
         })
         .collect()
@@ -1946,6 +1987,34 @@ impl CatalogDomainPort for Catalog {
             out.insert(*product, variants.into_values().collect());
         }
         Ok(out)
+    }
+
+    async fn tax_categories(&self, tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, Uuid>, WorkflowError> {
+        let mut out = HashMap::new();
+        for chunk in variants.chunks(500) {
+            let (list, binds) = in_list(2, chunk);
+            let rows = all(
+                tx,
+                &format!(
+                    "SELECT v.id, COALESCE(v.tax_category_id, p.tax_category_id) AS tax_category_id FROM variants v \
+                     JOIN products p ON p.store_id = v.store_id AND p.id = v.product_id \
+                     WHERE v.store_id = $1 AND v.id IN ({list}) AND COALESCE(v.tax_category_id, p.tax_category_id) IS NOT NULL"
+                ),
+                binds,
+            )
+            .await?;
+            for row in rows {
+                out.insert(uid(tx, &row, "id")?, uid(tx, &row, "tax_category_id")?);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn clear_tax_category(&self, tx: &mut Tx, category: Uuid) -> Result<(), WorkflowError> {
+        for table in ["products", "variants"] {
+            exec(tx, &format!("UPDATE {table} SET tax_category_id = NULL WHERE store_id = $1 AND tax_category_id = $2"), args![category]).await?;
+        }
+        Ok(())
     }
 
     async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {

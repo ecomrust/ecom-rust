@@ -16,18 +16,18 @@ use crate::promotions::{
 };
 use crate::sql::{Result, all, amount, args, begin_write, count, exec, get, id, one};
 
-fn owner(owner: PurchaseRef) -> (&'static str, Uuid) {
+pub(crate) fn owner(owner: PurchaseRef) -> (&'static str, Uuid) {
     match owner {
         PurchaseRef::Cart(id) => ("cart_id", id),
         PurchaseRef::Order(id) => ("order_id", id),
     }
 }
 
-fn money_err(err: MoneyError) -> WorkflowError {
+pub(crate) fn money_err(err: MoneyError) -> WorkflowError {
     WorkflowError::new("validation_error", err.to_string())
 }
 
-fn read_money(raw: &str, currency: CurrencyCode) -> Result<Money> {
+pub(crate) fn read_money(raw: &str, currency: CurrencyCode) -> Result<Money> {
     let value = parse_canonical_amount(raw).map_err(money_err)?.normalize();
     if value.is_sign_negative() && !value.is_zero() {
         return Err(money_err(MoneyError::InvalidAmount));
@@ -37,7 +37,10 @@ fn read_money(raw: &str, currency: CurrencyCode) -> Result<Money> {
         .map_err(money_err)
 }
 
-fn sum(currency: CurrencyCode, values: impl IntoIterator<Item = Money>) -> Result<Money> {
+pub(crate) fn sum(
+    currency: CurrencyCode,
+    values: impl IntoIterator<Item = Money>,
+) -> Result<Money> {
     values
         .into_iter()
         .try_fold(Money::zero(currency), Money::checked_add)

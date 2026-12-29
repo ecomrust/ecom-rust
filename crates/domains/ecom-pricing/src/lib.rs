@@ -3,12 +3,13 @@
 mod discounts;
 mod promotions;
 mod sql;
+mod tax;
 
 use std::collections::{HashMap, HashSet};
 
 use ecom_kernel::ports::dto::{
     BasePrice, PriceQuote, PriceRequest, PromotionDiscount, PromotionPurchase, PurchaseRef,
-    WorkflowError,
+    TaxDestination, TaxQuote, TaxRateInfo, TaxRequest, WorkflowError,
 };
 use ecom_kernel::ports::{Ports, PricingPort};
 use ecom_kernel::{TenantContext, Tx};
@@ -20,13 +21,33 @@ use uuid::Uuid;
 pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
+pub use tax::*;
 
 pub fn name() -> &'static str {
     "ecom-pricing"
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct Pricing;
+/// The pricing port. Only [`Pricing::new`] can quote tax.
+#[derive(Clone, Default)]
+pub struct Pricing {
+    host: Option<(ecom_kernel::Db, std::sync::Arc<ecom_kernel::Plugins>)>,
+}
+
+impl Pricing {
+    pub fn new(db: ecom_kernel::Db, plugins: std::sync::Arc<ecom_kernel::Plugins>) -> Self {
+        Self {
+            host: Some((db, plugins)),
+        }
+    }
+
+    fn host(&self) -> Result<(&ecom_kernel::Db, &ecom_kernel::Plugins)> {
+        let (db, plugins) = self
+            .host
+            .as_ref()
+            .ok_or_else(|| WorkflowError::unimplemented("PricingPort"))?;
+        Ok((db, plugins))
+    }
+}
 
 /// A money body as the admin catalog accepts it; the currency defaults to the store's.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -335,6 +356,33 @@ impl PricingPort for Pricing {
             .await?;
         }
         Ok(())
+    }
+
+    async fn tax_rates_for(
+        &self,
+        tenant: &TenantContext,
+        dest: &TaxDestination,
+        categories: &[Uuid],
+    ) -> Result<Vec<TaxRateInfo>> {
+        tax::tax_rates_for(self, tenant, dest, categories).await
+    }
+
+    async fn taxes(&self, tenant: &TenantContext, request: &TaxRequest) -> Result<Vec<TaxQuote>> {
+        tax::taxes(self, tenant, request).await
+    }
+
+    async fn store_taxes(
+        &self,
+        tx: &mut Tx,
+        owner: PurchaseRef,
+        currency: &str,
+        quotes: &[TaxQuote],
+    ) -> Result<()> {
+        tax::store_taxes(tx, owner, currency, quotes).await
+    }
+
+    async fn require_tax_category(&self, tx: &Tx, id: Uuid) -> Result<()> {
+        tax::require_tax_category(tx, id).await
     }
 
     async fn promotions(
