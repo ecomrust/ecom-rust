@@ -70,7 +70,7 @@ pub(super) async fn write_with<T: DeserializeOwned>(
 }
 
 /// Like `write_with`, treating an empty body as the default input.
-async fn write_optional<T: DeserializeOwned + Default>(
+pub(super) async fn write_optional<T: DeserializeOwned + Default>(
     state: &AppState,
     req: Request,
 ) -> Result<(Tx, T), ApiError> {

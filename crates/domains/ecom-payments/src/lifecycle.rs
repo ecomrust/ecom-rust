@@ -123,6 +123,15 @@ async fn locked(tx: &Tx, id: Uuid) -> Res<(Order, Payment)> {
     Ok((order, load(tx, id).await?))
 }
 
+/// Lock the order and require that the payment belongs to it.
+pub async fn require_on(tx: &Tx, order: Uuid, payment: Uuid) -> Res<()> {
+    lock_order(tx, order).await?;
+    if load(tx, payment).await?.order != order {
+        return Err(not_found());
+    }
+    Ok(())
+}
+
 /// Non-failed refunds of each payment on the order.
 async fn refunded(tx: &Tx, order: Uuid) -> Res<Vec<(Uuid, Decimal)>> {
     let rows = sql::all(
