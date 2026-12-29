@@ -23,6 +23,8 @@ impl WasiView for CallState {
 pub struct Runtime {
     engine: Engine,
     linker: Linker<CallState>,
+    #[cfg(test)]
+    pub compiles: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Runtime {
@@ -50,7 +52,12 @@ impl Runtime {
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        Ok(Self { engine, linker })
+        Ok(Self {
+            engine,
+            linker,
+            #[cfg(test)]
+            compiles: Default::default(),
+        })
     }
 
     pub fn engine(&self) -> &Engine {
@@ -59,6 +66,9 @@ impl Runtime {
 
     /// Compiles off the async workers, which would otherwise stall for the whole compile.
     pub async fn compile(&self, wasm: &[u8]) -> Result<InstancePre<CallState>, HostError> {
+        #[cfg(test)]
+        self.compiles
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let runtime = self.clone();
         let wasm = wasm.to_vec();
         tokio::task::spawn_blocking(move || {

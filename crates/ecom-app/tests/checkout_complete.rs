@@ -986,7 +986,7 @@ async fn await_draft(shop: &Shop, waiters: &[Complete]) {
     panic!("complete never prepared a draft order");
 }
 
-// The provider compiles synchronously, so concurrent completes need their own threads.
+// Several workers let the concurrent completes truly interleave.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_complete_of_the_same_cart_allocates_once() {
     let shop = shop("overlap@example.com", "Overlap Shop").await;

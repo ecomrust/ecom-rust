@@ -101,6 +101,14 @@ async fn bundled_payments_charge_after_new_host() {
     let body: serde_json::Value = serde_json::from_str(&raw).expect("charge json");
     assert_eq!(body["outcome"], "succeeded");
     assert_eq!(body["reference"], "offline-pay_reload");
+
+    host.reload_installed().await.expect("reload again");
+    let raw = host
+        .invoke_payment_provider("offline", "authorize", &input)
+        .await
+        .expect("authorize after a second reload");
+    let body: serde_json::Value = serde_json::from_str(&raw).expect("authorize json");
+    assert_eq!(body["outcome"], "succeeded");
 }
 
 #[tokio::test]
