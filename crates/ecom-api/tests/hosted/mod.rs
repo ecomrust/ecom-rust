@@ -35,6 +35,10 @@ pub struct Gateway {
     pub modify: Mutex<Option<Value>>,
     /// SQL run on the store while a completion is in flight.
     pub during: Mutex<Option<String>>,
+    /// SQL run on the store while a refund is in flight.
+    pub during_refund: Mutex<Option<String>>,
+    /// SQL run on the store while delivery is quoted.
+    pub during_quote: Mutex<Option<String>>,
 }
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
@@ -68,12 +72,24 @@ impl PluginHost for Gateway {
         })
     }
 
+    async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
+        self.inner.providers(contract).await
+    }
+
     async fn invoke_payment_provider(&self, provider: &str, operation: &str, input: &str) -> Result<String, PluginInvokeError> {
         assert_ne!(provider, GATEWAY, "hosted payments are not authorized directly");
         self.inner.invoke_payment_provider(provider, operation, input).await
     }
 
     async fn invoke_provider(&self, tenant: &TenantContext, call: ProviderCall) -> Result<Value, PluginInvokeError> {
+        if call.operation == "estimates" {
+            let during = self.during_quote.lock().unwrap().take();
+            if let Some(sql) = during {
+                let tx = self.db.begin(tenant).await.unwrap();
+                tx.conn().execute_raw(statement(&tx, &sql, &[tenant.store_id()])).await.expect(&sql);
+                tx.commit().await.unwrap();
+            }
+        }
         if call.provider != GATEWAY {
             return self.inner.invoke_provider(tenant, call).await;
         }
@@ -83,7 +99,11 @@ impl PluginHost for Gateway {
             .await
             .expect("no transaction is held during the provider call")
             .unwrap();
-        let during = if call.operation == "complete-session" { self.during.lock().unwrap().take() } else { None };
+        let during = match call.operation.as_str() {
+            "complete-session" => self.during.lock().unwrap().take(),
+            "refund" => self.during_refund.lock().unwrap().take(),
+            _ => None,
+        };
         if let Some(sql) = during {
             tx.conn().execute_raw(statement(&tx, &sql, &[tenant.store_id()])).await.expect(&sql);
         }
@@ -222,6 +242,15 @@ impl Shop {
     }
 
     pub async fn in_country(country: &str, currency: &'static str) -> Self {
+        Self::build(country, currency, None).await
+    }
+
+    /// A shop with the Stripe plugin installed against `mock`.
+    pub async fn with_stripe(mock: &ecom_test_support::stripe_mock::StripeMock) -> Self {
+        Self::build("US", "USD", Some(mock)).await
+    }
+
+    async fn build(country: &str, currency: &'static str, mock: Option<&ecom_test_support::stripe_mock::StripeMock>) -> Self {
         let test_db = TestDb::new().await;
         let db = Db::new(test_db.db().clone());
         let keys = AuthKeys::generate().expect("keys");
@@ -241,7 +270,10 @@ impl Shop {
         .await
         .expect("setup");
         let gateway = Arc::new(Gateway {
-            inner: ecom_test_support::fixture_plugins(&db).await,
+            inner: match mock {
+                Some(mock) => ecom_test_support::stripe_plugins(&db, mock).await,
+                None => ecom_test_support::fixture_plugins(&db).await,
+            },
             db: db.clone(),
             services: Mutex::default(),
             calls: Mutex::default(),
@@ -251,6 +283,8 @@ impl Shop {
             expires_at: Mutex::default(),
             modify: Mutex::default(),
             during: Mutex::default(),
+            during_refund: Mutex::default(),
+            during_quote: Mutex::default(),
         });
         let files = std::env::temp_dir().join(format!("ecom-hosted-{}", setup.store_id));
         let plugins = Arc::new(Plugins::new(gateway.clone()));
@@ -312,13 +346,15 @@ impl Shop {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    pub async fn admin(&self, method: &str, path: &str, body: Value) -> Value {
+    pub async fn staff_call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
         let bearer = format!("Bearer {}", self.staff);
         let store = self.store_id.to_string();
         let bytes = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
-        let (status, out) = self
-            .raw(method, &format!("/admin{path}"), &[("authorization", &bearer), ("x-ecom-store-id", &store)], bytes)
-            .await;
+        self.raw(method, &format!("/admin{path}"), &[("authorization", &bearer), ("x-ecom-store-id", &store)], bytes).await
+    }
+
+    pub async fn admin(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, out) = self.staff_call(method, path, body).await;
         assert!(status < 300, "{method} {path}: {status} {out}");
         out
     }

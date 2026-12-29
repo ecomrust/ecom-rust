@@ -654,7 +654,7 @@ impl Payments {
                     &tx,
                     "UPDATE payment_captures SET provider_reference = $3, updated_at = now() \
                      WHERE store_id = $1 AND id = $2 AND status = 'requested'",
-                    args![id, reference],
+                    args![id, result.pending_reference()],
                 )
                 .await?;
             }
@@ -768,7 +768,7 @@ impl Payments {
                 id,
                 status,
                 unknown,
-                result.operation_reference.clone().or(result.reference.clone()),
+                result.pending_reference(),
                 &result.failure_message,
             ],
         )
@@ -972,6 +972,14 @@ pub(crate) async fn modify_by_event(tx: &mut Tx, ports: &Ports, method: Uuid, ev
             let changed = settle_refund(tx, refund, status, &reference).await?;
             if changed && !succeeded {
                 flag_all(tx, "p.id = $2", args![id], "", "unapplied_refund_failed").await?;
+            } else if changed {
+                sql::exec(
+                    tx,
+                    "UPDATE payments SET voided_at = COALESCE(voided_at, now()), needs_review = FALSE, updated_at = now() \
+                     WHERE store_id = $1 AND id = $2",
+                    args![id],
+                )
+                .await?;
             }
             return Ok(true);
         }

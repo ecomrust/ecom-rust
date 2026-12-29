@@ -171,6 +171,15 @@ impl PluginHost for Host {
         })
     }
 
+    async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
+        let Some(contract) = runtime::contract_name(contract) else { return Vec::new() };
+        // Pick up plugins installed by another process.
+        if self.inner.reload_installed().await.is_err() {
+            return Vec::new();
+        }
+        self.inner.providers(contract)
+    }
+
     fn attach_core_services(&self, services: Arc<dyn CoreServices>) {
         self.inner.runtime.services.set_core(services);
     }

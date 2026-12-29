@@ -308,6 +308,7 @@ pub async fn open(
     provider: Option<&(String, ProviderInfo)>,
 ) -> Res<Opened> {
     ports.cart.lock_for_edit(tx, cart).await?;
+    crate::methods::hold(tx, method).await?;
     let row = sql::one(
         tx,
         "SELECT c.total, c.currency, c.customer_id, m.provider, m.capture_method FROM carts c \
@@ -669,6 +670,44 @@ pub async fn expire_sessions(db: &Db, ctx: &TenantContext) -> Res<u64> {
     Ok(expired)
 }
 
+/// Take a session payment off its purchase and queue its return.
+async fn unapply(tx: &mut Tx, payment: Uuid, session: Uuid) -> Res<()> {
+    sql::exec(
+        tx,
+        "UPDATE payments SET previous_status = status, status = 'void', unapplied_at = now(), updated_at = now() \
+         WHERE store_id = $1 AND id = $2",
+        args![payment],
+    )
+    .await?;
+    sql::exec(
+        tx,
+        "UPDATE payment_sessions SET status = 'canceled', updated_at = now() WHERE store_id = $1 AND id = $2",
+        args![session],
+    )
+    .await?;
+    tx.enqueue(RETURN_UNAPPLIED, &json!({ "payment_id": payment }).to_string()).await.map_err(internal)?;
+    Ok(())
+}
+
+/// Unapply a draft's session payment when it is the only money the draft holds.
+pub(crate) async fn unapply_draft(tx: &mut Tx, order: Uuid) -> Res<bool> {
+    let rows = sql::all(
+        tx,
+        "SELECT id, payment_session_id, status FROM payments WHERE store_id = $1 AND order_id = $2 \
+         AND status IN ('processing', 'pending', 'completed') ORDER BY id FOR UPDATE",
+        args![order],
+    )
+    .await?;
+    let [row] = rows.as_slice() else { return Ok(false) };
+    let Some(session) = sql::opt_id(tx, row, "payment_session_id")? else { return Ok(false) };
+    if sql::get::<String>(row, "status")? == "processing" {
+        return Ok(false);
+    }
+    let payment = sql::id(tx, row, "id")?;
+    unapply(tx, payment, session).await?;
+    Ok(true)
+}
+
 impl Payments {
     /// The provider of an offered method and what its manifest declares.
     pub async fn provider(&self, ctx: &TenantContext, method: Uuid) -> Res<Option<(String, ProviderInfo)>> {
@@ -890,20 +929,7 @@ impl Payments {
             return Ok(false);
         }
         let session = sql::id(&tx, &row, "payment_session_id")?;
-        sql::exec(
-            &tx,
-            "UPDATE payments SET previous_status = status, status = 'void', unapplied_at = now(), updated_at = now() \
-             WHERE store_id = $1 AND id = $2",
-            args![held],
-        )
-        .await?;
-        sql::exec(
-            &tx,
-            "UPDATE payment_sessions SET status = 'canceled', updated_at = now() WHERE store_id = $1 AND id = $2",
-            args![session],
-        )
-        .await?;
-        tx.enqueue(RETURN_UNAPPLIED, &json!({ "payment_id": held }).to_string()).await.map_err(internal)?;
+        unapply(&mut tx, held, session).await?;
         tx.commit().await.map_err(internal)?;
         Ok(true)
     }
@@ -929,7 +955,15 @@ impl Payments {
 
     /// Give back money a session took that could not pay its cart. Safe to repeat.
     pub async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Res<()> {
-        let tx = self.db.begin_read(ctx).await.map_err(internal)?;
+        let tx = self.db.begin(ctx).await.map_err(internal)?;
+        let owner = sql::one(&tx, "SELECT cart_id FROM payments WHERE store_id = $1 AND id = $2", args![payment]).await?;
+        let cart = match owner {
+            Some(row) => sql::opt_id(&tx, &row, "cart_id")?,
+            None => None,
+        };
+        if let Some(cart) = cart {
+            lock_owner(&tx, cart).await?;
+        }
         let Some(row) = sql::one(
             &tx,
             "SELECT p.payment_method_id, p.amount, p.currency, p.previous_status, p.provider_reference, \
@@ -962,6 +996,16 @@ impl Payments {
                 "provider_data": sql::json(&row, "provider_data")?.to_string(),
             }),
         };
+        if captured {
+            // Recorded before the call, so a refund event that arrives first finds it.
+            sql::exec(
+                &tx,
+                "INSERT INTO refunds (id, store_id, payment_id, amount, currency, status, submitted_at, attempts, created_at, updated_at) \
+                 VALUES ($2, $1, $2, $3, $4, 'requested', now(), 1, now(), now()) ON CONFLICT DO NOTHING",
+                args![payment, amount, amount.currency.as_str()],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(internal)?;
 
         let result = match self.plugins.invoke_provider(ctx, call).await {
@@ -971,6 +1015,17 @@ impl Payments {
             Err(e) => return Err(provider_err(&e)),
         };
         let mut tx = self.db.begin(ctx).await.map_err(internal)?;
+        if let Some(cart) = cart {
+            lock_owner(&tx, cart).await?;
+        }
+        if captured {
+            let refund = sql::one(&tx, "SELECT status FROM refunds WHERE store_id = $1 AND id = $2", args![payment]).await?;
+            let recorded = refund.map(|row| sql::get::<String>(&row, "status")).transpose()?;
+            // An event already settled this refund while the provider answered.
+            if recorded.as_deref().is_some_and(|status| status != "requested") {
+                return tx.commit().await.map_err(internal);
+            }
+        }
         if matches!(result.outcome, Outcome::Succeeded | Outcome::Requested) {
             let done = sql::exec(
                 &tx,
@@ -982,9 +1037,9 @@ impl Payments {
                 let status = if result.outcome == Outcome::Succeeded { "completed" } else { "requested" };
                 sql::exec(
                     &tx,
-                    "INSERT INTO refunds (id, store_id, payment_id, amount, currency, status, provider_reference, \
-                     submitted_at, attempts, created_at, updated_at) VALUES ($2, $1, $2, $3, $4, $5, $6, now(), 1, now(), now())",
-                    args![payment, amount, amount.currency.as_str(), status, result.operation_reference.clone().or(result.reference.clone())],
+                    "UPDATE refunds SET status = $3, outcome_unknown = FALSE, provider_reference = $4, updated_at = now() \
+                     WHERE store_id = $1 AND id = $2 AND status = 'requested'",
+                    args![payment, status, result.operation_reference.clone().or(result.reference.clone())],
                 )
                 .await?;
             }
@@ -996,6 +1051,19 @@ impl Payments {
                 args![payment, &result.failure_kind, &result.failure_code, &result.failure_message],
             )
             .await?;
+            if captured {
+                let (status, unknown) = match result.outcome {
+                    Outcome::Unknown => ("requested", true),
+                    _ => ("failed", false),
+                };
+                sql::exec(
+                    &tx,
+                    "UPDATE refunds SET status = $3, outcome_unknown = $4, failure_message = $5, updated_at = now() \
+                     WHERE store_id = $1 AND id = $2 AND status = 'requested' AND provider_reference IS NULL",
+                    args![payment, status, unknown, &result.failure_message],
+                )
+                .await?;
+            }
             if flagged == 1 {
                 lifecycle::report_review(&mut tx, payment, "unapplied_payment").await?;
             }

@@ -151,7 +151,7 @@ interface payment-provider {
   complete-setup-session: func(ctx: call-context, binding: binding, setup: setup-session, client-data: json) -> result<payment-source, plugin-error>;
   remove-source: func(ctx: call-context, binding: binding, source: payment-source) -> result<_, plugin-error>;
 
-  enum session-action { captured, authorized, failed, canceled, refused }
+  enum session-action { captured, authorized, failed, canceled, refused, processing }
   enum modification-action { capture-succeeded, capture-failed, void-succeeded, void-failed, refund-succeeded, refund-failed }
   record session-event { action: session-action, session-external-id: string, settlement: settlement }
   record modification-event { action: modification-action, reference: string, payment-reference: option<string>, provider-data: json }

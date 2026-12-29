@@ -1207,10 +1207,12 @@ async fn evaluate(
     let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
     // A zero total needs no payment; completion reports it as not_required.
     if amount > Decimal::ZERO {
-        if !has_checkout_payment(tx, cart_id).await? {
+        let (chosen, held) = checkout_payment(tx, cart_id).await?;
+        if !chosen {
             out.push(req("payment", "payment_required"));
         }
-        if !has_payment_method(tx).await? {
+        // Money already taken pays the cart even after its methods were turned off.
+        if !held && !has_payment_method(tx).await? {
             out.push(req("payment", "payment_method_unavailable"));
         }
     }
@@ -1252,47 +1254,29 @@ fn completed_steps(current: &str) -> Vec<String> {
         .collect()
 }
 
-async fn has_checkout_payment(tx: &Tx, cart_id: Uuid) -> Result<bool, WorkflowError> {
+/// Whether the cart has a usable payment and whether one already holds money.
+async fn checkout_payment(tx: &Tx, cart_id: Uuid) -> Result<(bool, bool), WorkflowError> {
     // Prepare moves the payment onto the draft, so cart_id is null and order_id is set.
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT p.id FROM payments p \
-             WHERE p.store_id = $1::uuid AND p.status IN ('checkout', 'failed', 'pending', 'processing', 'completed') \
-             AND (p.cart_id = $2::uuid OR p.order_id IN ( \
-               SELECT o.id FROM orders o WHERE o.store_id = $1::uuid AND o.cart_id = $2::uuid \
-             )) LIMIT 1"
-        }
-        Dialect::Sqlite => {
-            "SELECT p.id FROM payments p \
-             WHERE p.store_id = ? AND p.status IN ('checkout', 'failed', 'pending', 'processing', 'completed') \
-             AND (p.cart_id = ? OR p.order_id IN ( \
-               SELECT o.id FROM orders o WHERE o.store_id = ? AND o.cart_id = ? \
-             )) LIMIT 1"
-        }
-    };
-    let values = if tx.dialect() == Dialect::Postgres {
-        vec![
-            uuid_val(tx.dialect(), tx.store_id()),
-            uuid_val(tx.dialect(), cart_id),
-        ]
-    } else {
-        vec![
-            uuid_val(tx.dialect(), tx.store_id()),
-            uuid_val(tx.dialect(), cart_id),
-            uuid_val(tx.dialect(), tx.store_id()),
-            uuid_val(tx.dialect(), cart_id),
-        ]
-    };
-    let row = tx
+    // A payment not yet taken needs its method to still be offered.
+    let rows = tx
         .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            values,
+        .query_all_raw(sql::query(
+            tx,
+            "SELECT p.status FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
+             WHERE p.store_id = $1 AND (p.status IN ('pending', 'processing', 'completed') \
+               OR (p.status IN ('checkout', 'failed') AND m.active AND m.storefront_visible AND m.deleted_at IS NULL)) \
+             AND (p.cart_id = $2 OR p.order_id IN ( \
+               SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2))",
+            vec![cart_id.into()],
         ))
         .await
         .map_err(db_err)?;
-    Ok(row.is_some())
+    let mut held = false;
+    for row in &rows {
+        let status: String = row.try_get("", "status").map_err(db_err)?;
+        held |= matches!(status.as_str(), "pending" | "completed");
+    }
+    Ok((!rows.is_empty(), held))
 }
 
 async fn has_payment_method(tx: &Tx) -> Result<bool, WorkflowError> {
@@ -1835,7 +1819,13 @@ async fn finish_order(
         return Ok(placed);
     }
     let items = stock_items(&tx, order_id).await?;
-    ports.inventory.allocate(&mut tx, order_id, &items).await?;
+    if let Err(err) = ports.inventory.allocate(&mut tx, order_id, &items).await {
+        let _ = tx.rollback().await;
+        if err.code == "insufficient_stock" {
+            release_unfillable_draft(db, ports, ctx, cart_id, order_id).await?;
+        }
+        return Err(err);
+    }
     ports.fulfillment.finalize(&mut tx, order_id).await?;
     ports.order.complete(&mut tx, order_id).await?;
     ports.order.refresh_status(&mut tx, ports, order_id).await?;
@@ -1845,6 +1835,37 @@ async fn finish_order(
         .await
         .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     Ok(placed)
+}
+
+/// Discard a draft that ran out of stock and return the session payment that paid for it.
+async fn release_unfillable_draft(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    order_id: Uuid,
+) -> Result<(), WorkflowError> {
+    let mut tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    lock_cart(&mut tx, cart_id).await?;
+    match lock_order(&mut tx, order_id).await {
+        Err(err) if err.code == "not_found" => return Ok(()),
+        locked => locked?,
+    }
+    match order_status(&tx, order_id).await {
+        Ok(status) if status == "draft" => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.code == "not_found" => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    if ports.payment.unapply_session_payment(&mut tx, order_id).await? {
+        rollback_draft(&mut tx, &*ports.fulfillment, cart_id, order_id).await?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))
 }
 
 async fn replay_complete(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<Replay, WorkflowError> {

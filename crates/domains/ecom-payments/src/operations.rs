@@ -74,6 +74,16 @@ impl ProviderResult {
         }
     }
 
+    /// The reference of a capture or refund. An unknown outcome without its own reference keeps
+    /// none, so the webhook that later names it can still find the operation.
+    pub fn pending_reference(&self) -> Option<String> {
+        match (&self.operation_reference, self.outcome) {
+            (Some(own), _) => Some(own.clone()),
+            (None, Outcome::Unknown) => None,
+            (None, _) => self.reference.clone(),
+        }
+    }
+
     pub fn unknown() -> Self {
         Self::parse(&json!({ "outcome": "unknown" }))
     }
