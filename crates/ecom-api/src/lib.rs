@@ -332,6 +332,31 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::orders_cancel,
         )
         .get(
+            "/orders/{id}/fulfillments",
+            Access::Permission(PermissionKey::from_static("read_fulfillments")),
+            surfaces::admin::fulfillments::fulfillments_index,
+        )
+        .post(
+            "/orders/{id}/fulfillments/{fulfillment_id}/fulfill",
+            Access::Permission(PermissionKey::from_static("write_fulfillments")),
+            surfaces::admin::fulfillments::fulfillments_fulfill,
+        )
+        .patch(
+            "/orders/{id}/fulfillments/{fulfillment_id}",
+            Access::Permission(PermissionKey::from_static("write_fulfillments")),
+            surfaces::admin::fulfillments::fulfillments_update,
+        )
+        .post(
+            "/orders/{id}/fulfillments/{fulfillment_id}/mark_delivered",
+            Access::Permission(PermissionKey::from_static("write_fulfillments")),
+            surfaces::admin::fulfillments::fulfillments_mark_delivered,
+        )
+        .post(
+            "/orders/{id}/fulfillments/{fulfillment_id}/cancel",
+            Access::Permission(PermissionKey::from_static("write_fulfillments")),
+            surfaces::admin::fulfillments::fulfillments_cancel,
+        )
+        .get(
             "/media/{id}",
             Access::Permission(PermissionKey::from_static("read_media")),
             surfaces::admin::media_show,

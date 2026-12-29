@@ -72,7 +72,7 @@ pub async fn refresh_delivery(
         }
         // An abandoned draft was priced with the old quote.
         if let Some(draft) = ports.order.for_cart(&tx, cart_id).await? {
-            crate::rollback_draft(&mut tx, cart_id, draft.order_id).await?;
+            crate::rollback_draft(&mut tx, &*ports.fulfillment, cart_id, draft.order_id).await?;
             if ports.order.for_cart(&tx, cart_id).await?.is_some() {
                 tx.rollback().await.map_err(internal)?;
                 return Ok(());
@@ -179,7 +179,7 @@ pub async fn select_delivery_rate(
     fulfillment_id: Uuid,
     rate_id: Uuid,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, cart_id).await?;
     let rate = ports
         .fulfillment
         .select_rate(tx, cart_id, fulfillment_id, rate_id)
@@ -194,10 +194,27 @@ pub(crate) async fn cart_fulfillments(
     cart_id: Uuid,
     order_id: Option<Uuid>,
 ) -> Result<Vec<FulfillmentView>, WorkflowError> {
-    ports
+    let found = ports
         .fulfillment
         .fulfillments(tx, order_id.unwrap_or(cart_id))
-        .await
+        .await?;
+    if found.is_empty() && order_id.is_none() {
+        // A draft order holds the cart's fulfillment while checkout runs.
+        let draft = tx
+            .conn()
+            .query_one_raw(query(
+                tx,
+                "SELECT id FROM orders WHERE store_id = $1 AND cart_id = $2",
+                vec![cart_id.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        if let Some(row) = draft {
+            let id = crate::sql::parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?;
+            return ports.fulfillment.fulfillments(tx, id).await;
+        }
+    }
+    Ok(found)
 }
 
 /// Replaces the delivery requirement of an addressed cart with the fulfillment port's answer.

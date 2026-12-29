@@ -24,3 +24,5 @@ uuid = { workspace = true }
 [dev-dependencies]
 ecom-test-support = { path = "../../ecom-test-support", features = ["plugin-host"] }
 tokio = { workspace = true }
+ecom-inventory = { path = "../ecom-inventory" }
+ecom-orders = { path = "../ecom-orders" }
