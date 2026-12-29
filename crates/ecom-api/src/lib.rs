@@ -397,6 +397,66 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::payments::payment_methods_destroy,
         )
         .get(
+            "/webhook_endpoints",
+            Access::Permission(PermissionKey::from_static("read_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_index,
+        )
+        .post(
+            "/webhook_endpoints",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_create,
+        )
+        .get(
+            "/webhook_endpoints/{id}",
+            Access::Permission(PermissionKey::from_static("read_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_show,
+        )
+        .patch(
+            "/webhook_endpoints/{id}",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_update,
+        )
+        .delete(
+            "/webhook_endpoints/{id}",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_destroy,
+        )
+        .post(
+            "/webhook_endpoints/{id}/enable",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_enable,
+        )
+        .post(
+            "/webhook_endpoints/{id}/disable",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_disable,
+        )
+        .post(
+            "/webhook_endpoints/{id}/rotate_secret",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_rotate_secret,
+        )
+        .post(
+            "/webhook_endpoints/{id}/send_test",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_endpoints_send_test,
+        )
+        .get(
+            "/webhook_endpoints/{id}/deliveries",
+            Access::Permission(PermissionKey::from_static("read_webhooks")),
+            surfaces::admin::webhooks::webhook_deliveries_index,
+        )
+        .get(
+            "/webhook_endpoints/{id}/deliveries/{delivery_id}",
+            Access::Permission(PermissionKey::from_static("read_webhooks")),
+            surfaces::admin::webhooks::webhook_deliveries_show,
+        )
+        .post(
+            "/webhook_endpoints/{id}/deliveries/{delivery_id}/redeliver",
+            Access::Permission(PermissionKey::from_static("write_webhooks")),
+            surfaces::admin::webhooks::webhook_deliveries_redeliver,
+        )
+        .get(
             "/payment_providers",
             Access::Permission(PermissionKey::from_static("read_settings")),
             surfaces::admin::payments::payment_providers_index,

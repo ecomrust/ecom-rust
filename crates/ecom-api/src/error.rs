@@ -145,6 +145,19 @@ impl ApiError {
                 "The record is being changed",
             ),
             "access_denied" => Self::access_denied(),
+            code @ ("invalid_webhook_url" | "blocked_address") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "Enter a public HTTPS address")
+                    .with_field("url", err.message)
+            }
+            "invalid_subscription" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_subscription",
+                "One of the events is not valid",
+            )
+            .with_field("subscriptions", "contains an invalid event"),
+            "url_taken" => Self::new(StatusCode::CONFLICT, "url_taken", "Another webhook uses this URL")
+                .with_field("url", "is already used"),
+            "endpoint_disabled" => Self::new(StatusCode::CONFLICT, "endpoint_disabled", "Turn this webhook on first"),
             "authentication_required" => Self::authentication_required(),
             "rate_limit_exceeded" => Self::rate_limit_exceeded(),
             "provider_refused" => Self::new(
