@@ -48,8 +48,16 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::category_show,
         )
-        .post("/auth/register", Access::Storefront, surfaces::store::auth_register)
-        .post("/auth/login", Access::Storefront, surfaces::store::auth_login)
+        .post("/auth/register", Access::Storefront, surfaces::store::auth::auth_register)
+        .post("/auth/login", Access::Storefront, surfaces::store::auth::auth_login)
+        .post("/auth/refresh", Access::Storefront, surfaces::store::auth::auth_refresh)
+        .post("/auth/logout", Access::Storefront, surfaces::store::auth::auth_logout)
+        .post("/auth/password_resets", Access::Storefront, surfaces::store::auth::auth_password_reset)
+        .post(
+            "/auth/password_resets/complete",
+            Access::Storefront,
+            surfaces::store::auth::auth_password_reset_complete,
+        )
         .get(
             "/delivery_methods",
             Access::Storefront,

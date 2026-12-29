@@ -62,9 +62,7 @@ impl AuthKeys {
     }
 
     pub fn digest(&self, token: &str) -> Vec<u8> {
-        let mut mac = HmacSha256::new_from_slice(&self.pepper).expect("hmac key");
-        mac.update(token.as_bytes());
-        mac.finalize().into_bytes().to_vec()
+        digest_with(&self.pepper, token)
     }
 
     pub fn random_token(prefix: &str) -> String {
@@ -115,6 +113,12 @@ impl AuthKeys {
             .map(|data| data.claims)
             .map_err(|e| e.to_string())
     }
+}
+
+pub(crate) fn digest_with(pepper: &[u8], token: &str) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(pepper).expect("hmac key");
+    mac.update(token.as_bytes());
+    mac.finalize().into_bytes().to_vec()
 }
 
 fn ed25519_pkcs8(seed: &[u8; 32]) -> Vec<u8> {

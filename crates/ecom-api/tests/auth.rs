@@ -313,12 +313,13 @@ async fn store_post(app: &axum::Router, path: &str, ip: [u8; 4], headers: &[(&st
 async fn repeated_email_key_keeps_the_account_limit() {
     let fixture = seeded().await;
     let key = publishable(&fixture, false).await;
+    let app = build_router(AppState::commerce(fixture.db.clone(), fixture.keys.clone(), std::env::temp_dir()));
     let body = r#"{"email":"decoy@example.com","email":"victim@example.com","password":"wrong-password"}"#;
     for n in 0..5 {
-        let (status, out) = store_post(&fixture.app, "/auth/login", [192, 0, 2, n], &[("x-ecom-api-key", &key)], body).await;
+        let (status, out) = store_post(&app, "/auth/login", [192, 0, 2, n], &[("x-ecom-api-key", &key)], body).await;
         assert_eq!(status, 401, "{out}");
     }
-    let (status, out) = store_post(&fixture.app, "/auth/login", [192, 0, 2, 9], &[("x-ecom-api-key", &key)], body).await;
+    let (status, out) = store_post(&app, "/auth/login", [192, 0, 2, 9], &[("x-ecom-api-key", &key)], body).await;
     assert_eq!(status, 429, "{out}");
 }
 

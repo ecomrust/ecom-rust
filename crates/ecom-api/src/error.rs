@@ -438,7 +438,7 @@ impl ApiError {
             "invalid_credentials" => Self::invalid_credentials(),
             "invalid_token" => Self::invalid_token(),
             "validation_error" => {
-                let field = ["email", "password", "first_name", "last_name", "store_name", "country_code"]
+                let field = ["email", "password", "first_name", "last_name", "phone", "store_name", "country_code"]
                     .into_iter()
                     .find(|field| err.message.contains(field));
                 match field {
@@ -452,6 +452,11 @@ impl ApiError {
                 "Setup is unavailable",
             ),
             "invalid_refresh_token" => Self::invalid_refresh_token(),
+            "invalid_reset_token" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_reset_token",
+                "Reset token is invalid or expired",
+            ),
             "refresh_in_progress" => Self::new(
                 StatusCode::CONFLICT,
                 "refresh_in_progress",

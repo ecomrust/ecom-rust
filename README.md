@@ -146,4 +146,6 @@ allowed_internal_hosts = []
 
 `mail.from` is the sender for stores that have none of their own, and production requires it whenever `mail.smtp` is set. `tls` is `starttls` or `tls`; development also accepts `none`. Without `mail.smtp`, development writes each email as an `.eml` file under `mail.sink_dir`, and production retries each delivery up to eight times, after which it stays failed.
 
+Customer password reset emails link to the store's `storefront_url` setting. Without it, or an allowed origin, no reset email is sent.
+
 Outbound webhooks are signed with HMAC-SHA256 and go only to public HTTPS addresses. `webhooks.timeout` limits one delivery and may be up to `120s`. In development, `webhooks.allowed_internal_hosts` lists hosts that may be internal and use plain HTTP. Set `webhooks.enabled = false` to stop sending webhooks.

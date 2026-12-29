@@ -284,6 +284,21 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_identity::customer::SEND_PASSWORD_RESET, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let email = ctx.payload["email"]
+                .as_str()
+                .ok_or_else(|| ecom_jobs::JobError::fatal("job payload has no email"))?;
+            ecom_identity::customer::send_reset(&ctx.db, &ports, ctx.tenant()?, ctx.id, email)
+                .await
+                .map_err(|err| match err.code {
+                    "storefront_url_missing" => ecom_jobs::JobError::fatal(err.message),
+                    _ => ecom_jobs::JobError::retry(err.message),
+                })
+        }
+    });
     jobs.handle(retry::PRUNE_LOGS, |ctx| async move {
         retry::prune_logs(&ctx.db, ctx.tenant()?)
             .await

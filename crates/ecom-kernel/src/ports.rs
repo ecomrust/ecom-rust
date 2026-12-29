@@ -256,9 +256,12 @@ pub mod dto {
         pub email: String,
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, Default)]
     pub struct NewCustomer {
         pub email: String,
+        pub first_name: Option<String>,
+        pub last_name: Option<String>,
+        pub phone: Option<String>,
     }
 
     #[derive(Clone, Debug)]
@@ -1154,6 +1157,11 @@ pub trait CustomerPort: Send + Sync {
         email: &str,
     ) -> Result<Option<CustomerInfo>, WorkflowError>;
     async fn register(&self, tx: &mut Tx, input: NewCustomer) -> Result<Uuid, WorkflowError>;
+    /// Lock an active customer's row. Every change to a customer's credentials takes this first.
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<CustomerInfo, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("CustomerPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1257,6 +1265,11 @@ pub trait EmailPort: Send + Sync {
         let _ = (tenant, delivery, schedule);
         Err(missing("EmailPort"))
     }
+    /// Whether the email of `dedupe_key` is finished. Fails with `email_in_progress` while it is being sent.
+    async fn settled(&self, tx: &Tx, dedupe_key: &str) -> Result<bool, WorkflowError> {
+        let _ = (tx, dedupe_key);
+        Ok(false)
+    }
     /// The sender used when a store has none.
     fn use_sender(&self, from: &str) {
         let _ = from;
@@ -1282,6 +1295,8 @@ pub struct Ports {
     pub provider_binding: Arc<dyn ProviderBindingPort>,
     pub email: Arc<dyn EmailPort>,
     pub webhooks: Arc<crate::network::WebhookRuntime>,
+    /// The pepper that digests tokens minted by jobs.
+    pub token_pepper: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
 }
 
 impl Ports {
@@ -1305,6 +1320,7 @@ impl Ports {
             provider_binding: Arc::new(Unimplemented),
             email: Arc::new(Unimplemented),
             webhooks: Arc::default(),
+            token_pepper: Arc::default(),
         }
     }
 }

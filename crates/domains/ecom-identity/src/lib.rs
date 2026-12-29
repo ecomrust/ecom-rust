@@ -16,3 +16,4 @@ pub use setup::{
     IdentityError, SetupInput, SetupResult, consume_setup, issue_setup_token, setup_required,
 };
 pub use tokens::{AccessClaims, AuthKeys};
+mod tenant_sql;

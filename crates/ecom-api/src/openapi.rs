@@ -35,8 +35,12 @@ use utoipa_axum::routes;
         crate::surfaces::store::cart_complete,
         crate::surfaces::store::order_show,
         crate::surfaces::store::order_cancel,
-        crate::surfaces::store::auth_register,
-        crate::surfaces::store::auth_login
+        crate::surfaces::store::auth::auth_register,
+        crate::surfaces::store::auth::auth_login,
+        crate::surfaces::store::auth::auth_refresh,
+        crate::surfaces::store::auth::auth_logout,
+        crate::surfaces::store::auth::auth_password_reset,
+        crate::surfaces::store::auth::auth_password_reset_complete
     )
 )]
 struct StoreApiDoc;

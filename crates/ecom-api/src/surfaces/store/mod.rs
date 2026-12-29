@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod sessions;
 
 use crate::error::ApiError;
@@ -779,71 +780,6 @@ pub async fn cart_associate(
         .await
         .map_err(ApiError::from_workflow)?;
     edited_cart(&state, &ctx, tx, cart, false).await
-}
-
-#[utoipa::path(post, path = "/api/v1/store/auth/register", responses((status = 201, description = "Customer registered")), tag = "store")]
-pub async fn auth_register(
-    State(state): State<crate::state::AppState>,
-    req: axum::extract::Request,
-) -> Result<impl IntoResponse, ApiError> {
-    let (auth, _, _) = cart_context(&req)?;
-    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
-    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
-        .await
-        .map_err(|_| ApiError::validation())?;
-    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
-    let email = body["email"].as_str().ok_or_else(ApiError::validation)?;
-    let password = body["password"].as_str().ok_or_else(ApiError::validation)?;
-    let login = ecom_identity::customer_register(&state.db, &state.keys, store_id, email, password)
-        .await
-        .map_err(|err| {
-            if err.code == "validation_error" {
-                ApiError::validation()
-            } else {
-                ApiError::internal()
-            }
-        })?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "access_token": login.access_token,
-            "customer_id": login.customer_id,
-        })),
-    ))
-}
-
-#[utoipa::path(post, path = "/api/v1/store/auth/login", responses((status = 200, description = "Customer signed in")), tag = "store")]
-pub async fn auth_login(
-    State(state): State<crate::state::AppState>,
-    req: axum::extract::Request,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let (auth, _, _) = cart_context(&req)?;
-    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
-    let limit = req
-        .extensions()
-        .get::<crate::middleware::EmailLimit>()
-        .cloned()
-        .ok_or_else(ApiError::internal)?;
-    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
-        .await
-        .map_err(|_| ApiError::validation())?;
-    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
-    let email = body["email"].as_str().ok_or_else(ApiError::validation)?;
-    let password = body["password"].as_str().ok_or_else(ApiError::validation)?;
-    limit.charge(email)?;
-    let login = ecom_identity::customer_login(&state.db, &state.keys, store_id, email, password)
-        .await
-        .map_err(|err| {
-            if err.code == "invalid_credentials" {
-                ApiError::invalid_credentials()
-            } else {
-                ApiError::internal()
-            }
-        })?;
-    Ok(Json(serde_json::json!({
-        "access_token": login.access_token,
-        "customer_id": login.customer_id,
-    })))
 }
 
 /// Recomputes an authorized cart's totals and brings its delivery quote up to date.
