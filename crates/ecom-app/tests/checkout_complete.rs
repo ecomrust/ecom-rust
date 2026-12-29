@@ -120,12 +120,7 @@ async fn build_shop(
         let _ = slot.set(provider.clone());
         Arc::new(ecom_kernel::Plugins::new(provider))
     } else {
-        let host = ecom_plugin_host::Host::new(db.pool().clone()).expect("plugin host");
-        host.install("bundled:ecom.payments")
-            .await
-            .expect("install payments");
-        host.reload_installed().await.expect("reload payments");
-        Arc::new(host.plugins())
+        ecom_test_support::fixture_plugins(&db).await
     };
     let mut ports = ecom_api::commerce_ports(db.clone(), plugins.clone());
     ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files));

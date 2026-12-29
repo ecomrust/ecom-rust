@@ -28,3 +28,13 @@ world payment {
   include plugin-base;
   export payment-provider;
 }
+
+world delivery-rate {
+  include plugin-base;
+  export delivery-rate-provider;
+}
+
+world email-delivery {
+  include plugin-base;
+  export email-delivery-provider;
+}

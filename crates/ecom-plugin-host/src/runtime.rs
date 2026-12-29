@@ -1,13 +1,21 @@
+use crate::convert::{argument, plugin_error, to_json, to_val};
 use crate::error::HostError;
+use crate::imports::{Call, bindings, call_context, now_ms};
+use crate::manifest::Manifest;
+use crate::outbound::HostConfig;
+use ecom_kernel::{CoreServices, ProviderCall, TenantContext};
+use serde_json::{Value, json};
+use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
-use wasmtime::component::{Component, InstancePre, Linker, Val};
+use std::time::{Duration, Instant};
+use wasmtime::component::{Component, HasSelf, InstancePre, Linker, Val};
 use wasmtime::{Config, Engine, PoolingAllocationConfig, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
 
 pub struct CallState {
     wasi: WasiCtx,
     table: ResourceTable,
+    pub(crate) call: Option<Call>,
 }
 
 impl WasiView for CallState {
@@ -19,10 +27,70 @@ impl WasiView for CallState {
     }
 }
 
+/// Settings and core services shared by every call of one runtime.
+#[derive(Clone, Default)]
+pub(crate) struct Services {
+    inner: Arc<RwLock<(Arc<HostConfig>, Option<Arc<dyn CoreServices>>)>>,
+}
+
+impl Services {
+    pub fn config(&self) -> Arc<HostConfig> {
+        self.inner.read().expect("host services").0.clone()
+    }
+
+    pub fn core(&self) -> Option<Arc<dyn CoreServices>> {
+        self.inner.read().expect("host services").1.clone()
+    }
+
+    pub fn set_config(&self, config: HostConfig) {
+        self.inner.write().expect("host services").0 = Arc::new(config);
+    }
+
+    pub fn set_core(&self, core: Arc<dyn CoreServices>) {
+        self.inner.write().expect("host services").1 = Some(core);
+    }
+}
+
+/// The WIT interface prefix of a provider contract.
+pub(crate) fn contract_name(contract: &str) -> Option<&'static str> {
+    match contract.replace('_', "-").as_str() {
+        "payment" => Some("payment"),
+        "tax" => Some("tax"),
+        "delivery-rate" => Some("delivery-rate"),
+        "email-delivery" => Some("email-delivery"),
+        _ => None,
+    }
+}
+
+fn budget(contract: &str) -> Duration {
+    Duration::from_secs(if contract == "payment" { 10 } else { 2 })
+}
+
+fn moves_money(contract: &str, operation: &str) -> bool {
+    contract == "payment"
+        && matches!(
+            operation,
+            "authorize"
+                | "charge"
+                | "capture"
+                | "void"
+                | "refund"
+                | "create-session"
+                | "update-session"
+                | "complete-session"
+                | "cancel-session"
+        )
+}
+
+fn unavailable(message: impl Into<String>) -> HostError {
+    HostError::new("plugin_unavailable", message)
+}
+
 #[derive(Clone)]
 pub struct Runtime {
     engine: Engine,
     linker: Linker<CallState>,
+    pub(crate) services: Services,
     #[cfg(test)]
     pub compiles: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -52,9 +120,12 @@ impl Runtime {
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        bindings::Host_::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         Ok(Self {
             engine,
             linker,
+            services: Services::default(),
             #[cfg(test)]
             compiles: Default::default(),
         })
@@ -84,7 +155,7 @@ impl Runtime {
     }
 
     pub async fn self_test(&self, pre: &InstancePre<CallState>) -> Result<(), HostError> {
-        let mut store = fresh_store(&self.engine)?;
+        let mut store = fresh_store(&self.engine, Duration::from_millis(500))?;
         let instance = pre
             .instantiate_async(&mut store)
             .await
@@ -114,130 +185,132 @@ impl Runtime {
         }
     }
 
-    pub async fn invoke_payment(
+    pub(crate) async fn invoke(
         &self,
         pre: &InstancePre<CallState>,
-        store_id: &str,
-        provider_key: &str,
-        operation: &str,
-        input: &serde_json::Value,
-    ) -> Result<String, HostError> {
-        let mut store = fresh_store(&self.engine)?;
+        manifest: Arc<Manifest>,
+        contract: &'static str,
+        provider: &str,
+        tenant: &TenantContext,
+        request: ProviderCall,
+    ) -> Result<Value, HostError> {
+        let limit = budget(contract);
+        let operation = request.operation.replace('_', "-");
+        let mut store = fresh_store(&self.engine, limit)?;
+        let currency = find_currency(&request.payload).unwrap_or("USD");
+        let context = call_context(
+            &tenant.store_id().to_string(),
+            currency,
+            contract,
+            &request.idempotency_key,
+            now_ms() + limit.as_millis() as i64,
+        );
+        let config = match request.config {
+            Value::Null => json!({}),
+            Value::String(text) => serde_json::from_str(&text)
+                .map_err(|_| HostError::new("invalid", "provider config is not JSON"))?,
+            other => other,
+        };
+        let binding = Val::Record(vec![
+            ("key".into(), Val::String(provider.to_string())),
+            (
+                "owner-id".into(),
+                Val::Option(request.owner_id.clone().map(|id| Box::new(Val::String(id)))),
+            ),
+            ("config".into(), Val::String(config.to_string())),
+        ]);
+        let ctx = context_val(&context);
+        store.data_mut().call = Some(Call {
+            tenant: tenant.clone(),
+            manifest,
+            contract,
+            provider: provider.to_string(),
+            owner_id: request.owner_id,
+            config,
+            context,
+            deadline: Instant::now() + limit,
+            services: self.services.clone(),
+            http_requests: 0,
+            smtp_sends: 0,
+            secrets_seen: Vec::new(),
+        });
+
         let instance = pre
             .instantiate_async(&mut store)
             .await
-            .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
-        let payment = instance
-            .get_export_index(&mut store, None, "ecom:plugin/payment-provider@1.0.0")
-            .ok_or_else(|| {
-                HostError::new("plugin_unavailable", "missing payment-provider export")
-            })?;
-        let func_index = instance
-            .get_export_index(&mut store, Some(&payment), operation)
-            .ok_or_else(|| {
-                HostError::new(
-                    "plugin_unavailable",
-                    format!("missing payment-provider.{operation}"),
-                )
-            })?;
-        let func = instance.get_func(&mut store, &func_index).ok_or_else(|| {
-            HostError::new(
-                "plugin_unavailable",
-                format!("missing payment-provider.{operation}"),
-            )
-        })?;
-        let ctx = call_context(store_id, input);
-        let binding = binding(provider_key, input);
-        let params = match operation {
-            "available" => vec![ctx, binding, purchase(input)],
-            "authorize" | "charge" => vec![ctx, binding, charge_request(input)],
-            other => {
-                return Err(HostError::new(
-                    "plugin_unavailable",
-                    format!("unsupported payment operation {other}"),
-                ));
+            .map_err(|e| unavailable(e.to_string()))?;
+        let interface = format!("ecom:plugin/{contract}-provider@1.0.0");
+        let export = instance
+            .get_export_index(&mut store, None, &interface)
+            .ok_or_else(|| unavailable(format!("missing {contract}-provider export")))?;
+        let missing = || unavailable(format!("missing {contract}-provider.{operation}"));
+        let index = instance
+            .get_export_index(&mut store, Some(&export), &operation)
+            .ok_or_else(missing)?;
+        let func = instance.get_func(&mut store, &index).ok_or_else(missing)?;
+
+        let ty = func.ty(&store);
+        let mut params = Vec::new();
+        let mut extra = Vec::new();
+        for (position, (name, param)) in ty.params().enumerate() {
+            match (position, name) {
+                (0, "ctx") => params.push(ctx.clone()),
+                (1, "binding") => params.push(binding.clone()),
+                _ => extra.push((name.to_string(), param)),
             }
-        };
+        }
+        for (name, param) in &extra {
+            let value = if extra.len() == 1 {
+                &request.payload
+            } else {
+                argument(&request.payload, name, param)?
+            };
+            params.push(to_val(param, value, &binding)?);
+        }
+
         let mut results = [Val::Bool(false)];
-        if let Err(err) = func.call_async(&mut store, &params, &mut results).await {
-            // A trap or timeout on a money-moving call is unknown, not failed.
-            if matches!(operation, "authorize" | "charge") {
-                return Ok(unknown_json());
+        let outcome =
+            tokio::time::timeout(limit, func.call_async(&mut store, &params, &mut results)).await;
+        let call = store.data().call.as_ref().expect("provider call");
+        let redact = |message: String| call.redact(message);
+        let failure = match outcome {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(redact(err.to_string())),
+            Err(_) => Some("provider call timed out".to_string()),
+        };
+        if let Some(message) = failure {
+            // A trap or timeout on a money-moving call leaves the outcome unknown.
+            if moves_money(contract, &operation) {
+                return Err(HostError::new("ambiguous", message));
             }
-            return Err(HostError::new("plugin_unavailable", err.to_string()));
+            return Err(unavailable(message));
         }
-        payment_result_json(&results[0])
-    }
-}
-
-fn unknown_json() -> String {
-    serde_json::json!({
-        "outcome": "unknown",
-        "reference": null,
-        "test": true,
-        "provider_data": "{}",
-    })
-    .to_string()
-}
-
-fn payment_result_json(value: &Val) -> Result<String, HostError> {
-    match value {
-        Val::Result(Ok(Some(payload))) => match payload.as_ref() {
-            Val::Bool(available) => Ok(serde_json::json!({ "available": available }).to_string()),
-            record => Ok(record_to_json(record).to_string()),
-        },
-        Val::Result(Ok(None)) => Ok(serde_json::json!({ "available": true }).to_string()),
-        Val::Result(Err(err)) => Err(HostError::new(
-            "plugin_unavailable",
-            format!("payment provider error {err:?}"),
-        )),
-        other => Err(HostError::new(
-            "plugin_unavailable",
-            format!("unexpected payment result {other:?}"),
-        )),
-    }
-}
-
-fn record_to_json(value: &Val) -> serde_json::Value {
-    match value {
-        Val::Record(fields) => {
-            let mut map = serde_json::Map::new();
-            for (name, field) in fields {
-                map.insert(name.replace('-', "_"), record_to_json(field));
-            }
-            serde_json::Value::Object(map)
+        match &results[0] {
+            Val::Result(Ok(Some(value))) => Ok(to_json(value)),
+            Val::Result(Ok(None)) => Ok(Value::Null),
+            Val::Result(Err(Some(err))) => Err(plugin_error(err, &redact)),
+            Val::Result(Err(None)) => Err(unavailable("unexpected provider error")),
+            other => Ok(to_json(other)),
         }
-        Val::Option(Some(inner)) => record_to_json(inner),
-        Val::Option(None) => serde_json::Value::Null,
-        Val::Enum(name) => serde_json::Value::String(name.clone()),
-        Val::String(text) => serde_json::Value::String(text.clone()),
-        Val::Bool(flag) => serde_json::Value::Bool(*flag),
-        other => serde_json::Value::String(format!("{other:?}")),
     }
 }
 
-fn none() -> Val {
-    Val::Option(None)
+fn find_currency(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(map) => map
+            .get("currency")
+            .and_then(Value::as_str)
+            .or_else(|| map.values().find_map(find_currency)),
+        Value::Array(items) => items.iter().find_map(find_currency),
+        _ => None,
+    }
 }
 
-fn some_string(value: &str) -> Val {
-    Val::Option(Some(Box::new(Val::String(value.to_string()))))
-}
-
-fn money(amount: &str, currency: &str) -> Val {
+fn context_val(ctx: &bindings::ecom::plugin::types::CallContext) -> Val {
+    let none = || Val::Option(None);
+    let text = |value: &str| Val::String(value.to_string());
     Val::Record(vec![
-        ("amount".into(), Val::String(amount.to_string())),
-        ("currency".into(), Val::String(currency.to_string())),
-    ])
-}
-
-fn call_context(store_id: &str, input: &serde_json::Value) -> Val {
-    let currency = input
-        .get("currency")
-        .and_then(|v| v.as_str())
-        .unwrap_or("USD");
-    Val::Record(vec![
-        ("store-id".into(), Val::String(store_id.to_string())),
+        ("store-id".into(), text(&ctx.store_id)),
         ("surface".into(), Val::Enum("store".into())),
         (
             "actor".into(),
@@ -248,123 +321,80 @@ fn call_context(store_id: &str, input: &serde_json::Value) -> Val {
                 ("company-id".into(), none()),
             ]),
         ),
-        ("locale".into(), Val::String("en".into())),
-        ("currency".into(), Val::String(currency.to_string())),
+        ("locale".into(), text(&ctx.locale)),
+        ("currency".into(), text(&ctx.currency)),
         ("channel-id".into(), none()),
         ("market-id".into(), none()),
-        ("trace-id".into(), Val::String("payment".into())),
-        (
-            "idempotency-key".into(),
-            Val::String(
-                input
-                    .get("payment_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("payment")
-                    .to_string(),
-            ),
-        ),
-        ("deadline".into(), Val::S64(0)),
-        ("attempt".into(), Val::U32(1)),
+        ("trace-id".into(), text(&ctx.trace_id)),
+        ("idempotency-key".into(), text(&ctx.idempotency_key)),
+        ("deadline".into(), Val::S64(ctx.deadline)),
+        ("attempt".into(), Val::U32(ctx.attempt)),
     ])
 }
 
-fn binding(provider_key: &str, input: &serde_json::Value) -> Val {
-    let config = input.get("config").and_then(|v| v.as_str()).unwrap_or("{}");
-    Val::Record(vec![
-        ("key".into(), Val::String(provider_key.to_string())),
-        ("owner-id".into(), none()),
-        ("config".into(), Val::String(config.to_string())),
-    ])
+/// Builds the provider call for the legacy payment input shape.
+pub(crate) fn legacy_payment_call(
+    provider: &str,
+    operation: &str,
+    input: &Value,
+) -> Result<ProviderCall, HostError> {
+    let text = |key: &str, fallback: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    let currency = text("currency", "USD");
+    let amount = text("amount", "0.00");
+    let payment_id = text("payment_id", "payment");
+    let money = |amount: &str| json!({"amount": amount, "currency": currency});
+    let purchase = json!({
+        "id": text("payment_id", "purchase"),
+        "kind": "cart",
+        "currency": currency,
+        "lines": [],
+        "item_total": money(&amount),
+        "discount_total": money("0.00"),
+        "shipping_total": money("0.00"),
+        "tax_total": money("0.00"),
+        "total": money(&amount),
+        "custom_fields": "{}",
+        "metadata": "{}",
+    });
+    let payload = match operation {
+        "available" => purchase,
+        "authorize" | "charge" => json!({
+            "payment_id": payment_id,
+            "payment_number": text("payment_number", &payment_id),
+            "amount": money(&amount),
+            "purchase": purchase,
+            "initiator": text("initiator", "customer"),
+            "client_ip": input.get("client_ip").and_then(Value::as_str),
+            "provider_data": match input.get("provider_data") {
+                Some(Value::String(data)) => data.clone(),
+                Some(other) => other.to_string(),
+                None => "{}".into(),
+            },
+        }),
+        other => {
+            return Err(unavailable(format!(
+                "unsupported payment operation {other}"
+            )));
+        }
+    };
+    Ok(ProviderCall {
+        contract: "payment".into(),
+        provider: provider.into(),
+        owner_id: None,
+        config: json!(text("config", "{}")),
+        operation: operation.into(),
+        idempotency_key: payment_id,
+        payload,
+    })
 }
 
-fn purchase(input: &serde_json::Value) -> Val {
-    let currency = input
-        .get("currency")
-        .and_then(|v| v.as_str())
-        .unwrap_or("USD");
-    let amount = input
-        .get("amount")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.00");
-    let id = input
-        .get("payment_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("purchase");
-    let zero = money("0.00", currency);
-    Val::Record(vec![
-        ("id".into(), Val::String(id.to_string())),
-        ("kind".into(), Val::Enum("cart".into())),
-        ("number".into(), none()),
-        ("customer-id".into(), none()),
-        ("company-id".into(), none()),
-        ("email".into(), none()),
-        ("currency".into(), Val::String(currency.to_string())),
-        ("market-id".into(), none()),
-        ("channel-id".into(), none()),
-        ("billing-address".into(), none()),
-        ("shipping-address".into(), none()),
-        ("lines".into(), Val::List(Vec::new())),
-        ("item-total".into(), money(amount, currency)),
-        ("discount-total".into(), zero.clone()),
-        ("shipping-total".into(), zero.clone()),
-        ("tax-total".into(), zero),
-        ("total".into(), money(amount, currency)),
-        ("custom-fields".into(), Val::String("{}".into())),
-        ("metadata".into(), Val::String("{}".into())),
-    ])
-}
-
-fn charge_request(input: &serde_json::Value) -> Val {
-    let currency = input
-        .get("currency")
-        .and_then(|v| v.as_str())
-        .unwrap_or("USD");
-    let amount = input
-        .get("amount")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.00");
-    let payment_id = input
-        .get("payment_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("payment");
-    let payment_number = input
-        .get("payment_number")
-        .and_then(|v| v.as_str())
-        .unwrap_or(payment_id);
-    let provider_data = input
-        .get("provider_data")
-        .map(|v| match v {
-            serde_json::Value::String(text) => text.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_else(|| "{}".into());
-    let initiator = input
-        .get("initiator")
-        .and_then(|v| v.as_str())
-        .unwrap_or("customer");
-    Val::Record(vec![
-        ("payment-id".into(), Val::String(payment_id.to_string())),
-        (
-            "payment-number".into(),
-            Val::String(payment_number.to_string()),
-        ),
-        ("amount".into(), money(amount, currency)),
-        ("source".into(), none()),
-        ("purchase".into(), purchase(input)),
-        ("initiator".into(), Val::Enum(initiator.to_string())),
-        (
-            "client-ip".into(),
-            input
-                .get("client_ip")
-                .and_then(|v| v.as_str())
-                .map(some_string)
-                .unwrap_or_else(none),
-        ),
-        ("provider-data".into(), Val::String(provider_data)),
-    ])
-}
-
-fn fresh_store(engine: &Engine) -> Result<Store<CallState>, HostError> {
+fn fresh_store(engine: &Engine, limit: Duration) -> Result<Store<CallState>, HostError> {
     let mut wasi = WasiCtx::builder();
     wasi.allow_tcp(false);
     wasi.allow_udp(false);
@@ -374,12 +404,13 @@ fn fresh_store(engine: &Engine) -> Result<Store<CallState>, HostError> {
         CallState {
             wasi: wasi.build(),
             table: ResourceTable::new(),
+            call: None,
         },
     );
     store
         .set_fuel(50_000_000)
         .map_err(|e| HostError::new("self_test_failed", e.to_string()))?;
-    store.set_epoch_deadline(50);
+    store.set_epoch_deadline((limit.as_millis() / 10) as u64);
     store.epoch_deadline_trap();
     Ok(store)
 }

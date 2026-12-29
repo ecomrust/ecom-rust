@@ -53,17 +53,23 @@ impl PaymentProvider for FixturePayment {
     fn capture(
         _ctx: CallContext,
         _binding: Binding,
-        _request: ModifyRequest,
+        request: ModifyRequest,
     ) -> Result<PaymentResult, PluginError> {
-        unsupported()
+        Err(PluginError::Refused(
+            ecom_plugin_sdk::ecom::plugin::types::Refusal {
+                code: "declined".into(),
+                message: request.reference,
+                details: "{}".into(),
+            },
+        ))
     }
 
     fn void(
         _ctx: CallContext,
         _binding: Binding,
-        _request: ModifyRequest,
+        request: ModifyRequest,
     ) -> Result<PaymentResult, PluginError> {
-        unsupported()
+        Err(PluginError::Ambiguous(request.reference))
     }
 
     fn refund(
@@ -71,11 +77,15 @@ impl PaymentProvider for FixturePayment {
         _binding: Binding,
         _request: ModifyRequest,
     ) -> Result<PaymentResult, PluginError> {
-        unsupported()
+        let secret = ecom_plugin_sdk::ecom::plugin::config::binding_secret("secret_key")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Err(PluginError::Internal(format!("leaked {secret}")))
     }
 
-    fn dashboard_url(_ctx: CallContext, _binding: Binding, _reference: String) -> Option<String> {
-        None
+    fn dashboard_url(ctx: CallContext, binding: Binding, reference: String) -> Option<String> {
+        probe::run(ctx, binding, &reference)
     }
 
     fn create_session(
@@ -141,10 +151,24 @@ impl PaymentProvider for FixturePayment {
     fn parse_webhook(
         _ctx: CallContext,
         _binding: Binding,
-        _headers: Vec<(String, String)>,
-        _body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
     ) -> Result<WebhookResult, PluginError> {
-        unsupported()
+        use ecom_plugin_sdk::exports::ecom::plugin::payment_provider::{
+            ModificationAction, ModificationEvent, PaymentEvent, WebhookBatch,
+        };
+        Ok(WebhookResult::Accepted(WebhookBatch {
+            event_id: headers
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect(),
+            events: vec![PaymentEvent::Modification(ModificationEvent {
+                action: ModificationAction::RefundSucceeded,
+                reference: String::from_utf8_lossy(&body).into_owned(),
+                payment_reference: None,
+                provider_data: "{}".into(),
+            })],
+        }))
     }
 
     fn agent_handlers(
@@ -169,3 +193,80 @@ impl PaymentProvider for FixturePayment {
 }
 
 ecom_plugin_sdk::export_plugin!(FixturePayment);
+
+mod probe {
+    use ecom_plugin_sdk::ecom::plugin::core_services::{self, SmtpMessage};
+    use ecom_plugin_sdk::ecom::plugin::{config, context, crypto, data, http};
+    use ecom_plugin_sdk::prelude::*;
+
+    fn show<T: core::fmt::Debug>(result: Result<T, HostError>) -> String {
+        match result {
+            Ok(value) => format!("ok:{value:?}"),
+            Err(HostError::Denied(_)) => "denied".into(),
+            Err(HostError::Unavailable(_)) => "unavailable".into(),
+            Err(other) => format!("{other:?}"),
+        }
+    }
+
+    pub fn run(ctx: CallContext, binding: Binding, command: &str) -> Option<String> {
+        let (name, arg) = command.split_once(' ').unwrap_or((command, ""));
+        Some(match name {
+            "http" => show(
+                http::send(&http::Request {
+                    method: "GET".into(),
+                    url: arg.into(),
+                    headers: vec![("authorization".into(), "Bearer sk_test".into())],
+                    body: None,
+                    timeout_ms: None,
+                })
+                .map(|r| format!("{} {}", r.status, String::from_utf8_lossy(&r.body))),
+            ),
+            "secret" => show(config::binding_secret(arg)),
+            "context" => {
+                let current = context::current();
+                format!(
+                    "{} {} {} {}",
+                    current.store_id == ctx.store_id,
+                    current.idempotency_key,
+                    binding.owner_id.unwrap_or_default(),
+                    context::now() > 0
+                )
+            }
+            "hmac" => {
+                let mac = crypto::hmac(crypto::Digest::Sha256, b"key", arg.as_bytes());
+                let same = crypto::constant_time_eq(&mac, &mac.clone());
+                format!("{}:{same}", mac.len())
+            }
+            "tax" => show(
+                core_services::tax_rates(
+                    &Address {
+                        first_name: None,
+                        last_name: None,
+                        company: None,
+                        line1: "1 Main".into(),
+                        line2: None,
+                        city: "Town".into(),
+                        region: None,
+                        postal_code: None,
+                        country: arg.into(),
+                        phone: None,
+                    },
+                    &[],
+                )
+                .map(|rows| rows.into_iter().map(|r| r.rate).collect::<Vec<_>>()),
+            ),
+            "smtp" => show(core_services::smtp_send(&SmtpMessage {
+                host: String::new(),
+                port: 0,
+                username: None,
+                password_secret: None,
+                from: "a@example.com".into(),
+                to: vec!["b@example.com".into()],
+                mime: b"Subject: hi\r\n\r\nhi".to_vec(),
+            })),
+            "data" => show(data::get("orders", "1")),
+            "config" => show(config::secret("secret_key")),
+            _ => return None,
+        })
+    }
+}

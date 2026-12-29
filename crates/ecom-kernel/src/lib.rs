@@ -9,7 +9,10 @@ pub mod tx;
 use std::sync::Arc;
 
 pub use context::TenantContext;
-pub use plugins::{EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins};
+pub use plugins::{
+    CoreServices, EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins,
+    ProviderCall, ProviderInfo,
+};
 pub use ports::Ports;
 pub use secrets::SecretBox;
 pub use tx::{Db, GlobalTx, Tx};
@@ -27,6 +30,7 @@ impl Kernel {
     }
 
     pub fn with_ports(db: Db, plugins: Arc<Plugins>, ports: Ports) -> Self {
+        plugins.attach_core_services(Arc::new(plugins::PortServices::new(&ports)));
         Self { db, plugins, ports }
     }
 }
