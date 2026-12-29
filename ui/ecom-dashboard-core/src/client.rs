@@ -498,13 +498,36 @@ impl StoreClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<T, ClientError> {
+        self.request_with_key(method, path, body, &new_idempotency_key())
+            .await
+    }
+
+    /// Like `request`, sending `key` as the `Idempotency-Key` of a write.
+    /// Reuse a key from `new_idempotency_key` only to retry the same request.
+    pub async fn request_with_key<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<Value>,
+        key: &str,
+    ) -> Result<T, ClientError> {
         let route = store_route(path)?;
         let mut request = self.base(method, path);
         if let Some(body) = body {
             json_body(&mut request, &body)?;
         }
         if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") && route != "/files" {
-            request.headers.push(("Idempotency-Key", idempotency_key()));
+            // The server ignores a non-ASCII key, which would leave the write unkeyed.
+            if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(ClientError::Api {
+                    status: 400,
+                    code: "invalid_idempotency_key".into(),
+                    message: "Idempotency-Key is invalid".into(),
+                    fields: BTreeMap::new(),
+                    details: Value::Null,
+                });
+            }
+            request.headers.push(("Idempotency-Key", key.to_owned()));
         }
         self.client.authorized(request).await
     }
@@ -544,7 +567,7 @@ impl StoreClient {
         bytes: &[u8],
     ) -> Result<T, ClientError> {
         let route = store_route(path)?;
-        let boundary = format!("ecom-{}", idempotency_key());
+        let boundary = format!("ecom-{}", new_idempotency_key());
         let clean = |value: &str| value.replace(['\r', '\n', '"', '\\'], "_");
         let mut body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
@@ -560,7 +583,9 @@ impl StoreClient {
             format!("multipart/form-data; boundary={boundary}"),
         ));
         if route != "/files" {
-            request.headers.push(("Idempotency-Key", idempotency_key()));
+            request
+                .headers
+                .push(("Idempotency-Key", new_idempotency_key()));
         }
         request.body = Some(body);
         self.client.authorized(request).await
@@ -654,22 +679,24 @@ fn signed_out() -> ClientError {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn idempotency_key() -> String {
-    let mut bytes = [0u8; 16];
-    web_sys::window()
-        .and_then(|window| window.crypto().ok())
-        .expect("browser crypto")
-        .get_random_values_with_u8_array(&mut bytes)
-        .expect("random bytes");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn idempotency_key() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!("native-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+/// A fresh key for `StoreClient::request_with_key`, from browser crypto on wasm32.
+pub fn new_idempotency_key() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut bytes = [0u8; 16];
+        web_sys::window()
+            .and_then(|window| window.crypto().ok())
+            .expect("browser crypto")
+            .get_random_values_with_u8_array(&mut bytes)
+            .expect("random bytes");
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        format!("native-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 struct FetchTransport;
