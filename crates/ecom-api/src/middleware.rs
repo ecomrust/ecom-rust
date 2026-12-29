@@ -43,15 +43,15 @@ pub struct LocaleContext {
 }
 
 pub async fn pipeline(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let admin_auth = req
+    let auth_route = req
         .extensions()
         .get::<RouteSpec>()
-        .is_some_and(|spec| spec.surface == Surface::Admin && spec.path.starts_with("/auth/"));
+        .is_some_and(|spec| spec.path.starts_with("/auth/"));
     let mut response = match run(state, req, next).await {
         Ok(response) => response,
         Err(err) => err.into_response(),
     };
-    if admin_auth {
+    if auth_route {
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-store"),
@@ -224,7 +224,8 @@ async fn authenticate(
         });
     }
     match spec.surface {
-        Surface::Store => authenticate_store(state, headers).await,
+        // Refresh and logout are how a client replaces or ends an expired session.
+        Surface::Store => authenticate_store(state, headers, matches!(spec.path, "/auth/refresh" | "/auth/logout")).await,
         Surface::Admin => authenticate_admin(state, headers).await,
     }
 }
@@ -232,6 +233,7 @@ async fn authenticate(
 async fn authenticate_store(
     state: &AppState,
     headers: &HeaderMap,
+    stale_ok: bool,
 ) -> Result<RequestAuth, ApiError> {
     let token = publishable_key(headers).ok_or_else(ApiError::authentication_required)?;
     let digest = state.keys.digest(&token);
@@ -257,7 +259,7 @@ async fn authenticate_store(
         return Err(ApiError::invalid_api_key());
     };
     let mut customer_id = None;
-    if let Some(token) = bearer(headers).filter(|token| !token.starts_with("pk_")) {
+    if let Some(token) = bearer(headers).filter(|token| !token.starts_with("pk_") && !stale_ok) {
         let claims = state
             .keys
             .verify_access(&token, "store_api")

@@ -256,9 +256,21 @@ pub mod dto {
         pub email: String,
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, Default)]
     pub struct NewCustomer {
         pub email: String,
+        pub first_name: Option<String>,
+        pub last_name: Option<String>,
+        pub phone: Option<String>,
+    }
+
+    /// A customer's completed orders. `total_spent` is a decimal string in the asked currency.
+    #[derive(Clone, Debug, Default)]
+    pub struct CustomerTotals {
+        pub orders_count: i32,
+        pub total_spent: String,
+        /// Unix seconds.
+        pub last_order_completed_at: Option<i64>,
     }
 
     #[derive(Clone, Debug)]
@@ -901,6 +913,22 @@ pub trait CartPort: Send + Sync {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
     }
+    /// Detach a customer's carts, locking them in id order and discarding abandoned drafts.
+    /// Fails with `customer_has_orders` while a checkout is live.
+    async fn detach_customer(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, customer);
+        Err(missing("CartPort"))
+    }
+    /// Whether any cart still belongs to the customer.
+    async fn has_customer_carts(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, customer);
+        Err(missing("CartPort"))
+    }
+    /// The customers among `customers` with a live checkout.
+    async fn live_checkouts(&self, tx: &Tx, customers: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
+        let _ = (tx, customers);
+        Err(missing("CartPort"))
+    }
     /// Recalculate totals the cart owes after an edit. Callers hold no transaction.
     async fn settle_totals(&self, db: &crate::Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
         let _ = (db, ports, ctx, id);
@@ -928,6 +956,25 @@ pub trait OrderPort: Send + Sync {
         Ok(())
     }
     async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError>;
+    /// The customer an order belongs to.
+    async fn customer_of(&self, tx: &Tx, id: Uuid) -> Result<Option<Uuid>, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
+    /// Whether any order row, drafts included, belongs to the customer.
+    async fn has_customer_orders(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, customer);
+        Err(missing("OrderPort"))
+    }
+    /// The customers among `customers` with a placed or canceled order.
+    async fn customers_with_orders(&self, tx: &Tx, customers: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError> {
+        let _ = (tx, customers);
+        Err(missing("OrderPort"))
+    }
+    async fn customer_totals(&self, tx: &Tx, customer: Uuid, currency: &str) -> Result<CustomerTotals, WorkflowError> {
+        let _ = (tx, customer, currency);
+        Err(missing("OrderPort"))
+    }
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
     /// Lock the order row, which every fulfillment write takes before stock levels.
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
@@ -1154,6 +1201,21 @@ pub trait CustomerPort: Send + Sync {
         email: &str,
     ) -> Result<Option<CustomerInfo>, WorkflowError>;
     async fn register(&self, tx: &mut Tx, input: NewCustomer) -> Result<Uuid, WorkflowError>;
+    /// Lock an active customer's row. Every change to a customer's credentials takes this first.
+    async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<CustomerInfo, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("CustomerPort"))
+    }
+    /// Copy one of `customer`'s saved addresses into an ownerless snapshot.
+    async fn snapshot_address(&self, tx: &mut Tx, customer: Uuid, id: Uuid) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, customer, id);
+        Err(missing("CustomerPort"))
+    }
+    /// Recompute the order metrics of the customer who placed `order`.
+    async fn refresh_metrics(&self, tx: &mut Tx, orders: &dyn OrderPort, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, orders, order);
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -1257,6 +1319,11 @@ pub trait EmailPort: Send + Sync {
         let _ = (tenant, delivery, schedule);
         Err(missing("EmailPort"))
     }
+    /// Whether the email of `dedupe_key` is finished. Fails with `email_in_progress` while it is being sent.
+    async fn settled(&self, tx: &Tx, dedupe_key: &str) -> Result<bool, WorkflowError> {
+        let _ = (tx, dedupe_key);
+        Ok(false)
+    }
     /// The sender used when a store has none.
     fn use_sender(&self, from: &str) {
         let _ = from;
@@ -1282,6 +1349,8 @@ pub struct Ports {
     pub provider_binding: Arc<dyn ProviderBindingPort>,
     pub email: Arc<dyn EmailPort>,
     pub webhooks: Arc<crate::network::WebhookRuntime>,
+    /// The pepper that digests tokens minted by jobs.
+    pub token_pepper: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
 }
 
 impl Ports {
@@ -1305,6 +1374,7 @@ impl Ports {
             provider_binding: Arc::new(Unimplemented),
             email: Arc::new(Unimplemented),
             webhooks: Arc::default(),
+            token_pepper: Arc::default(),
         }
     }
 }

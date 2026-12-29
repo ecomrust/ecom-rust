@@ -254,6 +254,23 @@ impl EmailPort for Email {
         *self.sender.write().unwrap_or_else(|e| e.into_inner()) = address(from);
     }
 
+    async fn settled(&self, tx: &Tx, dedupe_key: &str) -> Res<bool> {
+        let Some(row) = one(
+            tx,
+            "SELECT status, CASE WHEN status = 'sending' AND updated_at >= $3 THEN 1 ELSE 0 END AS held \
+             FROM email_deliveries WHERE store_id = $1 AND dedupe_key = $2",
+            args![dedupe_key.trim(), sql::unix_now() - LEASE_SECONDS],
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        if get::<i32>(&row, "held")? == 1 {
+            return Err(WorkflowError::new("email_in_progress", "this email is being sent"));
+        }
+        Ok(matches!(get::<String>(&row, "status")?.as_str(), "sent" | "skipped"))
+    }
+
     async fn send(&self, tenant: &TenantContext, req: EmailRequest) -> Res<EmailOutcome> {
         self.deliver(tenant, req, None).await
     }

@@ -1543,6 +1543,7 @@ dependencies = [
  "aes-gcm-siv",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "ecom-catalog",
  "ecom-checkout",
  "ecom-customers",
@@ -1654,7 +1655,9 @@ dependencies = [
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
+ "rust_decimal",
  "sea-orm",
+ "serde",
  "serde_json",
  "uuid",
 ]

@@ -142,7 +142,19 @@ fn purchase_detail_routes_declare_their_access() {
     assert!(route(admin, ".get(\n            \"/webhook_endpoints/{id}/deliveries\"").contains("\"read_webhooks\""));
     assert!(route(admin, ".get(\n            \"/webhook_endpoints/{id}/deliveries/{delivery_id}\"").contains("\"read_webhooks\""));
     assert!(route(admin, ".post(\n            \"/webhook_endpoints/{id}/deliveries/{delivery_id}/redeliver\"").contains("\"write_webhooks\""));
+    assert!(route(admin, ".get(\n            \"/customers\"").contains("\"read_customers\""));
+    assert!(route(admin, ".post(\n            \"/customers\"").contains("\"write_customers\""));
+    assert!(route(admin, ".get(\n            \"/customers/{id}\"").contains("\"read_customers\""));
+    assert!(route(admin, ".patch(\n            \"/customers/{id}\"").contains("\"write_customers\""));
+    assert!(route(admin, ".delete(\n            \"/customers/{id}\"").contains("\"write_customers\""));
+    assert!(route(admin, ".get(\n            \"/customers/{id}/addresses\"").contains("\"read_customers\""));
+    assert!(route(admin, ".post(\n            \"/customers/{id}/addresses\"").contains("\"write_customers\""));
+    assert!(route(admin, ".get(\n            \"/customers/{id}/addresses/{address_id}\"").contains("\"read_customers\""));
+    assert!(route(admin, ".patch(\n            \"/customers/{id}/addresses/{address_id}\"").contains("\"write_customers\""));
+    assert!(route(admin, ".delete(\n            \"/customers/{id}/addresses/{address_id}\"").contains("\"write_customers\""));
     assert!(route(admin, "\"/delivery_methods\"").contains("\"read_delivery_methods\""));
+    assert!(route(store, "\"/customers/me\"").contains("Access::Customer"));
+    assert!(route(store, "\"/customers/me/orders\"").contains("Access::Customer"));
     assert!(route(admin, ".post(\n            \"/delivery_methods\"").contains("\"write_delivery_methods\""));
     assert!(route(admin, ".post(\n            \"/delivery_zones\"").contains("\"write_settings\""));
 }

@@ -71,6 +71,8 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "plugin_inbound_webhooks",
         "customer_credentials",
         "customer_sessions",
+        "customer_refresh_tokens",
+        "customer_password_reset_tokens",
         "number_sequences",
         "event_deliveries",
         "email_deliveries",

@@ -8,6 +8,8 @@ pub mod category_paths;
 pub mod category_publications;
 pub mod channels;
 pub mod customer_credentials;
+pub mod customer_password_reset_tokens;
+pub mod customer_refresh_tokens;
 pub mod customer_sessions;
 pub mod customers;
 pub mod deliveries;

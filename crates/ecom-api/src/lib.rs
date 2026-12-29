@@ -48,8 +48,61 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::category_show,
         )
-        .post("/auth/register", Access::Storefront, surfaces::store::auth_register)
-        .post("/auth/login", Access::Storefront, surfaces::store::auth_login)
+        .post("/auth/register", Access::Storefront, surfaces::store::auth::auth_register)
+        .post("/auth/login", Access::Storefront, surfaces::store::auth::auth_login)
+        .post("/auth/refresh", Access::Storefront, surfaces::store::auth::auth_refresh)
+        .post("/auth/logout", Access::Storefront, surfaces::store::auth::auth_logout)
+        .post("/auth/password_resets", Access::Storefront, surfaces::store::auth::auth_password_reset)
+        .post(
+            "/auth/password_resets/complete",
+            Access::Storefront,
+            surfaces::store::auth::auth_password_reset_complete,
+        )
+        .get(
+            "/customers/me",
+            Access::Customer,
+            surfaces::store::account::customer_me_show,
+        )
+        .patch(
+            "/customers/me",
+            Access::Customer,
+            surfaces::store::account::customer_me_update,
+        )
+        .get(
+            "/customers/me/addresses",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_index,
+        )
+        .post(
+            "/customers/me/addresses",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_create,
+        )
+        .get(
+            "/customers/me/addresses/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_show,
+        )
+        .patch(
+            "/customers/me/addresses/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_update,
+        )
+        .delete(
+            "/customers/me/addresses/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_addresses_destroy,
+        )
+        .get(
+            "/customers/me/orders",
+            Access::Customer,
+            surfaces::store::account::customer_me_orders_index,
+        )
+        .get(
+            "/customers/me/orders/{id}",
+            Access::Customer,
+            surfaces::store::account::customer_me_orders_show,
+        )
         .get(
             "/delivery_methods",
             Access::Storefront,
@@ -395,6 +448,56 @@ pub fn build_router(state: AppState) -> Router {
             "/payment_methods/{id}",
             Access::Permission(PermissionKey::from_static("write_settings")),
             surfaces::admin::payments::payment_methods_destroy,
+        )
+        .get(
+            "/customers",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customers_index,
+        )
+        .post(
+            "/customers",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customers_create,
+        )
+        .get(
+            "/customers/{id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customers_show,
+        )
+        .patch(
+            "/customers/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customers_update,
+        )
+        .delete(
+            "/customers/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customers_destroy,
+        )
+        .get(
+            "/customers/{id}/addresses",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customer_addresses_index,
+        )
+        .post(
+            "/customers/{id}/addresses",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customer_addresses_create,
+        )
+        .get(
+            "/customers/{id}/addresses/{address_id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::customers::customer_addresses_show,
+        )
+        .patch(
+            "/customers/{id}/addresses/{address_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customer_addresses_update,
+        )
+        .delete(
+            "/customers/{id}/addresses/{address_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::customers::customer_addresses_destroy,
         )
         .get(
             "/webhook_endpoints",

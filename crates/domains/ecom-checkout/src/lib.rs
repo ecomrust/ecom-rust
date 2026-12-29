@@ -76,6 +76,8 @@ pub use ecom_kernel::ports::dto::LineBody;
 pub struct UpdateCart {
     pub email: Option<String>,
     pub shipping_address: Option<AddressInput>,
+    /// A saved address and the signed-in customer choosing it.
+    pub saved_shipping_address: Option<(Uuid, Uuid)>,
     pub delivery_method_id: Option<Uuid>,
 }
 
@@ -327,8 +329,21 @@ pub async fn update(
             .await
             .map_err(db_err)?;
     }
-    if let Some(address) = patch.shipping_address {
-        let address_id = save_address(tx, &address).await?;
+    let address_id = match (patch.shipping_address, patch.saved_shipping_address) {
+        (Some(_), Some(_)) => {
+            return Err(WorkflowError::invalid("shipping_address_id", "cannot be sent with shipping_address"));
+        }
+        (Some(address), None) => Some(save_address(tx, &address).await?),
+        (None, Some((customer, saved))) => {
+            let owner = load_access(tx, cart_id).await?.and_then(|c| c.customer_id);
+            if owner != Some(customer) {
+                return Err(WorkflowError::new("not_found", "address was not found"));
+            }
+            Some(ports.customer.snapshot_address(tx, customer, saved).await?)
+        }
+        (None, None) => None,
+    };
+    if let Some(address_id) = address_id {
         let sql = match tx.dialect() {
             Dialect::Postgres => {
                 "UPDATE carts SET ship_address_id = $1::uuid, updated_at = now() WHERE store_id = $2::uuid AND id = $3::uuid"
@@ -390,7 +405,6 @@ pub async fn associate(
     ports: &Ports,
     cart_id: Uuid,
     customer_id: Uuid,
-    email: &str,
 ) -> Result<CartBody, WorkflowError> {
     guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
     let cart = load_access(tx, cart_id)
@@ -404,6 +418,9 @@ pub async fn associate(
             ));
         }
     }
+    // Carts are locked before customers. A delete that won this lock leaves no customer to attach.
+    let locked = ports.customer.lock(tx, customer_id).await?;
+    let email = locked.email.as_str();
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE carts SET customer_id = $1::uuid, email = COALESCE(email, $2), updated_at = now() \
@@ -611,6 +628,19 @@ async fn guard_edit(tx: &mut Tx, fulfillment: &dyn FulfillmentPort, pricing: &dy
         }
     }
     Ok(())
+}
+
+fn has_orders() -> WorkflowError {
+    WorkflowError::new("customer_has_orders", "a checkout of this customer is in progress")
+}
+
+/// The order made from a cart and whether the cart holds a completion claim.
+async fn checkout_state(tx: &Tx, cart: Uuid) -> Result<(Option<Uuid>, bool), WorkflowError> {
+    let sql = "SELECT o.id AS order_id, CASE WHEN c.completing_at IS NULL THEN 0 ELSE 1 END AS claimed FROM carts c \
+               LEFT JOIN orders o ON o.store_id = c.store_id AND o.cart_id = c.id WHERE c.store_id = $1 AND c.id = $2";
+    let row = tx.conn().query_one_raw(sql::query(tx, sql, vec![cart.into()])).await.map_err(db_err)?;
+    let Some(row) = row else { return Ok((None, false)) };
+    Ok((opt_uuid(tx.dialect(), &row, "order_id").map_err(parse_err)?, row.try_get::<i32>("", "claimed").map_err(db_err)? == 1))
 }
 
 async fn claim_is_fresh(tx: &Tx, cart_id: Uuid) -> Result<bool, WorkflowError> {
@@ -1415,6 +1445,64 @@ fn trim_amount(raw: &str) -> String {
 
 #[async_trait::async_trait]
 impl CartPort for Checkout {
+    async fn detach_customer(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
+        let lock = if tx.dialect() == Dialect::Postgres { " FOR UPDATE" } else { "" };
+        let sql = format!("SELECT id FROM carts WHERE store_id = $1 AND customer_id = $2 ORDER BY id{lock}");
+        let rows = tx.conn().query_all_raw(sql::query(tx, &sql, vec![customer.into()])).await.map_err(db_err)?;
+        for row in &rows {
+            let cart = parse_uuid(tx.dialect(), row, "id").map_err(parse_err)?;
+            let (draft, claimed) = checkout_state(tx, cart).await?;
+            if let Some(order) = draft {
+                lock_order(tx, order).await?;
+                if order_status(tx, order).await? != "draft" || draft_is_live(tx, cart, order).await? {
+                    return Err(has_orders());
+                }
+                rollback_draft(tx, &*self.fulfillment, &*self.pricing, cart, order).await?;
+                if checkout_state(tx, cart).await?.0.is_some() {
+                    return Err(has_orders());
+                }
+            } else if claimed {
+                if claim_is_fresh(tx, cart).await? {
+                    return Err(has_orders());
+                }
+                clear_claim(tx, cart).await?;
+            }
+        }
+        let sql = "UPDATE carts SET customer_id = NULL, updated_at = now() WHERE store_id = $1 AND customer_id = $2";
+        tx.conn().execute_raw(sql::query(tx, sql, vec![customer.into()])).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn has_customer_carts(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {
+        exists(tx, sql::query(tx, "SELECT id FROM carts WHERE store_id = $1 AND customer_id = $2 LIMIT 1", vec![customer.into()])).await
+    }
+
+    async fn live_checkouts(&self, tx: &Tx, customers: &[Uuid]) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
+        let mut live = std::collections::HashSet::new();
+        if customers.is_empty() {
+            return Ok(live);
+        }
+        let ids: Vec<String> = (0..customers.len()).map(|i| format!("${}", i + 2)).collect();
+        let sql = format!(
+            "SELECT c.id, c.customer_id FROM carts c WHERE c.store_id = $1 AND c.customer_id IN ({}) AND c.completed_at IS NULL \
+             AND (c.completing_at IS NOT NULL OR EXISTS (SELECT 1 FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id))",
+            ids.join(", ")
+        );
+        let rows = tx.conn().query_all_raw(sql::query(tx, &sql, customers.iter().map(|c| (*c).into()).collect())).await.map_err(db_err)?;
+        for row in &rows {
+            let cart = parse_uuid(tx.dialect(), row, "id").map_err(parse_err)?;
+            let busy = match checkout_state(tx, cart).await? {
+                (Some(order), _) => order_status(tx, order).await? != "draft" || draft_is_live(tx, cart, order).await?,
+                (None, true) => claim_is_fresh(tx, cart).await?,
+                (None, false) => false,
+            };
+            if busy {
+                live.insert(parse_uuid(tx.dialect(), row, "customer_id").map_err(parse_err)?);
+            }
+        }
+        Ok(live)
+    }
+
     async fn cart(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
         // Internal view for other domains; it carries no requirements.
         let cart = load_access(tx, id)

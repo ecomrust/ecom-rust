@@ -242,6 +242,21 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             }
         });
     }
+    let ports = kernel.ports.clone();
+    jobs.subscribe("customers.refresh_metrics", &[ORDER_PLACED, ORDER_CANCELED], move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let order = id(&ctx.payload["order_id"])?;
+            let mut tx = ctx.db.begin(ctx.tenant()?).await?;
+            ports
+                .customer
+                .refresh_metrics(&mut tx, &*ports.order, order)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+            tx.commit().await?;
+            Ok(())
+        }
+    });
     use ecom_platform::{email, retry, webhooks};
     let mailer = kernel.ports.email.clone();
     jobs.handle(email::RETRY, move |ctx| {
@@ -282,6 +297,21 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             retry::recover(&ctx.db, &runtime, ctx.tenant()?)
                 .await
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_identity::customer::SEND_PASSWORD_RESET, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let email = ctx.payload["email"]
+                .as_str()
+                .ok_or_else(|| ecom_jobs::JobError::fatal("job payload has no email"))?;
+            ecom_identity::customer::send_reset(&ctx.db, &ports, ctx.tenant()?, ctx.id, email)
+                .await
+                .map_err(|err| match err.code {
+                    "storefront_url_missing" => ecom_jobs::JobError::fatal(err.message),
+                    _ => ecom_jobs::JobError::retry(err.message),
+                })
         }
     });
     jobs.handle(retry::PRUNE_LOGS, |ctx| async move {

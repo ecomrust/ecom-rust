@@ -382,6 +382,13 @@ impl ApiError {
                 "Code is already used",
             )
             .with_field("code", "is already used"),
+            "label_taken" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "label_taken", "Label is already used")
+                .with_field("label", "is already used"),
+            "customer_has_orders" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "customer_has_orders",
+                "Customer has orders",
+            ),
             "promotion_already_used" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "promotion_already_used",
@@ -438,7 +445,7 @@ impl ApiError {
             "invalid_credentials" => Self::invalid_credentials(),
             "invalid_token" => Self::invalid_token(),
             "validation_error" => {
-                let field = ["email", "password", "first_name", "last_name", "store_name", "country_code"]
+                let field = ["email", "password", "first_name", "last_name", "phone", "store_name", "country_code"]
                     .into_iter()
                     .find(|field| err.message.contains(field));
                 match field {
@@ -452,6 +459,11 @@ impl ApiError {
                 "Setup is unavailable",
             ),
             "invalid_refresh_token" => Self::invalid_refresh_token(),
+            "invalid_reset_token" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_reset_token",
+                "Reset token is invalid or expired",
+            ),
             "refresh_in_progress" => Self::new(
                 StatusCode::CONFLICT,
                 "refresh_in_progress",

@@ -397,6 +397,26 @@ async fn stores_can_turn_customer_email_off() {
     assert_eq!(s.kernel.ports.email.send(&s.ctx, gone).await.unwrap(), EmailOutcome::Skipped(SkipReason::SubjectGone));
 }
 
+#[tokio::test]
+async fn customer_jobs_send_resets_and_refresh_metrics() {
+    let s = shop().await;
+    let store = s.call("GET", "/admin/store", None, None).await;
+    s.call("PATCH", "/admin/store", None, Some(json!({"storefront_url": "https://shop.example", "lock_version": store["lock_version"]}))).await;
+    let customer = s.call("POST", "/admin/customers", None, Some(json!({"email": "buyer@example.com"}))).await;
+    let id: Uuid = customer["id"].as_str().unwrap().parse().unwrap();
+    s.call("POST", "/store/auth/password_resets", None, Some(json!({"email": "buyer@example.com"}))).await;
+    let (order, _) = s.place().await;
+    s.exec("UPDATE orders SET customer_id = $2 WHERE store_id = $1", Some(id)).await;
+    s.jobs().run_once().await.unwrap();
+    assert!(s.emails().await.contains(&pair("customer.password_reset", "sent")));
+    let shown = s.call("GET", &format!("/admin/customers/{id}"), None, None).await;
+    assert_eq!((&shown["orders_count"], &shown["total_spent"]), (&json!(1), &json!("36.00")));
+    s.call("POST", &format!("/admin/orders/{order}/cancel"), None, Some(json!({}))).await;
+    s.jobs().run_once().await.unwrap();
+    let shown = s.call("GET", &format!("/admin/customers/{id}"), None, None).await;
+    assert_eq!((&shown["orders_count"], &shown["total_spent"]), (&json!(0), &json!("0.00")));
+}
+
 mod webhooks {
     use super::*;
     use ecom_kernel::network::WebhookPolicy;
@@ -792,6 +812,57 @@ mod webhooks {
         h.run().await.unwrap();
         assert_eq!(h.parked().await, 0);
         assert_eq!(h.count("SELECT id FROM webhook_deliveries WHERE store_id = $1 AND status = 'succeeded'").await, 12);
+    }
+
+    #[tokio::test]
+    async fn finishing_webhook_job_drains_parked_deliveries() {
+        let h = hooks().await;
+        let first = h.queued().await;
+        for _ in 0..25 {
+            let id = h.queued().await;
+            h.exec("UPDATE webhook_deliveries SET parked = 1, next_attempt_at = NULL WHERE store_id = $1 AND id = $2", Some(id)).await;
+        }
+        h.exec("DELETE FROM outbox_events WHERE store_id = $1", None).await;
+        h.deliver(first).await;
+        assert_eq!(h.receiver.seen.lock().unwrap().len(), 20);
+        // The rest is handed to new jobs.
+        assert_eq!(h.jobs_queued().await, 2);
+        assert_eq!(h.parked().await, 4);
+        h.run().await.unwrap();
+        assert_eq!(h.receiver.seen.lock().unwrap().len(), 26);
+        assert_eq!(h.parked().await, 0);
+    }
+
+    #[tokio::test]
+    async fn new_webhook_deliveries_wait_behind_parked_ones() {
+        let h = hooks().await;
+        let (older, newer) = (h.queued().await, h.queued().await);
+        h.exec("UPDATE webhook_deliveries SET parked = 2 WHERE store_id = $1 AND id = $2", Some(older)).await;
+        h.deliver(newer).await;
+        assert!(h.receiver.seen.lock().unwrap().is_empty());
+        h.deliver(older).await;
+        h.run().await.unwrap();
+        assert_eq!(h.count("SELECT id FROM webhook_deliveries WHERE store_id = $1 AND status = 'succeeded'").await, 2);
+    }
+
+    #[tokio::test]
+    async fn expired_webhook_deliveries_keep_the_endpoint_enabled() {
+        let h = hooks().await;
+        h.exec("UPDATE webhook_endpoints SET consecutive_failures = 14 WHERE store_id = $1", None).await;
+        let id = h.queued().await;
+        h.exec("UPDATE webhook_deliveries SET event_name = 'order.updated', created_at = '2000-01-01 00:00:00' WHERE store_id = $1 AND id = $2", Some(id)).await;
+        h.deliver(id).await;
+        let d = h.deliveries().await;
+        assert_eq!((d[0].status.as_str(), d[0].attempts), ("failed", 0));
+        assert!(h.receiver.seen.lock().unwrap().is_empty());
+        let mut tx = h.kernel.db.begin(&h.ctx).await.unwrap();
+        let e = webhooks::get_endpoint(&tx, h.endpoint).await.unwrap();
+        assert_eq!((e.status.as_str(), e.consecutive_failures), ("active", 14));
+        let again = webhooks::redeliver(&mut tx, &admin_role_permissions(), h.endpoint, id).await.unwrap();
+        tx.commit().await.unwrap();
+        h.deliver(again.id).await;
+        let d = h.deliveries().await;
+        assert_eq!((d[0].id, d[0].status.as_str()), (again.id, "succeeded"));
     }
 
     #[tokio::test]

@@ -49,6 +49,7 @@ impl AppState {
         let settings = Arc::new(ServerSettings::derived(&keys));
         kernel.ports.provider_binding.use_secrets(&settings.secrets);
         kernel.ports.webhooks.use_secrets(&settings.secrets);
+        *kernel.ports.token_pepper.write().unwrap_or_else(|e| e.into_inner()) = Some(keys.pepper().to_vec());
         Self {
             db,
             keys,
