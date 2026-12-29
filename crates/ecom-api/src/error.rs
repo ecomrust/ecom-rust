@@ -340,6 +340,16 @@ impl ApiError {
                 "cart_changed",
                 "Cart changed",
             ),
+            "invalid_return_url" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_return_url",
+                "Return URL is not on an allowed origin",
+            )
+            .with_field("return_url", "is not on an allowed origin"),
+            code @ ("sessions_unsupported" | "session_required") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The payment method cannot be used this way")
+            }
+            "session_not_open" => Self::new(StatusCode::CONFLICT, "session_not_open", "Payment session is not open"),
             "payment_method_unavailable" | "nothing_owed" | "no_payment_found" => Self::validation(),
             "invalid_credentials" => Self::invalid_credentials(),
             "stale_object" => {

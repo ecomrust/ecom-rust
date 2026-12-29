@@ -31,6 +31,7 @@ pub struct Model {
     pub failure_message: Option<String>,
     pub test: bool,
     pub unapplied_at: Option<String>,
+    pub needs_review: bool,
     pub authorized_at: Option<String>,
     pub captured_at: Option<String>,
     pub voided_at: Option<String>,

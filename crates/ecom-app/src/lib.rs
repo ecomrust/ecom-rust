@@ -80,6 +80,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let db = ecom_kernel::Db::new(pool.clone());
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
+        ports.provider_binding.use_secrets(&secrets.settings.secrets);
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
         let _ = kernel.plugins.snapshot();
         kernel_for_jobs = Some(kernel.clone());
@@ -167,6 +168,30 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .await
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
             Ok(())
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::CANCEL_SESSION, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let session = id(&ctx.payload["session_id"])?;
+            ports
+                .payment
+                .cancel_session(ctx.tenant()?, session)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::RETURN_UNAPPLIED, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let payment = id(&ctx.payload["payment_id"])?;
+            ports
+                .payment
+                .return_unapplied(ctx.tenant()?, payment)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
     jobs

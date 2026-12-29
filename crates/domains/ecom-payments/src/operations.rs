@@ -28,7 +28,7 @@ pub fn clean(raw: Option<&str>, limit: usize) -> Option<String> {
 }
 
 /// PostgreSQL `jsonb` cannot store NUL characters.
-fn without_nul(value: Value) -> Value {
+pub fn without_nul(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(text.replace('\0', "")),
         Value::Array(items) => Value::Array(items.into_iter().map(without_nul).collect()),
@@ -84,4 +84,19 @@ impl ProviderResult {
             "failure": { "kind": "processing_error", "reason_code": code, "message": message },
         }))
     }
+}
+
+/// A provider `json` field as an object.
+pub fn object(value: &Value) -> Value {
+    let parsed = match value {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({})),
+        other => other.clone(),
+    };
+    if parsed.is_object() { without_nul(parsed) } else { json!({}) }
+}
+
+/// A provider failure as `(kind, code, message)`.
+pub fn failure(value: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    let parsed = ProviderResult::parse(&json!({ "outcome": "failed", "failure": value }));
+    (parsed.failure_kind, parsed.failure_code, parsed.failure_message)
 }

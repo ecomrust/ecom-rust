@@ -1,6 +1,8 @@
 //! Offline checkout payments. Claims persist before the WASM provider call.
 
+pub mod bindings;
 mod sql;
+pub mod sessions;
 pub mod lifecycle;
 mod operations;
 pub mod reads;
@@ -381,7 +383,7 @@ async fn sync_owner(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
             "payment does not cover the order total",
         ));
     }
-    Ok(())
+    sessions::close_unused(tx, order_id).await
 }
 
 fn amount(
@@ -409,12 +411,12 @@ async fn load_owner_payments(tx: &Tx, owner: Uuid) -> Result<Vec<Claim>, Workflo
         Dialect::Postgres => {
             "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata::text AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method \
              FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = $1::uuid AND (p.order_id = $2::uuid OR p.cart_id = $2::uuid) AND p.status <> 'void'"
+             WHERE p.store_id = $1::uuid AND (p.order_id = $2::uuid OR p.cart_id = $2::uuid) AND p.status <> 'void' AND p.unapplied_at IS NULL"
         }
         Dialect::Sqlite => {
             "SELECT p.id, p.payment_method_id, p.amount, p.currency, p.metadata AS metadata, p.status, p.outcome_unknown, m.provider, m.capture_method \
              FROM payments p JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
-             WHERE p.store_id = ? AND (p.order_id = ? OR p.cart_id = ?) AND p.status <> 'void'"
+             WHERE p.store_id = ? AND (p.order_id = ? OR p.cart_id = ?) AND p.status <> 'void' AND p.unapplied_at IS NULL"
         }
     };
     let values = if tx.dialect() == Dialect::Postgres {
@@ -870,6 +872,14 @@ impl PaymentPort for Payments {
 
     async fn settle_cancellation(&self, ctx: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
         self.settle(ctx, ports, order).await
+    }
+
+    async fn cancel_session(&self, ctx: &TenantContext, session: Uuid) -> Result<(), WorkflowError> {
+        Payments::cancel_session(self, ctx, session).await
+    }
+
+    async fn return_unapplied(&self, ctx: &TenantContext, payment: Uuid) -> Result<(), WorkflowError> {
+        Payments::return_unapplied(self, ctx, payment).await
     }
 
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {

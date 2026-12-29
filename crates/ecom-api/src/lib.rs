@@ -94,6 +94,21 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::cart_payment,
         )
         .post(
+            "/carts/{id}/payment_sessions",
+            Access::Purchase,
+            surfaces::store::sessions::payment_sessions_create,
+        )
+        .get(
+            "/carts/{id}/payment_sessions/{session_id}",
+            Access::Purchase,
+            surfaces::store::sessions::payment_sessions_show,
+        )
+        .post(
+            "/carts/{id}/payment_sessions/{session_id}/complete",
+            Access::Purchase,
+            surfaces::store::sessions::payment_sessions_complete,
+        )
+        .post(
             "/carts/{id}/complete",
             Access::Purchase,
             surfaces::store::cart_complete,

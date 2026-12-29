@@ -37,6 +37,8 @@ utoipa-axum = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+hmac = { workspace = true }
 ecom-catalog = { path = "../domains/ecom-catalog" }
 ecom-identity = { path = "../domains/ecom-identity" }
 ecom-inventory = { path = "../domains/ecom-inventory" }

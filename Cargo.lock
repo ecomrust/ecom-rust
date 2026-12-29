@@ -1541,6 +1541,7 @@ name = "ecom-api"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
+ "async-trait",
  "axum",
  "ecom-catalog",
  "ecom-checkout",
@@ -1557,6 +1558,7 @@ dependencies = [
  "ecom-stores",
  "ecom-test-support",
  "ecom-types",
+ "hmac 0.12.1",
  "http-body-util",
  "rand 0.8.8",
  "sea-orm",
@@ -1807,8 +1809,10 @@ dependencies = [
  "rust_decimal",
  "sea-orm",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 

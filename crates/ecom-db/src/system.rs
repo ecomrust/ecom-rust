@@ -150,3 +150,28 @@ pub async fn user_count<C: ConnectionTrait>(conn: &C, dialect: Dialect) -> Resul
         .ok_or_else(|| DbError("user count returned no row".into()))?;
     row.try_get("", "n").map_err(|e| DbError(e.to_string()))
 }
+
+/// The live store that owns an inbound webhook endpoint, found before a tenant is set.
+pub async fn resolve_webhook_target<C: ConnectionTrait>(
+    conn: &C,
+    dialect: Dialect,
+    endpoint: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    let statement = match dialect {
+        Dialect::Postgres => Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT store_id FROM resolve_webhook_target($1::uuid)",
+            [endpoint.to_string().into()],
+        ),
+        Dialect::Sqlite => Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT e.store_id FROM plugin_webhook_endpoints e JOIN stores s ON s.id = e.store_id \
+             WHERE e.id = ? AND s.deleted_at IS NULL LIMIT 1",
+            [endpoint.as_bytes().to_vec().into()],
+        ),
+    };
+    match conn.query_one_raw(statement).await? {
+        Some(row) => Ok(Some(row.try_get::<Uuid>("", "store_id")?)),
+        None => Ok(None),
+    }
+}
