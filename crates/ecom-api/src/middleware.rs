@@ -115,7 +115,7 @@ async fn dispatch(
         .and_then(|value| value.to_str().ok())
         .map(ToOwned::to_owned);
     let mut body_bytes = Vec::new();
-    if spec.method != "GET" {
+    if !matches!(spec.method, "GET" | "HEAD") {
         let (parts, body) = req.into_parts();
         let private = spec.body_limit == crate::routing::UPLOAD_BODY_LIMIT
             && parts.uri.query().is_some_and(|q| q.split('&').any(|pair| pair == "visibility=private"));

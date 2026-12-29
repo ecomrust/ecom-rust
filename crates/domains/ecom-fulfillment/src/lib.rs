@@ -2,6 +2,7 @@
 
 mod calculator;
 mod config;
+mod digital;
 mod fulfill;
 mod quoting;
 mod sql;
@@ -17,6 +18,7 @@ use ecom_kernel::{Db, Plugins, TenantContext, Tx};
 use uuid::Uuid;
 
 pub use config::*;
+pub use digital::*;
 pub use fulfill::*;
 use sql::Result;
 
@@ -62,6 +64,18 @@ impl FulfillmentPort for Fulfillment {
 
     async fn is_stale(&self, tx: &Tx, cart: Uuid) -> Result<bool> {
         quoting::is_stale(tx, cart).await
+    }
+
+    async fn delivery_profiles(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashMap<Uuid, String>> {
+        digital::profile_kinds(tx, ids).await
+    }
+
+    async fn auto_fulfill(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, order: Uuid) -> Result<()> {
+        digital::auto_fulfill(self, tenant, ports, order).await
+    }
+
+    async fn send_digital_links(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, fulfillment: Uuid) -> Result<()> {
+        digital::send_links(self, tenant, ports, fulfillment).await
     }
 
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {

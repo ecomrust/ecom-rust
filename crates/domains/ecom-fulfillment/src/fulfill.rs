@@ -109,8 +109,10 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     }
     let lines = all(
         tx,
-        "SELECT id, variant_id, quantity FROM line_items \
-         WHERE store_id = $1 AND order_id = $2 AND quantity > 0 ORDER BY id",
+        "SELECT l.id, l.variant_id, l.quantity, COALESCE(d.kind, 'shipping') AS kind FROM line_items l \
+         LEFT JOIN products p ON p.store_id = l.store_id AND p.id = l.product_id \
+         LEFT JOIN delivery_profiles d ON d.store_id = p.store_id AND d.id = p.delivery_profile_id \
+         WHERE l.store_id = $1 AND l.order_id = $2 AND l.quantity > 0 ORDER BY l.id",
         vec![order.into()],
     )
     .await?;
@@ -128,39 +130,65 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     )
     .await?
     .ok_or_else(missing_order)?;
-    let rate = one(
-        tx,
-        "SELECT fulfillment_id, delivery_profile_id FROM delivery_rates \
-         WHERE store_id = $1 AND order_id = $2 ORDER BY selected DESC, id LIMIT 1",
-        vec![order.into()],
-    )
-    .await?;
-    let (id, profile) = match rate {
-        Some(rate) => (
-            sql::id(&rate, "fulfillment_id")?,
-            sql::opt_id(&rate, "delivery_profile_id")?,
-        ),
-        None => (Uuid::now_v7(), config::shipping_profile(tx).await?),
-    };
-    let cost = sql::money(tx, &row, "delivery_total")?;
-    exec(
-        tx,
-        "INSERT INTO fulfillments (id, store_id, order_id, sequence, number, stock_location_id, \
-         address_id, delivery_profile_id, currency, cost, pre_tax_amount, created_at, updated_at) \
-         VALUES ($2, $1, $3, 1, $4, $5, $6, $7, $8, $9, $9, now(), now())",
-        vec![
-            id.into(),
-            order.into(),
-            format!("{}-F1", sql::text(&row, "number")?).into(),
-            location.into(),
-            sql::opt_id(&row, "ship_address_id")?.into(),
-            profile.into(),
-            sql::text(&row, "currency")?.into(),
-            cost.into(),
-        ],
-    )
-    .await?;
+    let (mut physical, mut downloads) = (Vec::new(), Vec::new());
     for line in &lines {
+        if sql::text(line, "kind")? == "digital" { downloads.push(line) } else { physical.push(line) }
+    }
+    let mut sequence = 0;
+    for (kind, lines) in [("shipping", physical), ("digital", downloads)] {
+        if lines.is_empty() {
+            continue;
+        }
+        sequence += 1;
+        let digital = kind == "digital";
+        let rate = one(
+            tx,
+            &format!(
+                "SELECT r.fulfillment_id, r.delivery_profile_id FROM delivery_rates r \
+                 LEFT JOIN delivery_methods m ON m.store_id = r.store_id AND m.id = r.delivery_method_id \
+                 WHERE r.store_id = $1 AND r.order_id = $2 AND COALESCE(m.fulfillment_type, 'shipping') {} 'digital' \
+                 ORDER BY r.selected DESC, r.id LIMIT 1",
+                if digital { "=" } else { "<>" }
+            ),
+            vec![order.into()],
+        )
+        .await?;
+        let (id, profile) = match rate {
+            Some(rate) => (
+                sql::id(&rate, "fulfillment_id")?,
+                sql::opt_id(&rate, "delivery_profile_id")?,
+            ),
+            None if digital => (Uuid::now_v7(), config::digital_profile(tx).await?),
+            None => (Uuid::now_v7(), config::shipping_profile(tx).await?),
+        };
+        let cost = if sequence == 1 { sql::money(tx, &row, "delivery_total")? } else { Decimal::ZERO };
+        let address = if digital { None } else { sql::opt_id(&row, "ship_address_id")? };
+        exec(
+            tx,
+            "INSERT INTO fulfillments (id, store_id, order_id, sequence, number, stock_location_id, \
+             address_id, delivery_profile_id, currency, cost, pre_tax_amount, fulfillment_type, created_at, updated_at) \
+             VALUES ($2, $1, $3, $10, $4, $5, $6, $7, $8, $9, $9, $11, now(), now())",
+            vec![
+                id.into(),
+                order.into(),
+                format!("{}-F{sequence}", sql::text(&row, "number")?).into(),
+                location.into(),
+                address.into(),
+                profile.into(),
+                sql::text(&row, "currency")?.into(),
+                cost.into(),
+                sequence.into(),
+                kind.into(),
+            ],
+        )
+        .await?;
+        add_items(tx, order, id, &lines, finalized).await?;
+    }
+    Ok(())
+}
+
+async fn add_items(tx: &Tx, order: Uuid, id: Uuid, lines: &[&QueryResult], finalized: bool) -> Result<()> {
+    for line in lines {
         exec(
             tx,
             "INSERT INTO fulfillment_items (id, store_id, fulfillment_id, line_item_id, variant_id, \
@@ -776,6 +804,9 @@ pub async fn fulfill(
         vec![id.into()],
     )
     .await?;
+    if f.fulfillment_type == "digital" {
+        crate::digital::issue(tx, &f).await?;
+    }
     set_status(tx, id, "fulfilled", "fulfilled_at").await?;
     ports.order.refresh_status(tx, ports, order).await?;
     let f = load(tx, order, id).await?;

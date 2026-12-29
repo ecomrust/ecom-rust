@@ -18,6 +18,8 @@ pub mod delivery_profiles;
 pub mod delivery_rates;
 pub mod delivery_zone_members;
 pub mod delivery_zones;
+pub mod digital_assets;
+pub mod digital_links;
 pub mod discounts;
 pub mod email_deliveries;
 pub mod event_deliveries;

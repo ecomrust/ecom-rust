@@ -2,6 +2,7 @@ pub mod auth;
 mod catalog;
 pub mod customers;
 pub mod delivery;
+pub mod digital;
 pub mod fulfillments;
 mod inventory;
 pub mod payments;

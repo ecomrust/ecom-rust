@@ -977,6 +977,11 @@ pub trait OrderPort: Send + Sync {
     }
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
     /// Lock the order row, which every fulfillment write takes before stock levels.
+    /// The order's state without locking it.
+    async fn state(&self, tx: &Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
         let _ = (tx, id);
         Err(missing("OrderPort"))
@@ -1135,6 +1140,21 @@ pub trait FulfillmentPort: Send + Sync {
     async fn is_stale(&self, tx: &Tx, cart: Uuid) -> Result<bool, WorkflowError> {
         let _ = (tx, cart);
         Ok(false)
+    }
+    /// The kind of each live delivery profile among `ids`: `shipping` or `digital`.
+    async fn delivery_profiles(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, WorkflowError> {
+        let _ = (tx, ids);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Fulfill the order's digital fulfillments once it is paid.
+    async fn auto_fulfill(&self, tenant: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tenant, ports, order);
+        Ok(())
+    }
+    /// Email the download links of a fulfilled digital fulfillment.
+    async fn send_digital_links(&self, tenant: &TenantContext, ports: &Ports, fulfillment: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tenant, ports, fulfillment);
+        Ok(())
     }
     /// Refuse a method the cart cannot be delivered with.
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<(), WorkflowError> {

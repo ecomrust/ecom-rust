@@ -30,6 +30,7 @@ pub struct ProductInput {
     pub stock: Option<i32>,
     pub category_ids: Option<Vec<Uuid>>,
     pub tax_category_id: Option<Uuid>,
+    pub delivery_profile_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,6 +47,8 @@ pub struct ProductPatch {
     pub category_ids: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "nullable")]
     pub tax_category_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub delivery_profile_id: Option<Option<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +95,7 @@ pub struct ProductBody {
     pub default_variant_id: Option<Uuid>,
     pub category_ids: Vec<Uuid>,
     pub tax_category_id: Option<Uuid>,
+    pub delivery_profile_id: Option<Uuid>,
     pub purchasable: bool,
     pub price: Option<MoneyBody>,
     pub created_at: String,
@@ -171,6 +175,7 @@ fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
         default_variant_id: view.default_variant_id,
         category_ids: view.category_ids,
         tax_category_id: view.tax_category_id,
+        delivery_profile_id: view.delivery_profile_id,
         purchasable: view.purchasable,
         price: view.price.map(money_body),
         created_at: view.created_at,
@@ -277,6 +282,7 @@ pub async fn products_create(
             stock: input.stock,
             category_ids: input.category_ids.unwrap_or_default(),
             tax_category_id: input.tax_category_id,
+            delivery_profile_id: input.delivery_profile_id,
         },
     )
     .await
@@ -326,6 +332,7 @@ pub async fn products_update(
             description: input.description,
             category_ids: input.category_ids,
             tax_category_id: input.tax_category_id,
+            delivery_profile_id: input.delivery_profile_id,
         },
     )
     .await

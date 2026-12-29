@@ -892,6 +892,16 @@ async fn refresh_payment_status(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowErr
 
 #[async_trait::async_trait]
 impl OrderPort for Orders {
+    async fn state(&self, tx: &Tx, id: Uuid) -> Result<OrderState, WorkflowError> {
+        let body = read_orders(tx, Some(id), true).await?.pop().ok_or_else(missing)?;
+        let total = Decimal::from_str(&body.total).map_err(|e| parse_err(e.to_string()))?;
+        Ok(OrderState {
+            unpaid: unpaid(tx, id, &body.payment_status, total).await?,
+            status: body.status,
+            number: body.number,
+        })
+    }
+
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<OrderState, WorkflowError> {
         let status = lock_status(tx, id).await?;
         let body = read_orders(tx, Some(id), true).await?.pop().ok_or_else(missing)?;

@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth;
+pub mod digital;
 pub mod sessions;
 
 use crate::error::ApiError;
@@ -255,6 +256,7 @@ fn store_product_json(state: &crate::state::AppState, product: &ecom_catalog::Pr
         "description": product.description,
         "purchasable": product.purchasable,
         "in_stock": product.in_stock(),
+        "digital": product.digital,
         "default_variant_id": product.default_variant_id,
         "price": product.price.as_ref().map(money_json),
         "thumbnail_url": product.thumbnail().map(|m| crate::files::public_url(state, &m.storage_key)),
@@ -1020,7 +1022,7 @@ pub async fn cart_complete(
     let order = ecom_orders::load_order(&tx, order.order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let order = purchase::order_detail(tx, &order, true).await?;
+    let order = purchase::store_order_detail(&state, tx, &order).await?;
     Ok(Json(serde_json::json!({ "kind": "order", "order": order })))
 }
 
@@ -1041,7 +1043,7 @@ pub async fn order_show(
     let order = ecom_orders::load_order(&tx, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    purchase::order_detail(tx, &order, true).await.map(Json)
+    purchase::store_order_detail(&state, tx, &order).await.map(Json)
 }
 
 #[utoipa::path(post, path = "/api/v1/store/orders/{id}/cancel", responses((status = 200, description = "Order canceled")), tag = "store")]
@@ -1064,5 +1066,5 @@ pub async fn order_cancel(
     let order = ecom_orders::shopper_cancel_order(&mut tx, &state.kernel.ports, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    purchase::order_detail(tx, &order, true).await.map(Json)
+    purchase::store_order_detail(&state, tx, &order).await.map(Json)
 }

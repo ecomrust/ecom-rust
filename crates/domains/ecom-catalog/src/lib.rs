@@ -41,6 +41,7 @@ pub struct CreateProduct {
     pub stock: Option<i32>,
     pub category_ids: Vec<Uuid>,
     pub tax_category_id: Option<Uuid>,
+    pub delivery_profile_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -50,6 +51,7 @@ pub struct UpdateProduct {
     pub description: Option<String>,
     pub category_ids: Option<Vec<Uuid>>,
     pub tax_category_id: Option<Option<Uuid>>,
+    pub delivery_profile_id: Option<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +82,8 @@ pub struct ProductView {
     pub default_variant_id: Option<Uuid>,
     pub category_ids: Vec<Uuid>,
     pub tax_category_id: Option<Uuid>,
+    pub delivery_profile_id: Option<Uuid>,
+    pub digital: bool,
     pub variants: Vec<VariantView>,
     pub purchasable: bool,
     pub price: Option<BasePrice>,
@@ -107,11 +111,12 @@ pub struct VariantView {
     pub available_stock: i32,
     pub option_value_ids: Vec<Uuid>,
     pub tax_category_id: Option<Uuid>,
+    pub track_inventory: bool,
 }
 
 impl VariantView {
     pub fn in_stock(&self) -> bool {
-        self.available_stock > 0
+        !self.track_inventory || self.available_stock > 0
     }
 
     pub fn purchasable(&self) -> bool {
@@ -170,6 +175,54 @@ async fn set_tax_category(tx: &Tx, table: &str, id: Uuid, category: Option<Uuid>
         Some(category) => exec(tx, &format!("UPDATE {table} SET tax_category_id = $3 WHERE store_id = $1 AND id = $2"), args![id, category]).await?,
         None => exec(tx, &format!("UPDATE {table} SET tax_category_id = NULL WHERE store_id = $1 AND id = $2"), args![id]).await?,
     };
+    Ok(())
+}
+
+async fn profile_kinds(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, WorkflowError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    ports.fulfillment.delivery_profiles(tx, ids).await
+}
+
+async fn product_profile(tx: &Tx, id: Uuid) -> Result<Option<Uuid>, WorkflowError> {
+    let row = one(tx, "SELECT delivery_profile_id FROM products WHERE store_id = $1 AND id = $2", args![id])
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "product was not found"))?;
+    opt_uuid(tx.dialect(), &row, "delivery_profile_id").map_err(|e| WorkflowError::new("internal_error", e))
+}
+
+async fn is_digital(tx: &Tx, ports: &Ports, profile: Option<Uuid>) -> Result<bool, WorkflowError> {
+    let Some(profile) = profile else { return Ok(false) };
+    Ok(profile_kinds(tx, ports, &[profile]).await?.get(&profile).is_some_and(|k| k == "digital"))
+}
+
+/// Move a product to `profile`. Digital variants are untracked; leaving digital tracks them again.
+async fn set_delivery_profile(tx: &Tx, ports: &Ports, id: Uuid, profile: Option<Uuid>) -> Result<(), WorkflowError> {
+    let was = is_digital(tx, ports, product_profile(tx, id).await?).await?;
+    let now = match profile {
+        Some(profile) => {
+            let kinds = profile_kinds(tx, ports, &[profile]).await?;
+            let kind = kinds
+                .get(&profile)
+                .ok_or_else(|| WorkflowError::invalid("delivery_profile_id", "was not found"))?;
+            exec(tx, "UPDATE products SET delivery_profile_id = $3, updated_at = now() WHERE store_id = $1 AND id = $2", args![id, profile]).await?;
+            kind == "digital"
+        }
+        None => {
+            exec(tx, "UPDATE products SET delivery_profile_id = NULL, updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
+            false
+        }
+    };
+    if was != now {
+        let tracked = if now { "FALSE" } else { "TRUE" };
+        exec(
+            tx,
+            &format!("UPDATE variants SET track_inventory = {tracked}, updated_at = now() WHERE store_id = $1 AND product_id = $2 AND deleted_at IS NULL"),
+            args![id],
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -334,6 +387,9 @@ pub async fn create_product(
     insert_variant(tx, product_id, variant_id, input.sku.as_deref(), 0).await?;
     if input.tax_category_id.is_some() {
         set_tax_category(tx, "products", product_id, input.tax_category_id).await?;
+    }
+    if input.delivery_profile_id.is_some() {
+        set_delivery_profile(tx, ports, product_id, input.delivery_profile_id).await?;
     }
     let set_default = match tx.dialect() {
         Dialect::Postgres => {
@@ -544,6 +600,9 @@ pub async fn create_variant(
     let position = next_position(tx, product_id).await?;
     insert_variant(tx, product_id, variant_id, input.sku.as_deref(), position).await?;
     attach_options(tx, product_id, variant_id, &input.options).await?;
+    if is_digital(tx, ports, product_profile(tx, product_id).await?).await? {
+        exec(tx, "UPDATE variants SET track_inventory = FALSE WHERE store_id = $1 AND id = $2", args![variant_id]).await?;
+    }
     if input.tax_category_id.is_some() {
         set_tax_category(tx, "variants", variant_id, input.tax_category_id).await?;
     }
@@ -791,6 +850,9 @@ pub async fn update_product(
     lock_product(tx, id).await?;
     if let Some(category) = patch.tax_category_id {
         set_tax_category(tx, "products", id, category).await?;
+    }
+    if let Some(profile) = patch.delivery_profile_id {
+        set_delivery_profile(tx, ports, id, profile).await?;
     }
     if let Some(name) = patch.name.as_deref() {
         let name = product_name(name)?;
@@ -1210,7 +1272,7 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
         let rows = all(
             tx,
             &format!(
-                "SELECT id, name, slug, description, status, default_variant_id, tax_category_id, \
+                "SELECT id, name, slug, description, status, default_variant_id, tax_category_id, delivery_profile_id, \
                  {} AS created_at, {} AS updated_at FROM products \
                  WHERE store_id = $1 AND id IN ({list}) AND deleted_at IS NULL",
                 rfc3339_expr(dialect, "created_at"),
@@ -1219,8 +1281,19 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
             binds,
         )
         .await?;
+        let profile_of = |row: &sea_orm::QueryResult| {
+            opt_uuid(dialect, row, "delivery_profile_id").map_err(|e| WorkflowError::new("internal_error", e))
+        };
+        let mut profiles = Vec::new();
+        for row in &rows {
+            profiles.extend(profile_of(row)?);
+        }
+        profiles.sort();
+        profiles.dedup();
+        let kinds = profile_kinds(tx, ports, &profiles).await?;
         for row in rows {
             let id = uid(tx, &row, "id")?;
+            let delivery_profile_id = profile_of(&row)?;
             let variants = variants.remove(&id).unwrap_or_default();
             let default_variant_id = opt_uuid(dialect, &row, "default_variant_id")
                 .map_err(|e| WorkflowError::new("internal_error", e))?;
@@ -1239,6 +1312,8 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
                     status: row.try_get("", "status").map_err(db_err)?,
                     default_variant_id,
                     tax_category_id: opt_uuid(dialect, &row, "tax_category_id").map_err(|e| WorkflowError::new("internal_error", e))?,
+                    delivery_profile_id,
+                    digital: delivery_profile_id.and_then(|p| kinds.get(&p)).is_some_and(|k| k == "digital"),
                     category_ids: categories.remove(&id).unwrap_or_default(),
                     purchasable: variants.iter().any(VariantView::purchasable),
                     variants,
@@ -1254,7 +1329,7 @@ async fn load_products(tx: &Tx, ports: &Ports, ids: &[Uuid]) -> Result<Vec<Produ
 }
 
 async fn load_variant(tx: &Tx, ports: &Ports, id: Uuid) -> Result<VariantView, WorkflowError> {
-    let row = one(tx, "SELECT id, sku, tax_category_id FROM variants WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL", args![id])
+    let row = one(tx, "SELECT id, sku, tax_category_id, track_inventory FROM variants WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL", args![id])
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "variant was not found"))?;
     let mut views = variant_views(tx, ports, &[row]).await?;
@@ -1272,7 +1347,7 @@ async fn variants_of(
         let rows = all(
             tx,
             &format!(
-                "SELECT id, product_id, sku, tax_category_id FROM variants WHERE store_id = $1 \
+                "SELECT id, product_id, sku, tax_category_id, track_inventory FROM variants WHERE store_id = $1 \
                  AND product_id IN ({list}) AND deleted_at IS NULL ORDER BY position, id"
             ),
             binds,
@@ -1388,6 +1463,10 @@ async fn variant_views(
                 available_stock: count.available,
                 option_value_ids: options.remove(&id).unwrap_or_default(),
                 tax_category_id: opt_uuid(tx.dialect(), row, "tax_category_id").map_err(|e| WorkflowError::new("internal_error", e))?,
+                track_inventory: row
+                    .try_get::<bool>("", "track_inventory")
+                    .or_else(|_| row.try_get::<i32>("", "track_inventory").map(|v| v != 0))
+                    .map_err(db_err)?,
             })
         })
         .collect()

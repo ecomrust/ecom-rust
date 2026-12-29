@@ -263,6 +263,40 @@ pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
     })
 }
 
+pub fn digital_link_json(state: &crate::state::AppState, l: &ecom_fulfillment::DigitalLink) -> Value {
+    json!({
+        "id": l.id,
+        "order_id": l.order_id,
+        "line_item_id": l.line_item_id,
+        "digital_asset_id": l.digital_asset_id,
+        "filename": l.file.filename,
+        "content_type": l.file.content_type,
+        "byte_size": l.file.byte_size,
+        "access_counter": l.access_counter,
+        "authorized_clicks": l.authorized_clicks,
+        "expires_at": l.expires_at,
+        "expired": l.expired,
+        "access_limit_exceeded": l.access_limit_exceeded,
+        "authorizable": l.authorizable,
+        "token": l.token,
+        "download_url": format!("{}/api/v1/store/digital_links/{}", state.settings.public_url.trim_end_matches('/'), l.token),
+    })
+}
+
+/// The shopper's order detail with its download links.
+pub async fn store_order_detail(
+    state: &crate::state::AppState,
+    tx: Tx,
+    order: &ecom_orders::OrderBody,
+) -> Result<Value, ApiError> {
+    let links = ecom_fulfillment::digital_links(&tx, &state.kernel.ports, Some(order.id))
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let mut body = order_detail(tx, order, true).await?;
+    body["digital_links"] = links.iter().map(|l| digital_link_json(state, l)).collect();
+    Ok(body)
+}
+
 /// Order detail with its lines. Payments, address and fulfillments are inlined only for shoppers.
 pub async fn order_detail(
     tx: Tx,

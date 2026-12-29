@@ -13,6 +13,7 @@ pub struct Model {
     pub slug: String,
     pub status: String,
     pub tax_category_id: Option<Uuid>,
+    pub delivery_profile_id: Option<Uuid>,
     pub default_variant_id: Option<Uuid>,
     pub deleted_at: Option<String>,
     pub metadata: Json,

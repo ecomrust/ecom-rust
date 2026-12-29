@@ -132,6 +132,10 @@ async fn quote_delivery(
             .map_err(parse_err)?
             .is_some();
         let quantity: i32 = row.try_get("", "total_quantity").map_err(db_err)?;
+        // A digital method left from a digital-only cart does not carry over.
+        let method = method.filter(|id| {
+            !plan.parcels.iter().any(|p| p.fulfillment_type == "digital" && p.rates.iter().any(|r| r.delivery_method_id == *id))
+        });
         let chosen = match ports
             .fulfillment
             .plan(&mut tx, cart_id, &plan, method)
@@ -256,30 +260,22 @@ pub(crate) async fn cart_fulfillments(
     Ok(found)
 }
 
-/// Replaces the delivery requirement of an addressed cart with the fulfillment port's answer.
+/// The address and delivery requirements the fulfillment port reports for the cart.
 pub(crate) async fn delivery_requirements(
     tx: &Tx,
     ports: &Ports,
     cart_id: Uuid,
-    out: &mut Vec<RequirementView>,
-) -> Result<(), WorkflowError> {
+    method: Option<Uuid>,
+) -> Result<Vec<RequirementView>, WorkflowError> {
     let found = ports.fulfillment.requirements(tx, cart_id).await?;
-    if found.is_empty() {
-        return Ok(());
-    }
     // A completion in flight keeps the delivery it was priced with.
-    if found.iter().any(|r| r.code == "delivery_unavailable")
-        && !editable(tx, ports, cart_id).await?
-    {
-        return Ok(());
+    if found.iter().any(|r| r.code == "delivery_unavailable") && !editable(tx, ports, cart_id).await? {
+        return Ok(method.map_or_else(|| vec![req("delivery", "delivery_method_required")], |_| Vec::new()));
     }
-    let at = out
-        .iter()
-        .position(|r| r.step == "delivery")
-        .unwrap_or(out.len());
-    out.retain(|r| r.step != "delivery");
-    out.splice(at..at, found.into_iter().map(|r| req("delivery", &r.code)));
-    Ok(())
+    Ok(found
+        .into_iter()
+        .map(|r| req(if r.code == "ship_address_required" { "address" } else { "delivery" }, &r.code))
+        .collect())
 }
 
 /// Signals `complete` to release its transaction and requote.

@@ -39,7 +39,10 @@ struct Inputs {
     cart: Uuid,
     currency: CurrencyCode,
     address: Option<Address>,
+    /// Physical lines.
     lines: Vec<Line>,
+    digital: Option<(Method, Money)>,
+    method: Option<Uuid>,
     location: Option<Uuid>,
     profile: Option<Uuid>,
     offers: Vec<(Method, Money)>,
@@ -57,7 +60,9 @@ fn fits_total(item_total: Decimal, cost: Money) -> bool {
 async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
     let row = one(
         tx,
-        "SELECT currency, ship_address_id, preferred_stock_location_id, delivery_quote_fingerprint \
+        "SELECT currency, ship_address_id, preferred_stock_location_id, delivery_quote_fingerprint, \
+         (SELECT m.id FROM delivery_methods m WHERE m.store_id = carts.store_id AND m.id = carts.delivery_method_id \
+           AND m.fulfillment_type <> 'digital') AS delivery_method_id \
          FROM carts WHERE store_id = $1 AND id = $2",
         vec![cart.into()],
     )
@@ -67,6 +72,7 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
     let address_id = sql::opt_id(&row, "ship_address_id")?;
     let preferred = sql::opt_id(&row, "preferred_stock_location_id")?;
     let stored = sql::opt_text(&row, "delivery_quote_fingerprint")?;
+    let method = sql::opt_id(&row, "delivery_method_id")?;
 
     let address = match address_id {
         Some(id) => one(
@@ -90,23 +96,40 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
         .transpose()?,
         None => None,
     };
-    let lines = all(
+    let (mut lines, mut downloads) = (Vec::new(), Vec::new());
+    for row in all(
         tx,
-        "SELECT id, variant_id, quantity, price FROM line_items \
-         WHERE store_id = $1 AND cart_id = $2 ORDER BY id",
+        "SELECT l.id, l.variant_id, l.quantity, l.price, COALESCE(d.kind, 'shipping') AS kind FROM line_items l \
+         LEFT JOIN products p ON p.store_id = l.store_id AND p.id = l.product_id \
+         LEFT JOIN delivery_profiles d ON d.store_id = p.store_id AND d.id = p.delivery_profile_id \
+         WHERE l.store_id = $1 AND l.cart_id = $2 ORDER BY l.id",
         vec![cart.into()],
     )
     .await?
-    .iter()
-    .map(|row| {
-        Ok(Line {
-            id: sql::id(row, "id")?,
-            variant_id: sql::id(row, "variant_id")?,
-            quantity: sql::int(row, "quantity")?,
-            price: sql::money(tx, row, "price")?,
-        })
-    })
-    .collect::<Result<Vec<_>>>()?;
+    {
+        let line = Line {
+            id: sql::id(&row, "id")?,
+            variant_id: sql::id(&row, "variant_id")?,
+            quantity: sql::int(&row, "quantity")?,
+            price: sql::money(tx, &row, "price")?,
+        };
+        if sql::text(&row, "kind")? == "digital" { downloads.push(line) } else { lines.push(line) }
+    }
+    let digital = if downloads.is_empty() {
+        None
+    } else {
+        let load = Load {
+            currency,
+            quantity: downloads.iter().map(|l| i64::from(l.quantity)).sum(),
+            item_total: downloads.iter().map(|l| l.price * Decimal::from(l.quantity)).sum(),
+            digital: true,
+        };
+        config::methods(tx)
+            .await?
+            .into_iter()
+            .find(|m| m.active && m.fulfillment_type == "digital")
+            .and_then(|m| compute(&m.calculator_kind, &m.calculator_config, load).map(|cost| (m, cost)))
+    };
 
     let locations = all(
         tx,
@@ -171,6 +194,12 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
             line.price.normalize()
         ));
     }
+    if let Some((method, cost)) = &digital {
+        put(format!("digital:{}:{}", method.id, cost.amount.normalize()));
+        for line in &downloads {
+            put(format!("{}:{}", line.id, line.quantity));
+        }
+    }
     for (method, cost) in &offers {
         put(format!(
             "{}:{}:{}:{:?}",
@@ -197,6 +226,8 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
         currency,
         address,
         lines,
+        digital,
+        method,
         location,
         profile,
         offers,
@@ -364,11 +395,25 @@ pub(crate) async fn quote(
         fingerprint: inputs.fingerprint.clone(),
         ..DeliveryPlan::default()
     };
+    let digital = inputs.digital.as_ref().map(|(method, cost)| Parcel {
+        stock_location_id: inputs.location,
+        delivery_profile_id: method.delivery_profile_id,
+        fulfillment_type: "digital".into(),
+        currency: inputs.currency.to_string(),
+        rates: vec![RateQuote {
+            delivery_method_id: method.id,
+            name: method.name.clone(),
+            cost: sql::amount(cost.amount),
+            estimated_delivery_date: None,
+        }],
+    });
     let Some(address) = inputs.address.as_ref().filter(|_| !inputs.lines.is_empty()) else {
+        plan.parcels.extend(digital);
         return Ok(plan);
     };
     if inputs.offers.is_empty() {
         plan.undeliverable = inputs.lines.iter().map(|l| l.id).collect();
+        plan.parcels.extend(digital);
         return Ok(plan);
     }
     let costs = estimates(f, tenant, &inputs, address).await;
@@ -399,12 +444,13 @@ pub(crate) async fn quote(
         currency: inputs.currency.to_string(),
         rates: rates.into_iter().map(|(_, rate)| rate).collect(),
     });
+    plan.parcels.extend(digital);
     Ok(plan)
 }
 
 pub(crate) async fn is_stale(tx: &Tx, cart: Uuid) -> Result<bool> {
     let inputs = inputs(tx, cart).await?;
-    if inputs.stored.is_none() && (inputs.address.is_none() || inputs.lines.is_empty()) {
+    if inputs.stored.is_none() && inputs.digital.is_none() && (inputs.address.is_none() || inputs.lines.is_empty()) {
         return Ok(!fulfillments(tx, cart).await?.is_empty());
     }
     Ok(inputs.stored.as_deref() != Some(inputs.fingerprint.as_str()))
@@ -447,9 +493,11 @@ fn rate_view(tx: &Tx, row: &QueryResult) -> Result<DeliveryRateView> {
 pub(crate) async fn fulfillments(tx: &Tx, owner: Uuid) -> Result<Vec<FulfillmentView>> {
     let rows = all(
         tx,
-        "SELECT id, fulfillment_id, delivery_method_id, name, cost, currency, selected, estimated_delivery_date \
-         FROM delivery_rates WHERE store_id = $1 AND (cart_id = $2 OR order_id = $2) \
-         ORDER BY fulfillment_id, cost, name, id",
+        "SELECT r.id, r.fulfillment_id, r.delivery_method_id, r.name, r.cost, r.currency, r.selected, \
+         r.estimated_delivery_date, COALESCE(m.fulfillment_type, 'shipping') AS fulfillment_type \
+         FROM delivery_rates r LEFT JOIN delivery_methods m ON m.store_id = r.store_id AND m.id = r.delivery_method_id \
+         WHERE r.store_id = $1 AND (r.cart_id = $2 OR r.order_id = $2) \
+         ORDER BY r.fulfillment_id, r.cost, r.name, r.id",
         vec![owner.into()],
     )
     .await?;
@@ -457,10 +505,11 @@ pub(crate) async fn fulfillments(tx: &Tx, owner: Uuid) -> Result<Vec<Fulfillment
     for row in &rows {
         let id = sql::id(row, "fulfillment_id")?;
         let rate = rate_view(tx, row)?;
+        let kind = sql::text(row, "fulfillment_type")?;
         if out.last().is_none_or(|f| f.id != id) {
             out.push(FulfillmentView {
                 id,
-                fulfillment_type: "shipping".into(),
+                fulfillment_type: kind.clone(),
                 currency: sql::text(row, "currency")?,
                 cost: "0.00".into(),
                 selected_delivery_rate_id: None,
@@ -469,11 +518,13 @@ pub(crate) async fn fulfillments(tx: &Tx, owner: Uuid) -> Result<Vec<Fulfillment
         }
         let view = out.last_mut().expect("fulfillment");
         if rate.selected {
+            view.fulfillment_type = kind;
             view.cost = rate.cost.clone();
             view.selected_delivery_rate_id = Some(rate.id);
         }
         view.delivery_rates.push(rate);
     }
+    out.sort_by_key(|f| f.fulfillment_type == "digital");
     Ok(out)
 }
 
@@ -483,26 +534,28 @@ pub(crate) async fn plan(
     plan: &DeliveryPlan,
     method: Option<Uuid>,
 ) -> Result<Option<DeliveryRateView>> {
-    if inputs(tx, cart).await?.fingerprint != plan.fingerprint {
+    let inputs = inputs(tx, cart).await?;
+    if inputs.fingerprint != plan.fingerprint {
         return Err(WorkflowError::new(
             "stale_object",
             "delivery quote is out of date",
         ));
     }
     // Reuse ids so a shopper's open choice survives a requote.
-    let previous = fulfillments(tx, cart).await?.into_iter().next();
-    let fulfillment = previous.as_ref().map_or_else(Uuid::now_v7, |f| f.id);
+    let before = fulfillments(tx, cart).await?;
     exec(
         tx,
         "DELETE FROM delivery_rates WHERE store_id = $1 AND cart_id = $2",
         vec![cart.into()],
     )
     .await?;
-    let mut chosen = None;
+    let (mut chosen, mut download) = (None, None);
     for parcel in &plan.parcels {
+        let digital = parcel.fulfillment_type == "digital";
+        let previous = before.iter().find(|f| (f.fulfillment_type == "digital") == digital);
+        let fulfillment = previous.map_or_else(Uuid::now_v7, |f| f.id);
         for rate in &parcel.rates {
             let id = previous
-                .as_ref()
                 .and_then(|f| {
                     f.delivery_rates
                         .iter()
@@ -510,7 +563,7 @@ pub(crate) async fn plan(
                 })
                 .map_or_else(Uuid::now_v7, |r| r.id);
             let cost = ecom_types::parse_canonical_amount(&rate.cost).map_err(sql::db_err)?;
-            let selected = method == Some(rate.delivery_method_id);
+            let selected = digital || method == Some(rate.delivery_method_id);
             exec(
                 tx,
                 "INSERT INTO delivery_rates (id, store_id, cart_id, fulfillment_id, stock_location_id, \
@@ -533,7 +586,7 @@ pub(crate) async fn plan(
             )
             .await?;
             if selected {
-                chosen = Some(DeliveryRateView {
+                let view = Some(DeliveryRateView {
                     id,
                     delivery_method_id: rate.delivery_method_id,
                     name: rate.name.clone(),
@@ -541,6 +594,7 @@ pub(crate) async fn plan(
                     selected,
                     estimated_delivery_date: rate.estimated_delivery_date.clone(),
                 });
+                if digital { download = view } else { chosen = view }
             }
         }
     }
@@ -550,7 +604,8 @@ pub(crate) async fn plan(
         vec![cart.into(), plan.fingerprint.as_str().into()],
     )
     .await?;
-    Ok(chosen)
+    // A cart with nothing to ship is delivered by its digital method.
+    Ok(if inputs.lines.is_empty() { download } else { chosen })
 }
 
 pub(crate) async fn select_rate(
@@ -564,6 +619,9 @@ pub(crate) async fn select_rate(
         .into_iter()
         .find(|f| f.id == fulfillment)
         .ok_or_else(|| WorkflowError::new("not_found", "fulfillment was not found"))?;
+    if view.fulfillment_type == "digital" {
+        return Err(WorkflowError::new("rate_not_on_fulfillment", "digital delivery is fixed"));
+    }
     let mut chosen = view
         .delivery_rates
         .into_iter()
@@ -580,8 +638,8 @@ pub(crate) async fn select_rate(
     exec(
         tx,
         "UPDATE delivery_rates SET selected = $3, updated_at = now() \
-         WHERE store_id = $1 AND cart_id = $2 AND selected",
-        vec![cart.into(), false.into()],
+         WHERE store_id = $1 AND cart_id = $2 AND fulfillment_id = $4 AND selected",
+        vec![cart.into(), false.into(), fulfillment.into()],
     )
     .await?;
     exec(
@@ -596,23 +654,30 @@ pub(crate) async fn select_rate(
 
 pub(crate) async fn requirements(tx: &Tx, cart: Uuid) -> Result<Vec<Requirement>> {
     let inputs = inputs(tx, cart).await?;
-    if inputs.address.is_none() || inputs.lines.is_empty() {
-        return Ok(Vec::new());
+    let need = |code: &str| Requirement { code: code.into() };
+    let stale = inputs.stored.as_deref() != Some(inputs.fingerprint.as_str());
+    if inputs.lines.is_empty() {
+        return Ok(if inputs.digital.is_some() && stale { vec![need("delivery_unavailable")] } else { Vec::new() });
     }
-    let code = if inputs.offers.is_empty() {
-        "delivery_unavailable"
-    } else if inputs.stored.as_deref() != Some(inputs.fingerprint.as_str()) {
+    if inputs.address.is_none() {
+        let mut out = vec![need("ship_address_required")];
+        if inputs.method.is_none() {
+            out.push(need("delivery_method_required"));
+        }
+        return Ok(out);
+    }
+    let code = if inputs.offers.is_empty() || stale {
         "delivery_unavailable"
     } else if fulfillments(tx, cart)
-        .await?
-        .iter()
-        .any(|f| f.selected_delivery_rate_id.is_none())
+            .await?
+            .iter()
+            .any(|f| f.selected_delivery_rate_id.is_none())
     {
         "delivery_method_required"
     } else {
         return Ok(Vec::new());
     };
-    Ok(vec![Requirement { code: code.into() }])
+    Ok(vec![need(code)])
 }
 
 pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {

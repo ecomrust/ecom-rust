@@ -112,7 +112,7 @@ async fn emit(tx: &mut Tx, event: &str, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn read_profiles(tx: &Tx) -> Result<Vec<Profile>> {
+pub(crate) async fn read_profiles(tx: &Tx) -> Result<Vec<Profile>> {
     all(
         tx,
         "SELECT id, name, kind, is_default FROM delivery_profiles \
@@ -138,6 +138,10 @@ pub(crate) async fn shipping_profile(tx: &Tx) -> Result<Option<Uuid>> {
         .into_iter()
         .find(|p| p.kind == "shipping")
         .map(|p| p.id))
+}
+
+pub(crate) async fn digital_profile(tx: &Tx) -> Result<Option<Uuid>> {
+    Ok(read_profiles(tx).await?.into_iter().find(|p| p.kind == "digital").map(|p| p.id))
 }
 
 /// The store's profiles, seeding shipping and digital on first use.

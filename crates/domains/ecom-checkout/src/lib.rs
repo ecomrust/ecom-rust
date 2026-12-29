@@ -1113,7 +1113,7 @@ async fn read_body(
     let catalog = completed_at
         .is_none()
         .then_some((ports, channel_id, currency.as_str()));
-    let mut requirements = evaluate(
+    let requirements = evaluate(
         tx,
         catalog,
         cart_id,
@@ -1125,9 +1125,6 @@ async fn read_body(
         completing,
     )
     .await?;
-    if completed_at.is_none() && ship_address_id.is_some() && !items.is_empty() {
-        delivery::delivery_requirements(tx, ports, cart_id, &mut requirements).await?;
-    }
     let order_id = opt_uuid(dialect, &row, "order_id").map_err(parse_err)?;
     let fulfillments = delivery::cart_fulfillments(tx, ports, cart_id, order_id).await?;
     let current_step = current_step(&requirements);
@@ -1260,11 +1257,10 @@ async fn evaluate(
     if email.is_none_or(|value| value.trim().is_empty()) {
         out.push(req("address", "email_required"));
     }
-    if !items.is_empty() && ship_address_id.is_none() {
-        out.push(req("address", "ship_address_required"));
-    }
-    if !items.is_empty() && delivery_method_id.is_none() {
-        out.push(req("delivery", "delivery_method_required"));
+    if let Some((ports, _, _)) = catalog
+        && !items.is_empty()
+    {
+        out.extend(delivery::delivery_requirements(tx, ports, cart_id, delivery_method_id).await?);
     }
     let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
     // A zero total needs no payment; completion reports it as not_required.

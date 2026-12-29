@@ -94,7 +94,7 @@ async fn body<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, ApiErro
     serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())
 }
 
-async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
+pub(super) async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
     let ctx = admin_tenant(&req)?;
     drop(req);
     state
@@ -104,7 +104,7 @@ async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
         .map_err(|_| ApiError::internal())
 }
 
-async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
+pub(super) async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
     let ctx = admin_tenant(&req)?;
     let claim = req
         .extensions()
@@ -130,7 +130,7 @@ async fn begin(
     Ok(tx)
 }
 
-async fn write_with<T: serde::de::DeserializeOwned>(
+pub(super) async fn write_with<T: serde::de::DeserializeOwned>(
     state: &AppState,
     req: Request,
 ) -> Result<(Tx, T), ApiError> {
@@ -143,7 +143,7 @@ async fn write_with<T: serde::de::DeserializeOwned>(
     Ok((begin(state, &ctx, claim).await?, input))
 }
 
-async fn commit(tx: Tx) -> Result<(), ApiError> {
+pub(super) async fn commit(tx: Tx) -> Result<(), ApiError> {
     tx.commit().await.map_err(|_| ApiError::internal())
 }
 
