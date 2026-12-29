@@ -533,7 +533,7 @@ async fn background_workers_run_schedules_and_kill_failed_jobs() {
     let panics = Seen::default();
     let panic_log = panics.clone();
     let mut jobs = Jobs::new(db.clone());
-    jobs.handle("inventory.expire_reservations", recorder(&seen))
+    jobs.handle("inventory.recount_levels", recorder(&seen))
         .handle("orders.settle", recorder(&seen))
         .handle("orders.fatal", |_| async { Err(JobError::fatal("never")) })
         .handle("orders.flaky", |_| async { Err(JobError::retry("later")) })
@@ -567,7 +567,7 @@ async fn background_workers_run_schedules_and_kill_failed_jobs() {
     let seen = seen.lock().unwrap();
     assert!(
         seen.iter()
-            .all(|(_, name)| name == "inventory.expire_reservations"),
+            .all(|(_, name)| name == "inventory.recount_levels"),
         "{seen:?}"
     );
     let mut visited: Vec<Uuid> = seen.iter().map(|(s, _)| *s).collect();

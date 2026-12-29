@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 36] = [
+const TENANT_TABLES: [&str; 37] = [
     "channels",
     "markets",
     "outbox_events",
@@ -28,6 +28,7 @@ const TENANT_TABLES: [&str; 36] = [
     "prices",
     "stock_locations",
     "stock_levels",
+    "stock_movements",
     "customers",
     "addresses",
     "delivery_methods",
@@ -277,6 +278,11 @@ async fn seed_commerce_rows(
         format!(
             "INSERT INTO stock_levels (id, store_id, stock_location_id, variant_id, count_on_hand, created_at, updated_at) \
              VALUES ('{level_id}'::uuid, '{store}'::uuid, '{location_id}'::uuid, '{variant_id}'::uuid, 3, now(), now())"
+        ),
+        format!(
+            "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, reason, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{level_id}'::uuid, 'adjusted', 3, 'count', now(), now())",
+            Uuid::now_v7()
         ),
         format!(
             "INSERT INTO customers (id, store_id, email, created_at, updated_at) \
@@ -580,4 +586,53 @@ async fn search_documents_and_categories_stay_in_store() {
         assert!(own >= 1, "store A must see its own {table}");
     }
     txn.commit().await.expect("commit isolation");
+}
+
+#[tokio::test]
+async fn stock_movements_isolated() {
+    require_postgres_isolation();
+    let db = TestDb::new().await;
+    ecom_db::assert_app_role(db.db())
+        .await
+        .expect("isolation connects as ecom_app");
+    let seeded = seed_two_stores(db.db()).await.expect("seed two stores");
+    seed_store_rows(&db, seeded.store_a, "a").await;
+    seed_store_rows(&db, seeded.store_b, "b").await;
+
+    let a = db.db().begin_tenant(seeded.store_a, "test", false).await.unwrap();
+    a.conn()
+        .execute_unprepared("UPDATE stock_locations SET city = 'Austin', pickup_enabled = true")
+        .await
+        .unwrap();
+    a.commit().await.unwrap();
+
+    let b = db.db().begin_tenant(seeded.store_b, "test", false).await.unwrap();
+    let foreign = count_sql(
+        b.conn(),
+        "SELECT count(*)::bigint AS n FROM stock_movements WHERE store_id = $1::uuid",
+        Some(seeded.store_a),
+    )
+    .await;
+    assert_eq!(foreign, 0, "store B must not read store A movements");
+    let own = count_sql(b.conn(), "SELECT count(*)::bigint AS n FROM stock_movements", None).await;
+    assert_eq!(own, 1);
+    let cities = count_sql(
+        b.conn(),
+        "SELECT count(*)::bigint AS n FROM stock_locations WHERE city IS NOT NULL OR pickup_enabled",
+        None,
+    )
+    .await;
+    assert_eq!(cities, 0, "store B must not read store A location fields");
+    let forged = b
+        .conn()
+        .execute_unprepared(&format!(
+            "INSERT INTO stock_movements (id, store_id, stock_level_id, kind, quantity, reason, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{}'::uuid, '{}'::uuid, 'adjusted', 1, 'count', now(), now())",
+            Uuid::now_v7(),
+            seeded.store_a,
+            Uuid::now_v7()
+        ))
+        .await;
+    assert!(forged.is_err(), "store B must not write store A movements");
+    b.rollback().await.unwrap();
 }

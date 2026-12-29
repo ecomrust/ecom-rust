@@ -1,8 +1,10 @@
 pub mod auth;
 mod catalog;
+mod inventory;
 mod settings;
 
 pub use catalog::*;
+pub use inventory::*;
 pub use settings::*;
 
 use crate::error::ApiError;

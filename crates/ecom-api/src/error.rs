@@ -167,6 +167,34 @@ impl ApiError {
                 "not_orderable",
                 "Variant is not orderable",
             ),
+            "negative_stock" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "negative_stock",
+                "On-hand stock cannot go below zero",
+            ),
+            "conflicting_correction" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "conflicting_correction",
+                "Send adjustment or count_on_hand, not both",
+            ),
+            "quantity_overflow" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "quantity_overflow",
+                "Stock quantity is too large",
+            ),
+            "name_taken" => Self::new(StatusCode::CONFLICT, "name_taken", "Name is already used")
+                .with_field("name", "is already used"),
+            "default_location" => Self::new(
+                StatusCode::CONFLICT,
+                "default_location",
+                "The default stock location must stay",
+            ),
+            "inactive_default_location" => Self::new(
+                StatusCode::CONFLICT,
+                "inactive_default_location",
+                "The default stock location must be active",
+            )
+            .with_field("active", "the default stock location must be active"),
             "out_of_stock" | "insufficient_stock" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "out_of_stock",
