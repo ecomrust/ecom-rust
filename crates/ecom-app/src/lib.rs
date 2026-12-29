@@ -133,6 +133,42 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         tx.commit().await?;
         Ok(())
     });
+    let id = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .and_then(|raw| raw.parse::<uuid::Uuid>().ok())
+            .ok_or_else(|| ecom_jobs::JobError::fatal("job payload has no valid id"))
+    };
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::SETTLE_CANCELLATION, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let order = id(&ctx.payload["order_id"])?;
+            ports
+                .payment
+                .settle_cancellation(ctx.tenant()?, &ports, order)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_kernel::ports::EXECUTE_REFUNDS, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let refunds = ctx.payload["refund_ids"]
+                .as_array()
+                .ok_or_else(|| ecom_jobs::JobError::fatal("job payload has no refunds"))?
+                .iter()
+                .map(id)
+                .collect::<Result<Vec<_>, _>>()?;
+            ports
+                .payment
+                .execute_refunds(ctx.tenant()?, &ports, &refunds)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+            Ok(())
+        }
+    });
     jobs
 }
 

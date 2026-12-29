@@ -503,6 +503,92 @@ async fn complete_after_payment_finishes_order() {
     assert_eq!(provider.calls.lock().unwrap().len(), 1);
 }
 
+async fn payment_of(shop: &Shop, order: &str) -> Uuid {
+    let (_, payments) = as_admin(shop, "GET", &format!("/orders/{order}/payments"), None).await;
+    Uuid::parse_str(payments["data"][0]["id"].as_str().unwrap()).unwrap()
+}
+
+fn jobs_of(shop: &Shop) -> ecom_jobs::Jobs {
+    let plugins = Arc::new(ecom_kernel::Plugins::new(Arc::new(ecom_kernel::EmptyPluginHost)));
+    let kernel = Kernel::with_ports(shop.kernel_db.clone(), plugins, shop.ports.clone());
+    ecom_app::job_handlers(&kernel, &ecom_app::Config::default().jobs)
+}
+
+#[tokio::test]
+async fn offline_guest_captures_refunds_and_voids() {
+    let shop = shop("lifecycle@example.com", "Lifecycle Shop").await;
+    let variant = live_variant(&shop, "Lifecycle Tote", 3).await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let (order, _) = placed_order(&shop, variant, 1).await;
+    let payment = payment_of(&shop, &order).await;
+    let path = format!("/orders/{order}");
+    let captured = shop.ports.payment.capture(&ctx, &shop.ports, payment, None).await.unwrap();
+    assert_eq!(captured.status, "completed");
+    assert_eq!(as_admin(&shop, "GET", &path, None).await.1["payment_status"], "paid");
+
+    let mut tx = begin(&shop).await;
+    let plan = ecom_kernel::ports::dto::RefundPlan {
+        order: Uuid::parse_str(&order).unwrap(),
+        amount: "5".into(),
+        tax: None,
+        payment: Some(payment),
+        reason: None,
+        return_id: None,
+    };
+    shop.ports.payment.reserve_refunds(&mut tx, &plan).await.unwrap();
+    tx.commit().await.unwrap();
+    // The queued job sends a refund its caller never executed.
+    jobs_of(&shop).run_once().await.unwrap();
+    assert_eq!(count(&shop, "refunds", "status = 'completed'").await, 1);
+    assert_eq!(as_admin(&shop, "GET", &path, None).await.1["payment_status"], "partially_refunded");
+
+    let (other, _) = placed_order(&shop, variant, 1).await;
+    let payment = payment_of(&shop, &other).await;
+    assert_eq!(shop.ports.payment.void(&ctx, &shop.ports, payment).await.unwrap().status, "void");
+    assert_eq!(as_admin(&shop, "GET", &format!("/orders/{other}"), None).await.1["payment_status"], "none");
+}
+
+#[tokio::test]
+async fn cancel_settles_gateway_payments_after_commit() {
+    let shop = shop("gateway-cancel@example.com", "Gateway Cancel").await;
+    let variant = live_variant(&shop, "Gateway Tote", 3).await;
+    let (order, _) = placed_order(&shop, variant, 1).await;
+    // Any provider other than the offline one is settled outside the cancel transaction.
+    update_payments(
+        &shop,
+        "UPDATE payment_methods SET provider = 'ecom.fixture:gateway' WHERE store_id = $1::uuid",
+        "UPDATE payment_methods SET provider = 'ecom.fixture:gateway' WHERE store_id = ?",
+    )
+    .await;
+    let (status, canceled) = as_admin(&shop, "POST", &format!("/orders/{order}/cancel"), None).await;
+    assert_eq!(status, 200, "{canceled}");
+    assert_eq!(count(&shop, "payments", "status = 'pending'").await, 1);
+    let queued = update_payments(
+        &shop,
+        "UPDATE outbox_events SET name = name WHERE store_id = $1::uuid AND kind = 'job' AND name = 'orders.settle_cancellation'",
+        "UPDATE outbox_events SET name = name WHERE store_id = ? AND kind = 'job' AND name = 'orders.settle_cancellation'",
+    )
+    .await;
+    assert_eq!(queued, 1);
+    // The provider is missing, so settlement fails and leaves the payment for a retry.
+    assert!(jobs_of(&shop).run_once().await.is_err());
+    assert_eq!(count(&shop, "payments", "status = 'pending'").await, 1);
+    update_payments(
+        &shop,
+        "UPDATE payment_methods SET provider = 'ecom.payments' WHERE store_id = $1::uuid",
+        "UPDATE payment_methods SET provider = 'ecom.payments' WHERE store_id = ?",
+    )
+    .await;
+    update_payments(
+        &shop,
+        "UPDATE outbox_events SET available_at = now() WHERE store_id = $1::uuid",
+        "UPDATE outbox_events SET available_at = datetime('now') WHERE store_id = ?",
+    )
+    .await;
+    jobs_of(&shop).run_once().await.unwrap();
+    assert_eq!(count(&shop, "payments", "status = 'void'").await, 1);
+}
+
 #[tokio::test]
 async fn unknown_payment_stays_processing() {
     let shop = shop("unknown@example.com", "Unknown Shop").await;

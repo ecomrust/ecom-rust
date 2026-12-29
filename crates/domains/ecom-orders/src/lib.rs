@@ -601,6 +601,9 @@ pub async fn cancel_order(
     // Checkout edits lock payments before stock levels, so cancel takes them in that order too.
     ports.payment.void_pending(tx, order_id).await?;
     ports.inventory.release(tx, order_id).await?;
+    tx.enqueue(ecom_kernel::ports::SETTLE_CANCELLATION, &format!("{{\"order_id\":\"{order_id}\"}}"))
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "UPDATE orders SET status = 'canceled', canceled_at = now(), payment_status = 'voided', updated_at = now() \
@@ -662,6 +665,80 @@ impl OrderPort for Orders {
 
     async fn for_cart(&self, tx: &Tx, cart: Uuid) -> Result<Option<PlacedOrders>, WorkflowError> {
         for_cart(tx, cart).await
+    }
+
+    async fn refresh_payment_status(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+        let dialect = tx.dialect();
+        let ids = [tx.store_id(), id];
+        let body = read_orders(tx, Some(id), true).await?.pop().ok_or_else(missing)?;
+        if body.status == "draft" {
+            return Ok(());
+        }
+        let decimal = |raw: &str| Decimal::from_str(raw).map_err(|e| parse_err(e.to_string()));
+        let total = decimal(&body.total)?;
+        let (mut captured, mut authorized, mut refunded) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+        let payments = tx
+            .conn()
+            .query_all_raw(ids_statement(
+                dialect,
+                "SELECT amount, status FROM payments WHERE store_id = $1 AND order_id = $2 AND unapplied_at IS NULL",
+                &ids,
+            ))
+            .await
+            .map_err(db_err)?;
+        for row in &payments {
+            let amount = decimal(&money_text(dialect, row, "amount")?)?;
+            match row.try_get::<String>("", "status").map_err(db_err)?.as_str() {
+                "completed" => captured += amount,
+                "pending" => authorized += amount,
+                _ => {}
+            }
+        }
+        let refunds = tx
+            .conn()
+            .query_all_raw(ids_statement(
+                dialect,
+                "SELECT r.amount FROM refunds r JOIN payments p ON p.store_id = r.store_id AND p.id = r.payment_id \
+                 WHERE r.store_id = $1 AND p.order_id = $2 AND r.status = 'completed' AND p.status = 'completed'",
+                &ids,
+            ))
+            .await
+            .map_err(db_err)?;
+        for row in &refunds {
+            refunded += decimal(&money_text(dialect, row, "amount")?)?;
+        }
+        let net = captured - refunded;
+        let canceled = body.status == "canceled";
+        let next = if canceled && net <= Decimal::ZERO {
+            "voided"
+        } else if refunded > Decimal::ZERO && net <= Decimal::ZERO {
+            "refunded"
+        } else if refunded > Decimal::ZERO {
+            "partially_refunded"
+        } else if captured.is_zero() && authorized.is_zero() {
+            "none"
+        } else if captured.is_zero() {
+            "authorized"
+        } else if net > total {
+            "overcharged"
+        } else if net == total {
+            "paid"
+        } else {
+            "partially_paid"
+        };
+        let sql = match dialect {
+            Dialect::Postgres => "UPDATE orders SET payment_status = $3 WHERE store_id = $1::uuid AND id = $2::uuid",
+            Dialect::Sqlite => "UPDATE orders SET payment_status = ?3 WHERE store_id = ?1 AND id = ?2",
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [uuid_val(dialect, tx.store_id()), uuid_val(dialect, id), next.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
     }
 
     async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError> {

@@ -1,6 +1,7 @@
 //! Offline checkout payments. Claims persist before the WASM provider call.
 
 mod sql;
+pub mod lifecycle;
 mod operations;
 pub mod reads;
 
@@ -105,7 +106,7 @@ fn trim_amount(raw: &str) -> String {
 
 fn provider_key(provider: &str) -> &str {
     match provider {
-        "ecom.payments" | "payment:offline" | "offline" => "offline",
+        "ecom.payments" | "ecom.payments:offline" | "payment:offline" | "offline" => "offline",
         other => other,
     }
 }
@@ -770,6 +771,10 @@ impl Payments {
             tx.commit().await.map_err(internal)?;
             return Ok(current);
         }
+        if status == "completed" {
+            let capture = result.operation_reference.clone().or(result.reference.clone());
+            lifecycle::record_charge(&tx, payment.id, operation_id, &capture).await?;
+        }
         tx.commit().await.map_err(internal)?;
         Ok(PaymentOutcome {
             status: status.into(),
@@ -806,28 +811,52 @@ impl PaymentPort for Payments {
     }
 
     async fn void_pending(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
-        let sql = match tx.dialect() {
-            Dialect::Postgres => {
-                "UPDATE payments SET status = 'void', previous_status = status, updated_at = now() \
-                 WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'pending'"
-            }
-            Dialect::Sqlite => {
-                "UPDATE payments SET status = 'void', previous_status = status, updated_at = datetime('now') \
-                 WHERE store_id = ? AND order_id = ? AND status = 'pending'"
-            }
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                sql,
-                [
-                    uuid_val(tx.dialect(), tx.store_id()),
-                    uuid_val(tx.dialect(), owner),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
+        // Gateway payments stay pending until the cancellation settlement voids them at the provider.
+        sql::exec(
+            tx,
+            "UPDATE payments SET status = 'void', previous_status = status, voided_at = now(), updated_at = now() \
+             WHERE store_id = $1 AND order_id = $2 AND status = 'pending' AND payment_method_id IN ( \
+               SELECT m.id FROM payment_methods m WHERE m.store_id = $1 \
+               AND m.provider IN ('ecom.payments', 'ecom.payments:offline', 'payment:offline', 'offline'))",
+            args![owner],
+        )
+        .await?;
         Ok(())
+    }
+
+    async fn capture(
+        &self,
+        ctx: &TenantContext,
+        ports: &Ports,
+        payment: Uuid,
+        amount: Option<&str>,
+    ) -> Result<PaymentOutcome, WorkflowError> {
+        self.capture_payment(ctx, ports, payment, amount).await
+    }
+
+    async fn void(&self, ctx: &TenantContext, ports: &Ports, payment: Uuid) -> Result<PaymentOutcome, WorkflowError> {
+        self.void_payment(ctx, ports, payment).await
+    }
+
+    async fn reserve_refunds(
+        &self,
+        tx: &mut Tx,
+        plan: &ecom_kernel::ports::dto::RefundPlan,
+    ) -> Result<Vec<Uuid>, WorkflowError> {
+        lifecycle::reserve_refunds(tx, plan).await
+    }
+
+    async fn execute_refunds(
+        &self,
+        ctx: &TenantContext,
+        ports: &Ports,
+        refunds: &[Uuid],
+    ) -> Result<ecom_kernel::ports::dto::RefundOutcome, WorkflowError> {
+        self.run_refunds(ctx, ports, refunds).await
+    }
+
+    async fn settle_cancellation(&self, ctx: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
+        self.settle(ctx, ports, order).await
     }
 
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {

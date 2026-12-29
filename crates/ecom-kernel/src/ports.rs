@@ -222,6 +222,29 @@ pub mod dto {
         pub outcome_unknown: bool,
     }
 
+    /// Money to refund from an order's completed payments.
+    #[derive(Clone, Debug)]
+    pub struct RefundPlan {
+        pub order: Uuid,
+        /// A positive amount in the order currency.
+        pub amount: String,
+        /// The tax share of `amount`.
+        pub tax: Option<String>,
+        /// Refund only this payment; otherwise completed payments are drawn oldest first.
+        pub payment: Option<Uuid>,
+        pub reason: Option<Uuid>,
+        /// The return this refund settles.
+        pub return_id: Option<Uuid>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct RefundOutcome {
+        pub completed: String,
+        pub requested: String,
+        pub failed: Vec<Uuid>,
+        pub unknown: bool,
+    }
+
     #[derive(Clone, Debug)]
     pub struct MethodOffer {
         pub method: String,
@@ -613,6 +636,11 @@ pub trait OrderPort: Send + Sync {
         cart: &PurchaseView,
     ) -> Result<PlacedOrders, WorkflowError>;
     async fn for_cart(&self, tx: &Tx, cart: Uuid) -> Result<Option<PlacedOrders>, WorkflowError>;
+    /// Recompute the order's payment status from its payments and refunds.
+    async fn refresh_payment_status(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, id);
+        Ok(())
+    }
     async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError>;
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
 }
@@ -633,11 +661,52 @@ pub trait PaymentPort: Send + Sync {
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError>;
     /// Every order holding a processing payment.
     async fn processing_owners(&self, tx: &Tx) -> Result<HashSet<Uuid>, WorkflowError>;
-    /// Void the owner's pending payments.
+    /// Void the owner's pending offline payments. Gateway payments wait for `settle_cancellation`.
     async fn void_pending(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
     /// Bring the order's checkout payment in line with the order total and require full coverage.
     async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
+    /// Capture the whole payment. Owns its transactions like `process`.
+    async fn capture(
+        &self,
+        ctx: &TenantContext,
+        ports: &Ports,
+        payment: Uuid,
+        amount: Option<&str>,
+    ) -> Result<PaymentOutcome, WorkflowError> {
+        let _ = (ctx, ports, payment, amount);
+        Err(missing("PaymentPort"))
+    }
+    /// Release the payment. Owns its transactions like `process`.
+    async fn void(&self, ctx: &TenantContext, ports: &Ports, payment: Uuid) -> Result<PaymentOutcome, WorkflowError> {
+        let _ = (ctx, ports, payment);
+        Err(missing("PaymentPort"))
+    }
+    /// Reserve refunds inside the caller's transaction. `execute_refunds` sends them after commit.
+    async fn reserve_refunds(&self, tx: &mut Tx, plan: &dto::RefundPlan) -> Result<Vec<Uuid>, WorkflowError> {
+        let _ = (tx, plan);
+        Err(missing("PaymentPort"))
+    }
+    /// Send reserved refunds to their providers. Callers hold no transaction.
+    async fn execute_refunds(
+        &self,
+        ctx: &TenantContext,
+        ports: &Ports,
+        refunds: &[Uuid],
+    ) -> Result<dto::RefundOutcome, WorkflowError> {
+        let _ = (ctx, ports, refunds);
+        Err(missing("PaymentPort"))
+    }
+    /// Void what a canceled order still holds uncaptured. Safe to repeat.
+    async fn settle_cancellation(&self, ctx: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (ctx, ports, order);
+        Err(missing("PaymentPort"))
+    }
 }
+
+/// Job enqueued by order cancellation with `{"order_id": ...}`.
+pub const SETTLE_CANCELLATION: &str = "orders.settle_cancellation";
+/// Job enqueued with reserved refunds as `{"refund_ids": [...]}`.
+pub const EXECUTE_REFUNDS: &str = "payments.execute_refunds";
 
 /// Delivery quotes and the rates chosen on a cart.
 #[async_trait::async_trait]
