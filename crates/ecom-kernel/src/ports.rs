@@ -1249,6 +1249,21 @@ pub trait FilePort: Send + Sync {
     async fn claim(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError>;
     /// Bytes of a live, public, ready image named exactly by `storage_key`.
     async fn open_public(&self, storage_key: &str) -> Result<(FileInfo, Vec<u8>), WorkflowError>;
+    /// Store a file that only a signed URL can serve.
+    async fn put_private(&self, tenant: &TenantContext, bytes: &[u8], meta: FileMeta) -> Result<FileInfo, WorkflowError> {
+        let _ = (tenant, bytes, meta);
+        Err(missing("FilePort"))
+    }
+    /// Mark a live, private, ready file attached.
+    async fn claim_private(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
+    /// Bytes of a live, private, ready file.
+    async fn open_private(&self, tenant: &TenantContext, id: Uuid) -> Result<(FileInfo, Vec<u8>), WorkflowError> {
+        let _ = (tenant, id);
+        Err(missing("FilePort"))
+    }
 }
 
 #[async_trait::async_trait]

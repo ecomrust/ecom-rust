@@ -583,7 +583,7 @@ pub async fn categories_create(
     ))
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/files", responses((status = 201, description = "File uploaded")), tag = "admin")]
+#[utoipa::path(post, path = "/api/v1/admin/files", params(("visibility" = Option<String>, Query, description = "public for images, or private for a downloadable file of up to 6 MiB")), responses((status = 201, description = "File uploaded")), tag = "admin")]
 pub async fn files_upload(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -595,31 +595,29 @@ pub async fn files_upload(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = axum::body::to_bytes(req.into_body(), crate::routing::UPLOAD_BODY_LIMIT)
+    let pairs = crate::query::query_pairs(&req);
+    let private = match crate::query::query_value(&pairs, "visibility") {
+        None | Some("public") => false,
+        Some("private") => true,
+        Some(_) => return Err(ApiError::validation().with_field("visibility", "must be public or private")),
+    };
+    let limit = if private { crate::routing::PRIVATE_UPLOAD_BODY_LIMIT } else { crate::routing::UPLOAD_BODY_LIMIT };
+    let bytes = axum::body::to_bytes(req.into_body(), limit)
         .await
         .map_err(|_| ApiError::request_too_large())?;
     let (filename, declared, file_bytes) = parse_multipart(&content_type, &bytes)?;
-    let stored = state
-        .kernel
-        .ports
-        .file
-        .put(
-            &ctx,
-            &file_bytes,
-            FileMeta {
-                filename,
-                content_type: declared,
-            },
-        )
-        .await
-        .map_err(ApiError::from_workflow)?;
-    state
-        .kernel
-        .ports
-        .file
-        .verify(&ctx, stored.id)
-        .await
-        .map_err(ApiError::from_workflow)?;
+    let files = &state.kernel.ports.file;
+    let meta = FileMeta {
+        filename,
+        content_type: declared,
+    };
+    let stored = if private {
+        files.put_private(&ctx, &file_bytes, meta).await.map_err(ApiError::from_workflow)?
+    } else {
+        let stored = files.put(&ctx, &file_bytes, meta).await.map_err(ApiError::from_workflow)?;
+        files.verify(&ctx, stored.id).await.map_err(ApiError::from_workflow)?;
+        stored
+    };
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({

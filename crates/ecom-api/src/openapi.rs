@@ -99,6 +99,7 @@ struct StoreApiDoc;
         crate::surfaces::admin::categories_index,
         crate::surfaces::admin::categories_create,
         crate::surfaces::admin::files_upload,
+        crate::surfaces::admin::files_download,
         crate::surfaces::admin::media_create,
         crate::surfaces::admin::media_index,
         crate::surfaces::admin::media_update,

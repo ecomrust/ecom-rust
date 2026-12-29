@@ -25,6 +25,8 @@ pub enum Access {
 
 pub const DEFAULT_BODY_LIMIT: usize = 256 * 1024;
 pub const UPLOAD_BODY_LIMIT: usize = 6 * 1024 * 1024;
+/// Room for a full-size private file and its multipart framing.
+pub const PRIVATE_UPLOAD_BODY_LIMIT: usize = UPLOAD_BODY_LIMIT + 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct RouteSpec {

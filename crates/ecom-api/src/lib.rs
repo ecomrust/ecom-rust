@@ -370,6 +370,11 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::files_upload,
         )
         .get(
+            "/files/{id}/download",
+            Access::Permission(PermissionKey::from_static("write_media")),
+            surfaces::admin::files_download,
+        )
+        .get(
             "/products/{id}/media",
             Access::Permission(PermissionKey::from_static("read_products")),
             surfaces::admin::media_index,

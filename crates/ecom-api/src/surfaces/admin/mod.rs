@@ -126,3 +126,14 @@ pub async fn orders_payments(
         payments.iter().map(|p| purchase::admin_payment_json(p, &actions)).collect(),
     )))
 }
+
+#[utoipa::path(get, path = "/api/v1/admin/files/{id}/download", responses((status = 200, description = "Signed private file URL and its expiry")), tag = "admin")]
+pub async fn files_download(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = admin_tenant(&req)?;
+    state.kernel.ports.file.open_private(&ctx, id).await.map_err(ApiError::from_workflow)?;
+    Ok(Json(crate::files::private_download(&state, ctx.store_id(), id)))
+}
