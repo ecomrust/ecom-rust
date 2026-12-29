@@ -23,7 +23,7 @@ pub struct RouteCtx {
     pub route: Route,
     /// Set on every route under `/admin/<store>/`.
     pub tenant: Option<TenantCtx>,
-    /// The `:id` segment on product and order detail routes.
+    /// The `:id` segment on detail routes.
     pub id: Option<String>,
     pub(crate) navigate: SendWrapper<std::rc::Rc<dyn Fn(String)>>,
 }
@@ -89,7 +89,7 @@ impl DashboardBuilder {
     }
 }
 
-pub(crate) fn text(key: &'static str) -> String {
+pub(crate) fn text(key: &str) -> String {
     thread_local! {
         static EN: HashMap<String, String> =
             serde_json::from_str(include_str!("../locales/en.json")).expect("valid locale bundle");
