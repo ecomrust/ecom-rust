@@ -22,7 +22,9 @@ use uuid::Uuid;
 
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
-pub use delivery::{delivery_stale, refresh_delivery, select_delivery_rate};
+pub use delivery::{
+    body_stale, delivery_stale, refresh_delivery, refresh_totals, select_delivery_rate,
+};
 pub use purchase::{remove_item, update_item};
 pub use totals::{Totals, apply_code, purchase_totals, recalculate as recalculate_totals, remove_code};
 pub use token::{hash as token_hash, issue as issue_token, matches as token_matches};
@@ -961,8 +963,12 @@ async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
     Ok(())
 }
 
+fn is_country(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, WorkflowError> {
-    if input.city.trim().is_empty() || input.country_code.trim().len() != 2 {
+    if input.city.trim().is_empty() || !is_country(input.country_code.trim()) {
         return Err(WorkflowError::new("validation_error", "address is invalid"));
     }
     let id = Uuid::now_v7();
@@ -1038,11 +1044,25 @@ async fn load_body(
     cart_id: Uuid,
     completing: bool,
 ) -> Result<CartBody, WorkflowError> {
+    let (body, version) = read_body(tx, ports, cart_id, completing).await?;
+    // Each statement of an unlocked read can see a newer cart.
+    if totals::version(tx, cart_id).await? != version {
+        return Ok(read_body(tx, ports, cart_id, completing).await?.0);
+    }
+    Ok(body)
+}
+
+async fn read_body(
+    tx: &Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    completing: bool,
+) -> Result<(CartBody, i32), WorkflowError> {
     let dialect = tx.dialect();
     let completed_at = ecom_db::dialect::rfc3339_expr(dialect, "c.completed_at");
     let sql = format!(
         "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.total, c.total_quantity, \
-         c.delivery_method_id, c.ship_address_id, c.customer_id, c.totals_stale, {completed_at} AS completed_at, \
+         c.delivery_method_id, c.ship_address_id, c.customer_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
          (SELECT o.id FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id AND c.completed_at IS NOT NULL) AS order_id \
          FROM carts c WHERE c.store_id = $1 AND c.id = $2"
     );
@@ -1086,7 +1106,8 @@ async fn load_body(
         Some(id) => load_address(tx, id).await?,
         None => None,
     };
-    Ok(CartBody {
+    let version = row.try_get("", "lock_version").map_err(db_err)?;
+    let body = CartBody {
         id: cart_id,
         email,
         currency,
@@ -1107,7 +1128,8 @@ async fn load_body(
         fulfillments,
         totals: purchase_totals(tx, &*ports.pricing, ecom_kernel::ports::dto::PurchaseRef::Cart(cart_id)).await?,
         completed_at,
-    })
+    };
+    Ok((body, version))
 }
 
 /// The order's shipping address and its id.
@@ -1502,8 +1524,46 @@ async fn complete_as(
     expected_total: Option<&str>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let changed = || WorkflowError::new("cart_changed", "cart delivery keeps changing");
+    let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
+    let tx = db.begin(ctx).await.map_err(internal)?;
+    authorize_shopper(&tx, cart_id, shopper).await?;
+    // Read before the refresh, so a sibling's decline during it is still noticed.
+    let seen = cart_payment(&tx, cart_id).await?;
+    let open = exists(
+        &tx,
+        sql::query(
+            &tx,
+            "SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND completed_at IS NULL",
+            vec![cart_id.into()],
+        ),
+    )
+    .await?;
+    tx.commit().await.map_err(internal)?;
+    if open && let Err(err) = refresh_totals(db, ports, ctx, cart_id).await {
+        let tx = db.begin(ctx).await.map_err(internal)?;
+        let settled = !matches!(replay_complete(&tx, ports, cart_id).await, Ok(Replay::None));
+        tx.commit().await.map_err(internal)?;
+        // An overlapping complete that settled this cart is replayed below.
+        if !settled {
+            return Err(if err.code == "concurrent_update" {
+                changed()
+            } else {
+                err
+            });
+        }
+    }
+    let mut seen = Some(seen);
     for _ in 0..4 {
-        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected_total).await;
+        let attempt = complete_once(
+            db,
+            ports,
+            ctx,
+            cart_id,
+            shopper,
+            expected_total,
+            seen.take(),
+        )
+        .await;
         match attempt {
             Err(err) if err.code == delivery::STALE => {
                 match refresh_delivery(db, ports, ctx, cart_id).await {
@@ -1524,6 +1584,7 @@ async fn complete_once(
     cart_id: Uuid,
     shopper: Shopper<'_>,
     expected_total: Option<&str>,
+    seen: Option<Option<PaymentAttempt>>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let tx = db
         .begin(ctx)
@@ -1533,7 +1594,10 @@ async fn complete_once(
         let _ = tx.rollback().await;
         return Err(err);
     }
-    let seen = cart_payment(&tx, cart_id).await?;
+    let seen = match seen {
+        Some(seen) => seen,
+        None => cart_payment(&tx, cart_id).await?,
+    };
     match replay_complete(&tx, ports, cart_id).await {
         Ok(Replay::Placed(placed)) => {
             tx.commit()

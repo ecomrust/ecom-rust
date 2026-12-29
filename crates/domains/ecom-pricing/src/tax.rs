@@ -471,7 +471,7 @@ async fn matching_rates(
     let mut out = Vec::new();
     for chunk in categories.chunks(500) {
         let mut q = Query::new(
-            "SELECT id, name, rate, tax_category_id, state_code FROM tax_rates WHERE store_id = $1 AND deleted_at IS NULL",
+            "SELECT id, name, rate, tax_category_id, state_code, show_rate_in_label FROM tax_rates WHERE store_id = $1 AND deleted_at IS NULL",
         );
         let list = q.ids(chunk);
         let c = q.bind(country.as_str());
@@ -488,10 +488,20 @@ async fn matching_rates(
         }
         q.sql.push_str(" ORDER BY id");
         for row in all(tx, &q.sql, q.args).await? {
+            let rate = crate::sql::rate(tx, &row, "rate")?;
+            let name: String = get(&row, "name")?;
+            // The provider copies this name into the tax line's label.
+            let name = if flag(&row, "show_rate_in_label")? {
+                let percent = format!(" {}%", rate_text(rate * Decimal::ONE_HUNDRED));
+                let kept: String = name.chars().take(255 - percent.len()).collect();
+                kept + &percent
+            } else {
+                name
+            };
             out.push(TaxRateInfo {
                 id: id(&row, "id")?,
-                name: get(&row, "name")?,
-                rate: rate_text(crate::sql::rate(tx, &row, "rate")?),
+                name,
+                rate: rate_text(rate),
                 tax_category_id: Some(id(&row, "tax_category_id")?),
                 included_in_price: false,
                 country_code: country.clone(),
@@ -568,8 +578,11 @@ pub(crate) async fn taxes(
     .ok_or_else(|| missing("default market"))?;
     let inclusive = flag(&market, "tax_inclusive")?;
     let dest = match &request.destination {
-        Some(dest) => dest.clone(),
-        None => TaxDestination {
+        // An address stored with a malformed country code uses the market's default.
+        Some(dest) if matches!(country(Some(dest.country_code.clone())), Ok(Some(_))) => {
+            dest.clone()
+        }
+        _ => TaxDestination {
             country_code: get(&market, "default_country_code")?,
             ..Default::default()
         },

@@ -477,7 +477,7 @@ async fn quoted_cart(
             .await
             .map_err(ApiError::from_workflow)?;
         if attempts < 3
-            && ecom_checkout::delivery_stale(&tx, ports, cart_id)
+            && ecom_checkout::body_stale(&tx, ports, &cart)
                 .await
                 .map_err(ApiError::from_workflow)?
         {
@@ -497,7 +497,7 @@ async fn edited_cart(
     completing: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ports = &state.kernel.ports;
-    if !ecom_checkout::delivery_stale(&tx, ports, cart.id)
+    if !ecom_checkout::body_stale(&tx, ports, &cart)
         .await
         .map_err(ApiError::from_workflow)?
     {
@@ -835,7 +835,7 @@ pub async fn auth_login(
     })))
 }
 
-/// Brings an authorized cart's delivery quote up to date.
+/// Recomputes an authorized cart's totals and brings its delivery quote up to date.
 async fn refresh_for(
     state: &crate::state::AppState,
     ctx: &TenantContext,
@@ -846,15 +846,10 @@ async fn refresh_for(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let ports = &state.kernel.ports;
-    let stale = ecom_checkout::delivery_stale(&tx, ports, cart_id).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    if stale {
-        ecom_checkout::refresh_delivery(&state.db, ports, ctx, cart_id)
-            .await
-            .map_err(ApiError::from_workflow)?;
-    }
-    Ok(())
+    ecom_checkout::refresh_totals(&state.db, &state.kernel.ports, ctx, cart_id)
+        .await
+        .map_err(ApiError::from_workflow)
 }
 
 fn cart_context(

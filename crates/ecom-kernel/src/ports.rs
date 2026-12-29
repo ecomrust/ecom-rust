@@ -1196,16 +1196,6 @@ impl CatalogDomainPort for Unimplemented {
     ) -> Result<HashMap<Uuid, Vec<VariantInfo>>, WorkflowError> {
         Err(missing("CatalogDomainPort"))
     }
-    /// The tax category of each variant that has one, its own or else its product's.
-    async fn tax_categories(&self, tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, Uuid>, WorkflowError> {
-        let _ = (tx, variants);
-        Ok(HashMap::new())
-    }
-    /// Drop references to a tax category being deleted.
-    async fn clear_tax_category(&self, tx: &mut Tx, category: Uuid) -> Result<(), WorkflowError> {
-        let _ = (tx, category);
-        Ok(())
-    }
 }
 
 #[async_trait::async_trait]

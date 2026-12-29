@@ -315,8 +315,7 @@ impl ApiError {
             | "payment_not_refundable"
             | "capture_exceeds_payment_amount"
             | "capture_exceeds_amount_owed"
-            | "partial_capture_unsupported"
-            | "currency_mismatch") => {
+            | "partial_capture_unsupported") => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The payment action is not allowed")
             }
             "not_cancellable" => Self::new(

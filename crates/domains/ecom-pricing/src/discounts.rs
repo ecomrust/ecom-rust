@@ -316,13 +316,19 @@ pub async fn is_eligible(tx: &Tx, purchase: &PromotionPurchase, promotion: Uuid)
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // A free-shipping code waits for a delivery rate to be chosen.
+    // A free-shipping code waits for a paid delivery rate to be chosen.
     let shipping_only = p
         .actions
         .iter()
         .all(|a| matches!(a.spec, ActionSpec::FreeShipping));
-    if shipping_only && purchase.fulfillments.is_empty() {
-        return Ok(false);
+    if shipping_only {
+        let mut paid = false;
+        for f in &purchase.fulfillments {
+            paid |= !read_money(&f.cost, currency)?.amount.is_zero();
+        }
+        if !paid {
+            return Ok(false);
+        }
     }
     Ok(p.state == "active" && eligible(&p, currency, &lines)?.is_some())
 }
@@ -413,6 +419,9 @@ pub async fn promotions(
     if let Some((p, action)) = shipping {
         for f in &purchase.fulfillments {
             let cost = read_money(&f.cost, currency)?;
+            if cost.amount.is_zero() {
+                continue;
+            }
             out.push(discount(
                 p,
                 action,

@@ -134,7 +134,7 @@ pub(crate) async fn is_stale(tx: &Tx, cart_id: Uuid) -> Result<bool> {
     .await
 }
 
-async fn version(tx: &Tx, cart_id: Uuid) -> Result<i32> {
+pub(crate) async fn version(tx: &Tx, cart_id: Uuid) -> Result<i32> {
     row(
         tx,
         "SELECT lock_version FROM carts WHERE store_id = $1 AND id = $2",
@@ -272,8 +272,7 @@ async fn fold(
                 .collect(),
         )?,
     )?;
-    let folded = item
-        .fold_totals(delivery, &discounts, &fees, &exclusive, included)
+    let folded = ecom_types::fold_totals(item, delivery, &discounts, &fees, &exclusive, included)
         .map_err(invalid)?;
     let parts = Parts {
         discount: sum(c, discounts)?,
@@ -281,12 +280,17 @@ async fn fold(
         included: folded.included_tax,
         additional: sum(c, exclusive)?,
     };
-    let stale = if done { "FALSE" } else { "TRUE" };
+    // Only the finished fold moves the version, so overlapping recalculations of one version coexist.
+    let state = if done {
+        "totals_stale = FALSE, lock_version = lock_version + 1"
+    } else {
+        "totals_stale = TRUE"
+    };
     exec(
         tx,
         &format!(
             "UPDATE carts SET discount_total = $3, fee_total = $4, included_tax_total = $5, additional_tax_total = $6, \
-             adjustment_total = $7, total = $8, totals_stale = {stale}, lock_version = lock_version + 1, updated_at = now() \
+             adjustment_total = $7, total = $8, {state}, updated_at = now() \
              WHERE store_id = $1 AND id = $2"
         ),
         vec![
@@ -434,7 +438,12 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
             return tx.commit().await.map_err(internal);
         }
         if version(&tx, cart_id).await? != held {
+            // An overlapping recalculation may have finished the newer version.
+            let done = !is_stale(&tx, cart_id).await?;
             tx.rollback().await.map_err(internal)?;
+            if done {
+                return Ok(());
+            }
             continue;
         }
         ports
@@ -445,6 +454,12 @@ pub async fn recalculate(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: U
         fold(&tx, cart_id, c, &rows, true).await?;
         write_lines(&tx, &purchase, c, &rows, &quotes).await?;
         return tx.commit().await.map_err(internal);
+    }
+    let read = db.begin_read(ctx).await.map_err(internal)?;
+    let owed = is_stale(&read, cart_id).await?;
+    read.commit().await.map_err(internal)?;
+    if !owed {
+        return Ok(());
     }
     Err(WorkflowError::new(
         "concurrent_update",

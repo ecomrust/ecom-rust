@@ -351,6 +351,50 @@ async fn product_rule_line_discount_and_free_shipping() {
 }
 
 #[tokio::test]
+async fn free_shipping_skips_free_delivery() {
+    let shop = Shop::new("USD").await;
+    let p = shop
+        .promotion(
+            json!({"name": "Ship", "kind": "automatic", "actions": [{"kind": "free_shipping"}]}),
+        )
+        .await;
+    let mut purchase = cart("USD", vec![line(Uuid::now_v7(), "10.00")]);
+    let shipment = |cost: &str| FulfillmentView {
+        id: Uuid::now_v7(),
+        fulfillment_type: "shipping".into(),
+        currency: "USD".into(),
+        cost: cost.into(),
+        selected_delivery_rate_id: None,
+        delivery_rates: Vec::new(),
+    };
+    purchase.fulfillments.push(shipment("0.00"));
+    assert!(shop.evaluate(&purchase).await.is_empty());
+    let tx = shop.tx().await;
+    assert!(
+        !Pricing::default()
+            .eligible(&tx, &purchase, p.id)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    let paid = shipment("4.00");
+    let paid_id = paid.id;
+    purchase.fulfillments.push(paid);
+    let out = shop.evaluate(&purchase).await;
+    assert_eq!(amounts(&out), ["4.00"]);
+    assert_eq!(out[0].target, AdjustmentTarget::Fulfillment(paid_id));
+    let tx = shop.tx().await;
+    assert!(
+        Pricing::default()
+            .eligible(&tx, &purchase, p.id)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
 async fn discounts_round_to_currency_decimals_and_clamp() {
     let shop = Shop::new("JPY").await;
     shop.promotion(json!({"name": "Yen", "kind": "automatic", "actions": [percent("15")]}))
@@ -1017,6 +1061,17 @@ mod taxes {
             ("2.00", "0.1", false)
         );
         assert_eq!(q.country_code.as_deref(), Some("US"));
+        assert_eq!(q.label, "Sales 10%");
+        let mut tx = shop.tx().await;
+        let hidden = serde_json::from_value(json!({"show_rate_in_label": false})).unwrap();
+        ecom_pricing::update_tax_rate(&mut tx, rate.id, hidden)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            pricing.taxes(&shop.ctx, &req).await.unwrap()[0].label,
+            "Sales"
+        );
         assert_eq!(q.tax_rate_id, Some(rate.id));
         assert_eq!(shop.stored_taxes(req.owner, &quotes).await, ["2.0000"]);
         assert_eq!(shop.stored_taxes(req.owner, &quotes).await, ["2.0000"]);

@@ -62,6 +62,27 @@ pub async fn refresh_delivery(
     Err(WorkflowError::new("concurrent_update", "cart keeps changing"))
 }
 
+/// Recomputes an editable cart's totals so tax, promotion, and surcharge changes apply.
+/// Completed carts and carts a completion holds are left alone. Callers hold no transaction.
+pub async fn refresh_totals(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+) -> Result<(), WorkflowError> {
+    let mut tx = db.begin(ctx).await.map_err(internal)?;
+    lock_cart(&mut tx, cart_id).await?;
+    if !editable(&tx, ports, cart_id).await? {
+        return tx.commit().await.map_err(internal);
+    }
+    // Joining a pending recalculation keeps overlapping requests from restarting each other.
+    if !crate::totals::is_stale(&tx, cart_id).await? {
+        crate::totals::mark_stale(&tx, cart_id).await?;
+    }
+    tx.commit().await.map_err(internal)?;
+    refresh_delivery(db, ports, ctx, cart_id).await
+}
+
 async fn quote_delivery(
     db: &Db,
     ports: &Ports,
@@ -267,6 +288,14 @@ pub(crate) const STALE: &str = "delivery_quote_stale";
 pub async fn delivery_stale(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<bool, WorkflowError> {
     Ok((crate::totals::is_stale(tx, cart_id).await? || ports.fulfillment.is_stale(tx, cart_id).await?)
         && editable(tx, ports, cart_id).await?)
+}
+
+/// Whether `body` was read stale or the cart is stale now.
+pub async fn body_stale(tx: &Tx, ports: &Ports, body: &CartBody) -> Result<bool, WorkflowError> {
+    if body.totals_stale {
+        return editable(tx, ports, body.id).await;
+    }
+    delivery_stale(tx, ports, body.id).await
 }
 
 /// The cart as completion sees it, or `STALE` when its delivery quote is out of date.

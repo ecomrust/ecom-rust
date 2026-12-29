@@ -161,18 +161,6 @@ impl Money {
         Self::new(amount, self.currency)
     }
 
-    /// [`fold_totals`] with this amount as the item total.
-    pub fn fold_totals(
-        self,
-        delivery: Money,
-        discounts: &[Money],
-        fees: &[Money],
-        exclusive_tax: &[Money],
-        included_tax: Money,
-    ) -> Result<TotalsFold, MoneyError> {
-        fold_totals(self, delivery, discounts, fees, exclusive_tax, included_tax)
-    }
-
     pub fn to_minor_units(self) -> Result<i64, MoneyError> {
         if self.amount.scale() > self.currency.exponent() {
             return Err(MoneyError::TooManyDecimals);

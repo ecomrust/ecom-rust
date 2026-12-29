@@ -855,8 +855,7 @@ impl OrderPort for Orders {
         let fees = list(rows.fees.iter().map(|f| &f.amount).collect())?;
         let exclusive = list(rows.taxes.iter().filter(|t| !t.included).map(|t| &t.amount).collect())?;
         let included = sum(&list(rows.taxes.iter().filter(|t| t.included).map(|t| &t.amount).collect())?)?;
-        let folded = money(&body.item_total)?
-            .fold_totals(money(&body.delivery_total)?, &discounts, &fees, &exclusive, included)
+        let folded = ecom_types::fold_totals(money(&body.item_total)?, money(&body.delivery_total)?, &discounts, &fees, &exclusive, included)
             .map_err(invalid)?;
         let (discount, fee, tax) = (sum(&discounts)?, sum(&fees)?, sum(&exclusive)?);
         let adjustment = fee.checked_add(tax).and_then(|a| a.checked_sub(discount)).map_err(invalid)?;
@@ -892,7 +891,8 @@ impl OrderPort for Orders {
             Dialect::Sqlite => format!("UPDATE orders SET {sets}, lock_version = lock_version + 1, updated_at = datetime('now') WHERE store_id = ?1 AND id = ?2"),
         };
         tx.conn().execute_raw(Statement::from_sql_and_values(backend(dialect), sql, values)).await.map_err(db_err)?;
-        self.refresh_status(tx, ports, id).await
+        self.refresh_status(tx, ports, id).await?;
+        refresh_payment_status(tx, id).await
     }
 
     async fn refresh_status(&self, tx: &mut Tx, ports: &Ports, id: Uuid) -> Result<(), WorkflowError> {
