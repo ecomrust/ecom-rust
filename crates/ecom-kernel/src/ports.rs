@@ -263,6 +263,7 @@ pub trait InventoryPort: Send + Sync {
         tenant: &TenantContext,
         items: &[StockQuery],
     ) -> Result<Vec<StockAnswer>, WorkflowError>;
+    /// Replace every hold `owner` has with `items`.
     async fn reserve(
         &self,
         tx: &mut Tx,
@@ -332,13 +333,20 @@ pub trait OrderPort: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait PaymentPort: Send + Sync {
-    async fn process(&self, tx: &mut Tx, owner: Uuid) -> Result<PaymentOutcome, WorkflowError>;
+    /// Process owns its transactions, so callers hold none while the provider runs.
+    async fn process(
+        &self,
+        ctx: &TenantContext,
+        owner: Uuid,
+    ) -> Result<PaymentOutcome, WorkflowError>;
     async fn available_methods(
         &self,
         tenant: &TenantContext,
         purchase: &PurchaseView,
     ) -> Result<Vec<MethodOffer>, WorkflowError>;
     async fn requirements(&self, tx: &Tx, owner: Uuid) -> Result<Vec<Requirement>, WorkflowError>;
+    /// Bring the order's checkout payment in line with the order total and require full coverage.
+    async fn sync_owner(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError>;
 }
 
 /// Thin delivery seam for first-slice checkout. Rates, pickup, and tracking wait.
@@ -639,7 +647,11 @@ impl OrderPort for Unimplemented {
 
 #[async_trait::async_trait]
 impl PaymentPort for Unimplemented {
-    async fn process(&self, _tx: &mut Tx, _owner: Uuid) -> Result<PaymentOutcome, WorkflowError> {
+    async fn process(
+        &self,
+        _ctx: &TenantContext,
+        _owner: Uuid,
+    ) -> Result<PaymentOutcome, WorkflowError> {
         Err(missing("PaymentPort"))
     }
     async fn available_methods(
@@ -654,6 +666,9 @@ impl PaymentPort for Unimplemented {
         _tx: &Tx,
         _owner: Uuid,
     ) -> Result<Vec<Requirement>, WorkflowError> {
+        Err(missing("PaymentPort"))
+    }
+    async fn sync_owner(&self, _tx: &mut Tx, _owner: Uuid) -> Result<(), WorkflowError> {
         Err(missing("PaymentPort"))
     }
 }

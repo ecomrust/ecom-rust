@@ -16,6 +16,29 @@ pub fn uuid_val(dialect: Dialect, id: Uuid) -> Value {
     }
 }
 
+pub fn opt_uuid(
+    dialect: Dialect,
+    row: &sea_orm::QueryResult,
+    col: &str,
+) -> Result<Option<Uuid>, String> {
+    if let Ok(raw) = row.try_get::<Option<Uuid>>("", col) {
+        return Ok(raw);
+    }
+    if let Ok(raw) = row.try_get::<Option<String>>("", col) {
+        return match raw {
+            Some(raw) => Uuid::parse_str(&raw).map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        };
+    }
+    if let Ok(raw) = row.try_get::<Option<Vec<u8>>>("", col) {
+        return match raw {
+            Some(raw) => Uuid::from_slice(&raw).map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        };
+    }
+    parse_uuid(dialect, row, col).map(Some)
+}
+
 pub fn parse_uuid(dialect: Dialect, row: &sea_orm::QueryResult, col: &str) -> Result<Uuid, String> {
     match dialect {
         Dialect::Postgres => {

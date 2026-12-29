@@ -4,11 +4,12 @@ mod sql;
 mod token;
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
 use ecom_kernel::ports::dto::{PurchaseView, Requirement, StockLine, WorkflowError};
 use ecom_kernel::ports::{CartPort, Ports};
-use ecom_kernel::Tx;
+use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
 use rust_decimal::Decimal;
 use sea_orm::{ConnectionTrait, Statement};
@@ -176,25 +177,31 @@ pub async fn add_item(
     quantity: i32,
 ) -> Result<CartBody, WorkflowError> {
     if quantity <= 0 || quantity > 1_000_000 {
-        return Err(WorkflowError::new("validation_error", "quantity is invalid"));
+        return Err(WorkflowError::new(
+            "validation_error",
+            "quantity is invalid",
+        ));
     }
-    lock_cart(tx, cart_id).await?;
+    guard_edit(tx, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
-    let variants = ports
-        .catalog_domain
-        .variants(tx, &[variant_id])
-        .await?;
+    let variants = ports.catalog_domain.variants(tx, &[variant_id]).await?;
     let Some(variant) = variants.get(&variant_id) else {
-        return Err(WorkflowError::new("not_orderable", "variant is not orderable"));
+        return Err(WorkflowError::new(
+            "not_orderable",
+            "variant is not orderable",
+        ));
     };
     let visible = ports
         .catalog_domain
         .visible_products(tx, channel_id, &[variant.product_id])
         .await?;
     if !visible.contains(&variant.product_id) {
-        return Err(WorkflowError::new("not_orderable", "variant is not orderable"));
+        return Err(WorkflowError::new(
+            "not_orderable",
+            "variant is not orderable",
+        ));
     }
     let prices = ports.pricing.base_prices(tx, &[variant_id]).await?;
     let price = prices
@@ -207,13 +214,27 @@ pub async fn add_item(
     // Availability opens its own read transaction. SQLite serializes writers, so
     // the stock check stays on this cart transaction.
     if stock_short(tx, cart_id, variant_id, wanted).await? {
-        return Err(WorkflowError::new("out_of_stock", "variant is out of stock"));
+        return Err(WorkflowError::new(
+            "out_of_stock",
+            "variant is out of stock",
+        ));
     }
     let name = product_name(tx, variant.product_id).await?;
     if existing > 0 {
         set_line_qty(tx, cart_id, variant_id, wanted).await?;
     } else {
-        insert_line(tx, cart_id, variant_id, variant.product_id, quantity, &price, &cart.currency, &name, variant.sku.as_deref()).await?;
+        insert_line(
+            tx,
+            cart_id,
+            variant_id,
+            variant.product_id,
+            quantity,
+            &price,
+            &cart.currency,
+            &name,
+            variant.sku.as_deref(),
+        )
+        .await?;
     }
     recalculate(tx, cart_id).await?;
     if in_checkout(&cart) {
@@ -228,7 +249,7 @@ pub async fn update(
     cart_id: Uuid,
     patch: UpdateCart,
 ) -> Result<CartBody, WorkflowError> {
-    lock_cart(tx, cart_id).await?;
+    guard_edit(tx, cart_id).await?;
     if let Some(email) = patch.email.as_deref() {
         let email = email.trim().to_ascii_lowercase();
         if email.is_empty() || email.len() > 254 || !email.contains('@') {
@@ -320,7 +341,7 @@ pub async fn associate(
     customer_id: Uuid,
     email: &str,
 ) -> Result<CartBody, WorkflowError> {
-    lock_cart(tx, cart_id).await?;
+    guard_edit(tx, cart_id).await?;
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
@@ -381,7 +402,9 @@ async fn market_locale(tx: &Tx, market_id: Uuid) -> Result<(String, String), Wor
         Dialect::Postgres => {
             "SELECT currency, default_locale FROM markets WHERE store_id = $1::uuid AND id = $2::uuid"
         }
-        Dialect::Sqlite => "SELECT currency, default_locale FROM markets WHERE store_id = ? AND id = ?",
+        Dialect::Sqlite => {
+            "SELECT currency, default_locale FROM markets WHERE store_id = ? AND id = ?"
+        }
     };
     let row = tx
         .conn()
@@ -398,7 +421,8 @@ async fn market_locale(tx: &Tx, market_id: Uuid) -> Result<(String, String), Wor
         .ok_or_else(|| WorkflowError::new("not_found", "market was not found"))?;
     Ok((
         row.try_get("", "currency").map_err(db_err)?,
-        row.try_get("", "default_locale").unwrap_or_else(|_| "en".into()),
+        row.try_get("", "default_locale")
+            .unwrap_or_else(|_| "en".into()),
     ))
 }
 
@@ -437,7 +461,224 @@ async fn load_access(tx: &Tx, cart_id: Uuid) -> Result<Option<AccessRow>, Workfl
     }))
 }
 
+fn stmt(tx: &Tx, postgres: &str, sqlite: &str, id: Uuid) -> Statement {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => postgres,
+        Dialect::Sqlite => sqlite,
+    };
+    Statement::from_sql_and_values(
+        backend(tx.dialect()),
+        sql,
+        [
+            uuid_val(tx.dialect(), tx.store_id()),
+            uuid_val(tx.dialect(), id),
+        ],
+    )
+}
+
+async fn exists(tx: &Tx, statement: Statement) -> Result<bool, WorkflowError> {
+    Ok(tx
+        .conn()
+        .query_one_raw(statement)
+        .await
+        .map_err(db_err)?
+        .is_some())
+}
+
+/// Lock the cart and refuse edits while it is completed or being completed.
+async fn guard_edit(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    lock_cart(tx, cart_id).await?;
+    let completed = stmt(
+        tx,
+        "SELECT id FROM carts WHERE store_id = $1::uuid AND id = $2::uuid AND completed_at IS NOT NULL",
+        "SELECT id FROM carts WHERE store_id = ? AND id = ? AND completed_at IS NOT NULL",
+        cart_id,
+    );
+    if exists(tx, completed).await? {
+        return Err(WorkflowError::new("cart_completed", "cart is completed"));
+    }
+    let order = tx
+        .conn()
+        .query_one_raw(stmt(
+            tx,
+            "SELECT id FROM orders WHERE store_id = $1::uuid AND cart_id = $2::uuid",
+            "SELECT id FROM orders WHERE store_id = ? AND cart_id = ?",
+            cart_id,
+        ))
+        .await
+        .map_err(db_err)?;
+    let in_progress = || WorkflowError::new("completion_in_progress", "checkout is in progress");
+    match order {
+        Some(row) => {
+            let order_id = parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?;
+            lock_order(tx, order_id).await?;
+            if order_status(tx, order_id).await? != "draft" {
+                return Err(WorkflowError::new("cart_completed", "cart is completed"));
+            }
+            if payment_succeeded(tx, order_id).await? {
+                return Err(WorkflowError::new(
+                    "cart_locked_by_payment",
+                    "cart is locked by its payment",
+                ));
+            }
+            if draft_is_live(tx, cart_id, order_id).await? {
+                return Err(in_progress());
+            }
+            rollback_draft(tx, cart_id, order_id).await?;
+            let still = stmt(
+                tx,
+                "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
+                "SELECT id FROM orders WHERE store_id = ? AND id = ?",
+                order_id,
+            );
+            if exists(tx, still).await? {
+                return Err(in_progress());
+            }
+        }
+        None => {
+            if claim_is_fresh(tx, cart_id).await? {
+                return Err(in_progress());
+            }
+            let held = stmt(
+                tx,
+                "SELECT id FROM payments WHERE store_id = $1::uuid AND cart_id = $2::uuid \
+                 AND status IN ('processing', 'pending', 'completed') LIMIT 1",
+                "SELECT id FROM payments WHERE store_id = ? AND cart_id = ? \
+                 AND status IN ('processing', 'pending', 'completed') LIMIT 1",
+                cart_id,
+            );
+            if exists(tx, held).await? {
+                return Err(WorkflowError::new(
+                    "cart_locked_by_payment",
+                    "cart is locked by its payment",
+                ));
+            }
+            clear_claim(tx, cart_id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn claim_is_fresh(tx: &Tx, cart_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = stmt(
+        tx,
+        "SELECT id FROM carts WHERE store_id = $1::uuid AND id = $2::uuid \
+         AND completing_at > now() - interval '5 minutes'",
+        "SELECT id FROM carts WHERE store_id = ? AND id = ? \
+         AND completing_at > datetime('now', '-5 minutes')",
+        cart_id,
+    );
+    exists(tx, sql).await
+}
+
+async fn payment_in_flight(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = stmt(
+        tx,
+        "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'processing' LIMIT 1",
+        "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status = 'processing' LIMIT 1",
+        order_id,
+    );
+    exists(tx, sql).await
+}
+
+/// Whether another complete may still be running this draft.
+async fn draft_is_live(tx: &Tx, cart_id: Uuid, order_id: Uuid) -> Result<bool, WorkflowError> {
+    if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
+        return Ok(true);
+    }
+    Ok(claim_is_fresh(tx, cart_id).await? && !payment_failed(tx, order_id).await?)
+}
+
+/// Discard a draft that holds no money and reopen its cart. The caller holds the cart lock.
+async fn rollback_draft(tx: &mut Tx, cart_id: Uuid, order_id: Uuid) -> Result<(), WorkflowError> {
+    let draft = stmt(
+        tx,
+        "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid AND status = 'draft'",
+        "SELECT id FROM orders WHERE store_id = ? AND id = ? AND status = 'draft'",
+        order_id,
+    );
+    if !exists(tx, draft).await? {
+        return Ok(());
+    }
+    lock_order(tx, order_id).await?;
+    let dialect = tx.dialect();
+    if dialect == Dialect::Postgres {
+        // Keep a concurrent claim from starting between this check and the move.
+        tx.conn()
+            .query_all_raw(stmt(
+                tx,
+                "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid FOR UPDATE",
+                "",
+                order_id,
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    if payment_succeeded(tx, order_id).await? || payment_in_flight(tx, order_id).await? {
+        return Ok(());
+    }
+    let values = [
+        uuid_val(dialect, cart_id),
+        uuid_val(dialect, tx.store_id()),
+        uuid_val(dialect, order_id),
+    ];
+    let move_pay = match dialect {
+        Dialect::Postgres => {
+            "UPDATE payments SET cart_id = $1::uuid, order_id = NULL, updated_at = now() \
+             WHERE store_id = $2::uuid AND order_id = $3::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE payments SET cart_id = ?, order_id = NULL, updated_at = datetime('now') \
+             WHERE store_id = ? AND order_id = ?"
+        }
+    };
+    let statements = [
+        Statement::from_sql_and_values(backend(dialect), move_pay, values),
+        stmt(
+            tx,
+            "DELETE FROM line_items WHERE store_id = $1::uuid AND order_id = $2::uuid",
+            "DELETE FROM line_items WHERE store_id = ? AND order_id = ?",
+            order_id,
+        ),
+        stmt(
+            tx,
+            "DELETE FROM orders WHERE store_id = $1::uuid AND id = $2::uuid AND status = 'draft'",
+            "DELETE FROM orders WHERE store_id = ? AND id = ? AND status = 'draft'",
+            order_id,
+        ),
+    ];
+    for statement in statements {
+        tx.conn().execute_raw(statement).await.map_err(db_err)?;
+    }
+    clear_claim(tx, cart_id).await
+}
+
+async fn clear_claim(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = stmt(
+        tx,
+        "UPDATE carts SET completing_at = NULL WHERE store_id = $1::uuid AND id = $2::uuid AND completing_at IS NOT NULL",
+        "UPDATE carts SET completing_at = NULL WHERE store_id = ? AND id = ? AND completing_at IS NOT NULL",
+        cart_id,
+    );
+    tx.conn().execute_raw(sql).await.map_err(db_err)?;
+    Ok(())
+}
+
 async fn lock_cart(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    // A SQLite SELECT takes no lock, so write the row to serialize with other writers.
+    if tx.dialect() == Dialect::Sqlite {
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                "UPDATE carts SET updated_at = updated_at WHERE store_id = ? AND id = ?",
+                [
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), cart_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
     let sql = match tx.dialect() {
         Dialect::Postgres => {
             "SELECT id FROM carts WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE"
@@ -572,7 +813,9 @@ async fn insert_line(
 
 async fn product_name(tx: &Tx, product_id: Uuid) -> Result<String, WorkflowError> {
     let sql = match tx.dialect() {
-        Dialect::Postgres => "SELECT name FROM products WHERE store_id = $1::uuid AND id = $2::uuid",
+        Dialect::Postgres => {
+            "SELECT name FROM products WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
         Dialect::Sqlite => "SELECT name FROM products WHERE store_id = ? AND id = ?",
     };
     let row = tx
@@ -596,7 +839,9 @@ async fn recalculate(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
         Dialect::Postgres => {
             "SELECT quantity, price FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid"
         }
-        Dialect::Sqlite => "SELECT quantity, price FROM line_items WHERE store_id = ? AND cart_id = ?",
+        Dialect::Sqlite => {
+            "SELECT quantity, price FROM line_items WHERE store_id = ? AND cart_id = ?"
+        }
     };
     let rows = tx
         .conn()
@@ -739,7 +984,7 @@ async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), W
             quantity: row.try_get("", "quantity").map_err(db_err)?,
         });
     }
-    ports.inventory.release(tx, cart_id).await?;
+    // reserve replaces the cart's previous holds in one locked pass.
     ports.inventory.reserve(tx, cart_id, &items).await
 }
 
@@ -770,7 +1015,8 @@ async fn load_body(tx: &Tx, cart_id: Uuid, completing: bool) -> Result<CartBody,
     let items = load_lines(tx, cart_id).await?;
     let email: Option<String> = row.try_get("", "email").ok();
     let ship_address_id = opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)?;
-    let delivery_method_id = opt_uuid(tx.dialect(), &row, "delivery_method_id").map_err(parse_err)?;
+    let delivery_method_id =
+        opt_uuid(tx.dialect(), &row, "delivery_method_id").map_err(parse_err)?;
     let total = money_text(tx.dialect(), &row, "total")?;
     let requirements = evaluate(
         tx,
@@ -864,7 +1110,9 @@ async fn evaluate(
     }
     let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
     if amount > Decimal::ZERO {
-        out.push(req("payment", "payment_required"));
+        if !has_checkout_payment(tx, cart_id).await? {
+            out.push(req("payment", "payment_required"));
+        }
         if !has_payment_method(tx).await? {
             out.push(req("payment", "payment_method_unavailable"));
         }
@@ -907,6 +1155,49 @@ fn completed_steps(current: &str) -> Vec<String> {
         .collect()
 }
 
+async fn has_checkout_payment(tx: &Tx, cart_id: Uuid) -> Result<bool, WorkflowError> {
+    // Prepare moves the payment onto the draft, so cart_id is null and order_id is set.
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT p.id FROM payments p \
+             WHERE p.store_id = $1::uuid AND p.status IN ('checkout', 'failed', 'pending', 'processing', 'completed') \
+             AND (p.cart_id = $2::uuid OR p.order_id IN ( \
+               SELECT o.id FROM orders o WHERE o.store_id = $1::uuid AND o.cart_id = $2::uuid \
+             )) LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT p.id FROM payments p \
+             WHERE p.store_id = ? AND p.status IN ('checkout', 'failed', 'pending', 'processing', 'completed') \
+             AND (p.cart_id = ? OR p.order_id IN ( \
+               SELECT o.id FROM orders o WHERE o.store_id = ? AND o.cart_id = ? \
+             )) LIMIT 1"
+        }
+    };
+    let values = if tx.dialect() == Dialect::Postgres {
+        vec![
+            uuid_val(tx.dialect(), tx.store_id()),
+            uuid_val(tx.dialect(), cart_id),
+        ]
+    } else {
+        vec![
+            uuid_val(tx.dialect(), tx.store_id()),
+            uuid_val(tx.dialect(), cart_id),
+            uuid_val(tx.dialect(), tx.store_id()),
+            uuid_val(tx.dialect(), cart_id),
+        ]
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            values,
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
 async fn has_payment_method(tx: &Tx) -> Result<bool, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
@@ -934,14 +1225,23 @@ async fn stock_short(
     variant_id: Uuid,
     quantity: i32,
 ) -> Result<bool, WorkflowError> {
+    // Expired cart holds stay counted in reserved_count until their level is next locked.
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT COALESCE(SUM(count_on_hand - allocated_count - reserved_count), 0)::bigint AS available \
-             FROM stock_levels WHERE store_id = $1::uuid AND variant_id = $2::uuid AND deleted_at IS NULL"
+            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+               SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= now() \
+             ), 0)), 0)::bigint AS available \
+             FROM stock_levels l WHERE l.store_id = $1::uuid AND l.variant_id = $2::uuid AND l.deleted_at IS NULL"
         }
         Dialect::Sqlite => {
-            "SELECT COALESCE(SUM(count_on_hand - allocated_count - reserved_count), 0) AS available \
-             FROM stock_levels WHERE store_id = ? AND variant_id = ? AND deleted_at IS NULL"
+            "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+               SELECT SUM(r.quantity) FROM stock_reservations r \
+               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+               AND r.cart_id IS NOT NULL AND r.order_id IS NULL AND r.expires_at <= datetime('now') \
+             ), 0)), 0) AS available \
+             FROM stock_levels l WHERE l.store_id = ? AND l.variant_id = ? AND l.deleted_at IS NULL"
         }
     };
     let row = tx
@@ -967,12 +1267,14 @@ async fn held_by_cart(tx: &Tx, cart_id: Uuid, variant_id: Uuid) -> Result<i32, W
         Dialect::Postgres => {
             "SELECT COALESCE(SUM(r.quantity), 0)::bigint AS quantity FROM stock_reservations r \
              JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
-             WHERE r.store_id = $1::uuid AND r.cart_id = $2::uuid AND l.variant_id = $3::uuid"
+             WHERE r.store_id = $1::uuid AND r.cart_id = $2::uuid AND l.variant_id = $3::uuid \
+             AND r.order_id IS NULL AND r.expires_at > now()"
         }
         Dialect::Sqlite => {
             "SELECT COALESCE(SUM(r.quantity), 0) AS quantity FROM stock_reservations r \
              JOIN stock_levels l ON l.store_id = r.store_id AND l.id = r.stock_level_id \
-             WHERE r.store_id = ? AND r.cart_id = ? AND l.variant_id = ?"
+             WHERE r.store_id = ? AND r.cart_id = ? AND l.variant_id = ? \
+             AND r.order_id IS NULL AND r.expires_at > datetime('now')"
         }
     };
     let row = tx
@@ -1005,12 +1307,19 @@ fn money_bind(dialect: Dialect, amount: Decimal) -> Result<sea_orm::Value, Workf
     }
 }
 
-fn money_text(dialect: Dialect, row: &sea_orm::QueryResult, col: &str) -> Result<String, WorkflowError> {
+fn money_text(
+    dialect: Dialect,
+    row: &sea_orm::QueryResult,
+    col: &str,
+) -> Result<String, WorkflowError> {
     match dialect {
         Dialect::Postgres => {
             let raw = row
                 .try_get::<String>("", col)
-                .or_else(|_| row.try_get::<Decimal>("", col).map(|d| d.normalize().to_string()))
+                .or_else(|_| {
+                    row.try_get::<Decimal>("", col)
+                        .map(|d| d.normalize().to_string())
+                })
                 .map_err(db_err)?;
             Ok(trim_amount(&raw))
         }
@@ -1053,7 +1362,8 @@ impl CartPort for Checkout {
     }
 
     async fn lock_for_edit(&self, tx: &mut Tx, id: Uuid) -> Result<PurchaseView, WorkflowError> {
-        self.lock(tx, id).await
+        guard_edit(tx, id).await?;
+        self.cart(tx, id).await
     }
 
     async fn requirements(
@@ -1070,7 +1380,565 @@ impl CartPort for Checkout {
             .collect())
     }
 
-    async fn complete_after_payment(&self, _tx: &mut Tx, _id: Uuid) -> Result<(), WorkflowError> {
-        Err(WorkflowError::unimplemented("carts.complete"))
+    async fn complete_after_payment(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+        finalize_cart(tx, id).await
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompletedOrder {
+    pub order_id: Uuid,
+    pub number: String,
+    pub status: String,
+    pub total: String,
+    pub currency: String,
+}
+
+/// Replay, preflight, prepare, pay outside a transaction, then finalize.
+pub async fn complete(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    token: Option<&str>,
+    customer_id: Option<Uuid>,
+    expected_total: Option<&str>,
+) -> Result<CompletedOrder, WorkflowError> {
+    let tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    if let Err(err) = authorize(&tx, cart_id, token, customer_id).await {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+    let seen = cart_payment(&tx, cart_id).await?;
+    match replay_complete(&tx, ports, cart_id).await {
+        Ok(Replay::Placed(placed)) => {
+            tx.commit()
+                .await
+                .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+            return Ok(placed);
+        }
+        Ok(Replay::Resume(order_id)) => {
+            tx.commit()
+                .await
+                .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+            return finish_order(db, ports, ctx, cart_id, order_id).await;
+        }
+        Ok(Replay::None) => {}
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    }
+    let body = match load_body(&tx, cart_id, true).await {
+        Ok(body) => body,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+    if let Some(expected) = expected_total {
+        if trim_amount(expected) != body.total {
+            let _ = tx.rollback().await;
+            return Err(WorkflowError::new("cart_changed", "cart total changed"));
+        }
+    }
+    if !body.requirements.is_empty() {
+        // An overlapping complete may have finished this cart since the first replay check.
+        match replay_complete(&tx, ports, cart_id).await {
+            Ok(Replay::None) => {}
+            Ok(Replay::Placed(placed)) => {
+                let _ = tx.rollback().await;
+                return Ok(placed);
+            }
+            Ok(Replay::Resume(order_id)) => {
+                let _ = tx.rollback().await;
+                return finish_order(db, ports, ctx, cart_id, order_id).await;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
+        let _ = tx.rollback().await;
+        return Err(WorkflowError::new(
+            "checkout_incomplete",
+            "checkout requirements are unmet",
+        ));
+    }
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+
+    let mut tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    lock_cart(&mut tx, cart_id).await?;
+    authorize(&tx, cart_id, token, customer_id).await?;
+    match replay_complete(&tx, ports, cart_id).await? {
+        Replay::Placed(placed) => {
+            tx.commit()
+                .await
+                .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+            return Ok(placed);
+        }
+        Replay::Resume(order_id) => {
+            tx.commit()
+                .await
+                .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+            return finish_order(db, ports, ctx, cart_id, order_id).await;
+        }
+        Replay::None => {}
+    }
+    let mut live = None;
+    if let Some(existing) = ports.order.for_cart(&tx, cart_id).await? {
+        if draft_is_live(&tx, cart_id, existing.order_id).await? {
+            live = Some(existing);
+        } else {
+            rollback_draft(&mut tx, cart_id, existing.order_id).await?;
+        }
+    }
+    let draft = match live {
+        Some(existing) => existing,
+        None => {
+            // An overlapping complete may have already failed this payment since preflight.
+            if let Some(seen) = &seen {
+                let now = cart_payment(&tx, cart_id).await?;
+                if now.is_some_and(|now| now.failed_since(seen)) {
+                    let _ = tx.rollback().await;
+                    return Err(WorkflowError::new("payment_failed", "payment failed"));
+                }
+            }
+            // Edits may have landed between preflight and this lock.
+            let locked = load_body(&tx, cart_id, true).await?;
+            if locked.total != body.total {
+                let _ = tx.rollback().await;
+                return Err(WorkflowError::new("cart_changed", "cart total changed"));
+            }
+            if !locked.requirements.is_empty() {
+                let _ = tx.rollback().await;
+                return Err(WorkflowError::new(
+                    "checkout_incomplete",
+                    "checkout requirements are unmet",
+                ));
+            }
+            let view = ports.cart.cart(&tx, cart_id).await?;
+            mark_completing(&mut tx, cart_id).await?;
+            ports.order.create_from_cart(&mut tx, &view).await?
+        }
+    };
+    ports.payment.sync_owner(&mut tx, draft.order_id).await?;
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+
+    // Payments owns the claim and outcome transactions and holds none during the provider call.
+    let mut backoff = Duration::from_millis(50);
+    let outcome = loop {
+        let outcome = match ports.payment.process(ctx, draft.order_id).await {
+            Ok(outcome) => outcome,
+            Err(err) if err.code == "payment_failed" => {
+                abandon_draft(db, ctx, cart_id, draft.order_id).await?;
+                return Err(err);
+            }
+            Err(err) if err.code == "no_payment_found" => {
+                // Another complete of this draft saw the payment fail and discarded it.
+                if abandon_draft(db, ctx, cart_id, draft.order_id).await? {
+                    return Err(err);
+                }
+                return Err(WorkflowError::new("payment_failed", "payment failed"));
+            }
+            Err(err) => return Err(err),
+        };
+        if outcome.status != "processing" || outcome.outcome_unknown {
+            break outcome;
+        }
+        // Another complete holds this claim. Wait with no transaction or pooled connection,
+        // until it settles or payments turns an abandoned claim into an unknown outcome.
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(1));
+    };
+    if outcome.outcome_unknown {
+        return Err(WorkflowError::new(
+            "provider_outcome_unknown",
+            "payment outcome is unknown",
+        ));
+    }
+    if outcome.status != "pending" && outcome.status != "completed" && outcome.status != "covered" {
+        abandon_draft(db, ctx, cart_id, draft.order_id).await?;
+        return Err(WorkflowError::new("payment_failed", "payment failed"));
+    }
+
+    finish_order(db, ports, ctx, cart_id, draft.order_id).await
+}
+
+/// Roll back a failed draft. Returns whether the draft still existed.
+async fn abandon_draft(
+    db: &Db,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    order_id: Uuid,
+) -> Result<bool, WorkflowError> {
+    let mut tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    lock_cart(&mut tx, cart_id).await?;
+    let found = exists(
+        &tx,
+        stmt(
+            &tx,
+            "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid",
+            "SELECT id FROM orders WHERE store_id = ? AND id = ?",
+            order_id,
+        ),
+    )
+    .await?;
+    rollback_draft(&mut tx, cart_id, order_id).await?;
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    Ok(found)
+}
+
+enum Replay {
+    None,
+    Placed(CompletedOrder),
+    Resume(Uuid),
+}
+
+async fn finish_order(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    order_id: Uuid,
+) -> Result<CompletedOrder, WorkflowError> {
+    let mut tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    lock_cart(&mut tx, cart_id).await?;
+    lock_order(&mut tx, order_id).await?;
+    let status = order_status(&tx, order_id).await?;
+    if status == "placed" || status == "canceled" {
+        let placed = load_placed(&tx, order_id).await?;
+        tx.commit()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        return Ok(placed);
+    }
+    let items = stock_items(&tx, order_id).await?;
+    ports.inventory.allocate(&mut tx, order_id, &items).await?;
+    ports.order.complete(&mut tx, order_id).await?;
+    finalize_cart(&mut tx, cart_id).await?;
+    let placed = load_placed(&tx, order_id).await?;
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    Ok(placed)
+}
+
+async fn replay_complete(tx: &Tx, ports: &Ports, cart_id: Uuid) -> Result<Replay, WorkflowError> {
+    let Some(found) = ports.order.for_cart(tx, cart_id).await? else {
+        return Ok(Replay::None);
+    };
+    let status = match order_status(tx, found.order_id).await {
+        // An unlocked read can lose the draft to another request; the locked path decides.
+        Err(err) if err.code == "not_found" => return Ok(Replay::None),
+        status => status?,
+    };
+    if status == "placed" || status == "canceled" {
+        return Ok(Replay::Placed(load_placed(tx, found.order_id).await?));
+    }
+    if payment_unknown(tx, found.order_id).await? {
+        return Err(WorkflowError::new(
+            "provider_outcome_unknown",
+            "payment outcome is unknown",
+        ));
+    }
+    if status == "draft" && payment_succeeded(tx, found.order_id).await? {
+        return Ok(Replay::Resume(found.order_id));
+    }
+    Ok(Replay::None)
+}
+
+struct PaymentAttempt {
+    id: Uuid,
+    attempt: i32,
+    failed: bool,
+}
+
+impl PaymentAttempt {
+    fn failed_since(&self, seen: &PaymentAttempt) -> bool {
+        self.id == seen.id && self.failed && (self.attempt > seen.attempt || !seen.failed)
+    }
+}
+
+/// The cart's current payment and its latest attempt, whether on the cart or its draft.
+async fn cart_payment(tx: &Tx, cart_id: Uuid) -> Result<Option<PaymentAttempt>, WorkflowError> {
+    let dialect = tx.dialect();
+    let store = uuid_val(dialect, tx.store_id());
+    let cart = uuid_val(dialect, cart_id);
+    let statement = match dialect {
+        Dialect::Postgres => Statement::from_sql_and_values(
+            backend(dialect),
+            "SELECT p.id, p.attempt, p.status FROM payments p \
+             WHERE p.store_id = $1::uuid AND p.status <> 'void' \
+             AND (p.cart_id = $2::uuid OR p.order_id IN ( \
+               SELECT o.id FROM orders o WHERE o.store_id = $1::uuid AND o.cart_id = $2::uuid \
+             )) ORDER BY p.created_at DESC, p.id DESC LIMIT 1",
+            [store, cart],
+        ),
+        Dialect::Sqlite => Statement::from_sql_and_values(
+            backend(dialect),
+            "SELECT p.id, p.attempt, p.status FROM payments p \
+             WHERE p.store_id = ? AND p.status <> 'void' \
+             AND (p.cart_id = ? OR p.order_id IN ( \
+               SELECT o.id FROM orders o WHERE o.store_id = ? AND o.cart_id = ? \
+             )) ORDER BY p.created_at DESC, p.id DESC LIMIT 1",
+            [store.clone(), cart.clone(), store, cart],
+        ),
+    };
+    let Some(row) = tx.conn().query_one_raw(statement).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("", "status").map_err(db_err)?;
+    Ok(Some(PaymentAttempt {
+        id: parse_uuid(dialect, &row, "id").map_err(parse_err)?,
+        attempt: row.try_get("", "attempt").map_err(db_err)?,
+        failed: status == "failed",
+    }))
+}
+
+async fn payment_failed(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'failed' LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status = 'failed' LIMIT 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
+async fn order_status(tx: &Tx, order_id: Uuid) -> Result<String, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT status FROM orders WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => "SELECT status FROM orders WHERE store_id = ? AND id = ?",
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_found", "order was not found"))?;
+    row.try_get("", "status").map_err(db_err)
+}
+
+async fn lock_order(tx: &mut Tx, order_id: Uuid) -> Result<(), WorkflowError> {
+    // SQLite lock_cart is a plain SELECT, so finalize takes a write on the order row.
+    if tx.dialect() == Dialect::Sqlite {
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                "UPDATE orders SET updated_at = updated_at WHERE store_id = ? AND id = ?",
+                [
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), order_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        return Ok(());
+    }
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            "SELECT id FROM orders WHERE store_id = $1::uuid AND id = $2::uuid FOR UPDATE",
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    if row.is_none() {
+        return Err(WorkflowError::new("not_found", "order was not found"));
+    }
+    Ok(())
+}
+
+async fn payment_succeeded(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status IN ('pending', 'completed') LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status IN ('pending', 'completed') LIMIT 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
+async fn payment_unknown(tx: &Tx, order_id: Uuid) -> Result<bool, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM payments WHERE store_id = $1::uuid AND order_id = $2::uuid AND status = 'processing' AND outcome_unknown LIMIT 1"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM payments WHERE store_id = ? AND order_id = ? AND status = 'processing' AND outcome_unknown = 1 LIMIT 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(row.is_some())
+}
+
+async fn mark_completing(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE carts SET completing_at = now(), updated_at = now() WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE carts SET completing_at = datetime('now'), updated_at = datetime('now') WHERE store_id = ? AND id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn finalize_cart(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE carts SET completed_at = now(), completing_at = NULL, updated_at = now() \
+             WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE carts SET completed_at = datetime('now'), completing_at = NULL, updated_at = datetime('now') \
+             WHERE store_id = ? AND id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn stock_items(tx: &Tx, order_id: Uuid) -> Result<Vec<StockLine>, WorkflowError> {
+    let rows = tx
+        .conn()
+        .query_all_raw(stmt(
+            tx,
+            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND order_id = $2::uuid ORDER BY id",
+            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND order_id = ? ORDER BY id",
+            order_id,
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(StockLine {
+            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
+            quantity: row.try_get("", "quantity").map_err(db_err)?,
+        });
+    }
+    Ok(items)
+}
+
+async fn load_placed(tx: &Tx, order_id: Uuid) -> Result<CompletedOrder, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT number, status, total, currency FROM orders WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        Dialect::Sqlite => {
+            "SELECT number, status, total, currency FROM orders WHERE store_id = ? AND id = ?"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), order_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| WorkflowError::new("not_found", "order was not found"))?;
+    Ok(CompletedOrder {
+        order_id,
+        number: row.try_get("", "number").map_err(db_err)?,
+        status: row.try_get("", "status").map_err(db_err)?,
+        total: money_text(tx.dialect(), &row, "total")?,
+        currency: row.try_get("", "currency").map_err(db_err)?,
+    })
 }
