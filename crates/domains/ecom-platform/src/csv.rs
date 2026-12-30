@@ -1166,7 +1166,11 @@ pub async fn purge_uploads(db: &Db, ports: &Ports, tenant: &TenantContext) -> Re
     let before = sql::unix_now() - UNATTACHED_RETENTION;
     loop {
         let tx = db.begin_read(tenant).await.map_err(internal)?;
-        let ids = ports.file.abandoned_csv(&tx, before).await?;
+        let ids = match ports.file.abandoned_csv(&tx, before).await {
+            // A file store without CSV support has no uploads to purge.
+            Err(err) if err.code == "port_unimplemented" => Vec::new(),
+            found => found?,
+        };
         sql::commit(tx).await?;
         if ids.is_empty() {
             return Ok(());
