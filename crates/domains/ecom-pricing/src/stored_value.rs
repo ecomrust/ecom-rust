@@ -1098,6 +1098,10 @@ pub(crate) async fn refund(tx: &mut Tx, d: &StoreCreditDraw, payment: Uuid, refu
     for r in all(tx, "SELECT amount FROM store_credit_events WHERE store_id = $1 AND authorization_code = $2 AND action = 'credit'", args![code.clone()]).await? {
         back += stored(tx, &r, "amount", c.amount.currency)?.amount;
     }
+    if back >= captured.amount {
+        record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
+        return Ok(());
+    }
     if back + value.amount > captured.amount {
         return Err(err("refund_amount_exceeds_balance", "refund exceeds the spent store credit"));
     }
