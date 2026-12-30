@@ -5230,6 +5230,69 @@ async fn partial_receipt_refund_still_allows_later_receive() {
 }
 
 #[tokio::test]
+async fn two_line_return_refunds_only_received_lines() {
+    let shop = shop("return-two-line@example.com", "Two Line Return").await;
+    let first = live_variant(&shop, "First Tote", 4).await;
+    let second = live_variant(&shop, "Second Tote", 4).await;
+    let (cart, token) = fill_cart(&shop, first, 1).await;
+    assert_eq!(
+        as_store(&shop, "POST", &format!("/carts/{cart}/items"), &token, Some(serde_json::json!({"variant_id": second, "quantity": 1}))).await.0,
+        200
+    );
+    pay(&shop, &cart, &token, false).await;
+    let (status, placed) = complete(&shop, &cart, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = placed["order"]["id"].as_str().unwrap().to_string();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &order).await, None).await.unwrap();
+    let (status, shipped) = fulfill(&shop, &order).await;
+    assert_eq!(status, 200, "{shipped}");
+    let items = shipped["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{shipped}");
+    let created = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns"),
+        Some(serde_json::json!({"items": [
+            {"fulfillment_item_id": items[0]["id"], "quantity": 1},
+            {"fulfillment_item_id": items[1]["id"], "quantity": 1}
+        ]})),
+    )
+    .await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    let first_line = created.1["lines"][0]["id"].as_str().unwrap().to_string();
+    let second_line = created.1["lines"][1]["id"].as_str().unwrap().to_string();
+    let received = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/receive"),
+        Some(serde_json::json!({"items": [{"line_id": first_line, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(received.0, 200, "{}", received.1);
+    assert_eq!(received.1["refund_total"], "18.00", "{}", received.1);
+    assert_eq!(received.1["refundable_total"], "18.00", "{}", received.1);
+    let refunded = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(refunded.0, 200, "{}", refunded.1);
+    assert_eq!(refunded.1["status"], "received", "{}", refunded.1);
+    assert_eq!(refunded.1["settlement_amount"], "18.00", "{}", refunded.1);
+    let later = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/receive"),
+        Some(serde_json::json!({"items": [{"line_id": second_line, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(later.0, 200, "{}", later.1);
+    assert_eq!(later.1["refundable_total"], "18.00", "{}", later.1);
+    let closed = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(closed.0, 200, "{}", closed.1);
+    assert_eq!(closed.1["status"], "refunded", "{}", closed.1);
+    assert_eq!(closed.1["settlement_amount"], "36.00", "{}", closed.1);
+}
+#[tokio::test]
 async fn split_refund_keeps_failed_sibling_visible() {
     let shop = shop("return-split@example.com", "Return Split").await;
     let variant = live_variant(&shop, "Split Tote", 4).await;

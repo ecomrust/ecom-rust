@@ -205,7 +205,7 @@ fn line_from(tx: &Tx, row: &sea_orm::QueryResult, currency: CurrencyCode) -> Res
 }
 
 fn line_value(line: &ReturnLine, currency: CurrencyCode) -> Result<Decimal> {
-    line_share(line, currency, if line.received_quantity > 0 { line.received_quantity } else { line.quantity })
+    line_share(line, currency, line.received_quantity)
 }
 
 fn line_full(line: &ReturnLine, currency: CurrencyCode) -> Result<Decimal> {
