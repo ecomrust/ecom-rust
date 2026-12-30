@@ -101,3 +101,45 @@ pub(crate) async fn consume(
     }
     Ok(())
 }
+
+/// Put returned units back on hand. Untracked variants are skipped.
+pub(crate) async fn restock(
+    tx: &mut Tx,
+    order: Uuid,
+    items: &[StockLine],
+    reason: &str,
+) -> Result<(), WorkflowError> {
+    let items = tracked(tx, items).await?;
+    let mut wanted: BTreeMap<(Uuid, Uuid), i32> = BTreeMap::new();
+    for item in &items {
+        if item.quantity <= 0 {
+            return Err(WorkflowError::new("validation_error", "quantity is invalid"));
+        }
+        let location = match item.location_id {
+            Some(location) => location,
+            None => ensure_default_location(tx).await?,
+        };
+        let total = wanted.entry((item.variant_id, location)).or_default();
+        *total = total.checked_add(item.quantity).ok_or_else(|| {
+            WorkflowError::new("quantity_overflow", "stock quantity is too large")
+        })?;
+    }
+    let pairs: Vec<(Uuid, Uuid)> = wanted.keys().copied().collect();
+    let locked = crate::lock_or_create(tx, &pairs).await?;
+    let mut levels: Vec<(Uuid, Uuid, i32)> = wanted
+        .into_iter()
+        .map(|((variant, location), quantity)| (variant, locked[&(variant, location)], quantity))
+        .collect();
+    levels.sort_by_key(|&(variant, level, _)| (variant, level));
+    for (_, level, quantity) in levels {
+        exec(
+            tx,
+            "UPDATE stock_levels SET count_on_hand = count_on_hand + $3, updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            args![level, quantity],
+        )
+        .await?;
+        crate::ledger::record(tx, level, "received", quantity, Some(reason), Some(order)).await?;
+    }
+    Ok(())
+}

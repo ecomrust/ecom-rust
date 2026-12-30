@@ -140,7 +140,7 @@ pub async fn upsert_levels(tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, Wor
 }
 
 /// Create missing levels and lock every (variant, location) pair in lock order.
-async fn lock_or_create(
+pub(crate) async fn lock_or_create(
     tx: &mut Tx,
     pairs: &[(Uuid, Uuid)],
 ) -> Result<HashMap<(Uuid, Uuid), Uuid>, WorkflowError> {
@@ -1138,6 +1138,16 @@ impl InventoryPort for Inventory {
         items: &[StockLine],
     ) -> Result<(), WorkflowError> {
         ship::consume(tx, order, fulfillment, items, false).await
+    }
+
+    async fn restock(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        items: &[StockLine],
+        reason: &str,
+    ) -> Result<(), WorkflowError> {
+        ship::restock(tx, order, items, reason).await
     }
 
     async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError> {
