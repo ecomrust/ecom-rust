@@ -290,3 +290,24 @@ fn tax_and_fee_routes_declare_their_access() {
         assert!(chunk.contains("Access::Purchase"), "{registration}");
     }
 }
+
+#[test]
+fn loyalty_routes_declare_their_access() {
+    let admin = &LIB[LIB.find("Surface::Admin").unwrap()..];
+    for (method, path, key) in [
+        (".get(", "/gift_cards", "read_gift_cards"),
+        (".post(", "/gift_cards", "write_gift_cards"),
+        (".get(", "/gift_cards/{id}", "read_gift_cards"),
+        (".patch(", "/gift_cards/{id}", "write_gift_cards"),
+        (".post(", "/gift_cards/{id}/cancel", "write_gift_cards"),
+        (".delete(", "/gift_cards/{id}", "write_gift_cards"),
+        (".get(", "/store_credits", "read_store_credits"),
+        (".get(", "/customers/{id}/store_credits", "read_store_credits"),
+        (".post(", "/customers/{id}/store_credits", "write_store_credits"),
+        (".delete(", "/customers/{id}/store_credits/{credit_id}", "write_store_credits"),
+    ] {
+        let registration = format!("{method}\n            \"{path}\"");
+        let chunk = registration_chunk(&admin[admin.find(&registration).expect(&registration)..]);
+        assert!(chunk.contains(&format!("\"{key}\"")), "{registration}");
+    }
+}

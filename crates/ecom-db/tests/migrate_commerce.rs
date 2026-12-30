@@ -211,3 +211,20 @@ async fn stock_movements_are_append_only() {
         .unwrap();
     assert_eq!(row.try_get::<i32>("", "quantity").unwrap(), 4);
 }
+
+#[tokio::test]
+async fn stored_value_lookups_are_indexed() {
+    let db = TestDb::new().await;
+    for (table, column) in [("gift_card_holds", "gift_card_id"), ("store_credit_events", "store_credit_id"), ("store_credits", "customer_id")] {
+        let name = format!("{table}_{column}_idx");
+        let sql = match test_dialect() {
+            Dialect::Postgres => format!("SELECT indexdef AS def FROM pg_indexes WHERE schemaname = 'public' AND indexname = '{name}'"),
+            Dialect::Sqlite => format!("SELECT sql AS def FROM sqlite_master WHERE type = 'index' AND name = '{name}'"),
+        };
+        let row = db.db().conn().query_one_raw(Statement::from_string(backend(), sql)).await.unwrap().expect("index");
+        let def: String = row.try_get("", "def").unwrap();
+        assert!(def.ends_with(&format!("(store_id, {column})")), "{def}");
+    }
+    assert!(column_exists(&db, "carts", "stored_value_lost").await);
+    assert!(column_exists(&db, "payment_sessions", "stored_value_owner_id").await);
+}

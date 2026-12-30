@@ -3,6 +3,7 @@
 mod discounts;
 mod promotions;
 mod sql;
+mod stored_value;
 mod tax;
 mod totals;
 
@@ -19,10 +20,11 @@ use sea_orm::QueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use ecom_kernel::ports::dto::{Adjustments, AttachedCode, CopyMaps, FeeLine};
+use ecom_kernel::ports::dto::{Adjustments, AttachedCode, CopyMaps, FeeLine, HeldGiftCard, StoreCreditDraw, StoredValuePurchase};
 pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
+pub use stored_value::*;
 pub use tax::*;
 pub use totals::*;
 
@@ -411,7 +413,8 @@ impl PricingPort for Pricing {
         to: PurchaseRef,
         maps: &CopyMaps,
     ) -> Result<()> {
-        discounts::copy_purchase(tx, from, to, maps).await
+        discounts::copy_purchase(tx, from, to, maps).await?;
+        stored_value::move_hold(tx, from, to).await
     }
 
     async fn store_discounts(
@@ -450,10 +453,58 @@ impl PricingPort for Pricing {
     }
 
     async fn consume(&self, tx: &mut Tx, order: Uuid, promotions: &[Uuid]) -> Result<()> {
-        discounts::consume(tx, order, promotions).await
+        discounts::consume(tx, order, promotions).await?;
+        stored_value::redeem_hold(tx, order).await
     }
 
     async fn release_purchase(&self, tx: &mut Tx, owner: PurchaseRef) -> Result<()> {
         discounts::release_purchase(tx, owner).await
+    }
+
+    async fn apply_gift_card(&self, tx: &mut Tx, purchase: &StoredValuePurchase, code: &str, shopper: Option<Uuid>) -> Result<Option<StoreCreditDraw>> {
+        stored_value::apply_gift_card(tx, purchase, code, shopper).await
+    }
+
+    async fn remove_gift_card(&self, tx: &mut Tx, cart: Uuid, code: Option<&str>) -> Result<bool> {
+        stored_value::remove_gift_card(tx, cart, code).await
+    }
+
+    async fn gift_card_holder(&self, tx: &Tx, code: &str) -> Result<Option<Uuid>> {
+        stored_value::gift_card_holder(tx, code).await
+    }
+    async fn held_gift_card(&self, tx: &Tx, owner: PurchaseRef) -> Result<Option<HeldGiftCard>> {
+        stored_value::held_gift_card(tx, owner).await
+    }
+
+    async fn resize_gift_card(&self, tx: &mut Tx, purchase: &StoredValuePurchase) -> Result<Option<Vec<StoreCreditDraw>>> {
+        stored_value::resize_gift_card(tx, purchase).await
+    }
+
+    async fn plan_store_credit(&self, tx: &mut Tx, purchase: &StoredValuePurchase) -> Result<Vec<StoreCreditDraw>> {
+        stored_value::plan_store_credit(tx, purchase).await
+    }
+
+    async fn check_store_credit(&self, tx: &mut Tx, draws: &[StoreCreditDraw]) -> Result<()> {
+        stored_value::check_store_credit(tx, draws).await
+    }
+
+    async fn return_gift_card(&self, tx: &mut Tx, draft: Uuid, cart: Uuid) -> Result<()> {
+        stored_value::move_hold(tx, PurchaseRef::Order(draft), PurchaseRef::Cart(cart)).await
+    }
+
+    async fn store_credit_capture(&self, tx: &mut Tx, draw: &StoreCreditDraw, payment: Uuid) -> Result<String> {
+        stored_value::capture(tx, draw, payment).await
+    }
+
+    async fn store_credit_void(&self, tx: &mut Tx, credit: Uuid, payment: Uuid) -> Result<()> {
+        stored_value::void(tx, credit, payment).await
+    }
+
+    async fn store_credit_credit(&self, tx: &mut Tx, draw: &StoreCreditDraw, payment: Uuid, refund: Uuid) -> Result<()> {
+        stored_value::refund(tx, draw, payment, refund).await
+    }
+
+    async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<()> {
+        stored_value::remove_customer(tx, customer).await
     }
 }

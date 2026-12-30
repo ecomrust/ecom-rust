@@ -111,7 +111,7 @@ async fn quote_delivery(
         }
         // An abandoned draft was priced with the old quote.
         if let Some(draft) = ports.order.for_cart(&tx, cart_id).await? {
-            crate::rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, cart_id, draft.order_id).await?;
+            crate::rollback_draft(&mut tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id, draft.order_id).await?;
             if ports.order.for_cart(&tx, cart_id).await?.is_some() {
                 tx.rollback().await.map_err(internal)?;
                 return Ok(());
@@ -236,7 +236,7 @@ async fn select_delivery_rate(
     fulfillment_id: Uuid,
     rate_id: Uuid,
 ) -> Result<CartBody, WorkflowError> {
-    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
     let rate = ports
         .fulfillment
         .select_rate(tx, cart_id, fulfillment_id, rate_id)
@@ -258,7 +258,7 @@ pub async fn choose_fulfillment(
         let rate = rate_id.ok_or_else(|| WorkflowError::invalid("selected_delivery_rate_id", "is required"))?;
         return select_delivery_rate(tx, ports, cart_id, fulfillment_id, rate).await;
     };
-    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
     let view = ports
         .fulfillment
         .fulfillments(tx, cart_id)

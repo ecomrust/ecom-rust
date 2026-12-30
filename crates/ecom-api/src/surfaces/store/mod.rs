@@ -673,18 +673,77 @@ async fn change_code(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(auth));
+    let ports = &state.kernel.ports;
+    let mut retried = false;
+    loop {
+        let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+        if let Some(claim) = &claim {
+            idempotency::mark_committed(&tx, claim.id).await?;
+        }
+        ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        let cart = if apply {
+            ecom_checkout::apply_code_as(&mut tx, ports, cart_id, code, auth.customer_id).await
+        } else {
+            ecom_checkout::remove_code(&mut tx, ports, cart_id, code).await
+        };
+        match cart {
+            // A gift card that moved between carts is locked again in order.
+            Err(err) if apply && !retried && err.code == "concurrent_update" => {
+                tx.rollback().await.map_err(|_| ApiError::internal())?;
+                retried = true;
+            }
+            cart => return edited_cart(state, &ctx, tx, cart.map_err(ApiError::from_workflow)?, false).await,
+        }
+    }
+}
+
+#[utoipa::path(post, path = "/api/v1/store/carts/{id}/store_credits", responses((status = 200, description = "Store credit applied")), tag = "store")]
+pub async fn cart_apply_store_credit(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    change_store_credit(&state, &id, req, true).await
+}
+
+#[utoipa::path(delete, path = "/api/v1/store/carts/{id}/store_credits", responses((status = 200, description = "Store credit removed")), tag = "store")]
+pub async fn cart_remove_store_credit(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    change_store_credit(&state, &id, req, false).await
+}
+
+async fn change_store_credit(
+    state: &crate::state::AppState,
+    id: &str,
+    req: axum::extract::Request,
+    apply: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cart_id = Uuid::parse_str(id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, claim) = cart_context(&req)?;
+    drop(req);
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let customer = auth.customer_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    if apply {
+        let read = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+        ecom_checkout::authorize(&read, cart_id, None, Some(customer)).await.map_err(ApiError::from_workflow)?;
+        read.commit().await.map_err(|_| ApiError::internal())?;
+        ecom_checkout::refresh_delivery(&state.db, &state.kernel.ports, &ctx, cart_id).await.map_err(ApiError::from_workflow)?;
+    }
     let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
     if let Some(claim) = &claim {
         idempotency::mark_committed(&tx, claim.id).await?;
     }
-    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
-        .await
-        .map_err(ApiError::from_workflow)?;
     let ports = &state.kernel.ports;
     let cart = if apply {
-        ecom_checkout::apply_code(&mut tx, ports, cart_id, code).await
+        ecom_checkout::apply_store_credit(&mut tx, ports, cart_id, customer).await
     } else {
-        ecom_checkout::remove_code(&mut tx, ports, cart_id, code).await
+        ecom_checkout::remove_store_credit(&mut tx, ports, cart_id, customer).await
     }
     .map_err(ApiError::from_workflow)?;
     edited_cart(state, &ctx, tx, cart, false).await
@@ -900,6 +959,14 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
     })
 }
 
+fn expected_amount_due(body: &serde_json::Value) -> Result<Option<&str>, ApiError> {
+    match body.get("expected_amount_due") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(due)) => Ok(Some(due)),
+        Some(_) => Err(ApiError::validation()),
+    }
+}
+
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/payments", responses((status = 201, description = "Checkout payment created")), tag = "store")]
 pub async fn cart_payment(
     State(state): State<crate::state::AppState>,
@@ -922,6 +989,7 @@ pub async fn cart_payment(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| ApiError::validation())?;
+    let expected_due = expected_amount_due(&body)?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
     let checked = sessions::check_method(&state, &ctx, &auth, cart_id, method_id).await?;
@@ -968,6 +1036,13 @@ pub async fn cart_payment(
             method_id
         }
     };
+    if let ecom_checkout::Prepared::Lost(err) = ecom_checkout::prepare_payment(&mut tx, &state.kernel.ports, cart_id, auth.customer_id, expected_due)
+        .await
+        .map_err(ApiError::from_workflow)?
+    {
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+        return Err(ApiError::from_workflow(err));
+    }
     let payment = ecom_payments::create_for_cart(
         &mut tx,
         &state.kernel.ports,
@@ -1024,7 +1099,8 @@ pub async fn cart_complete(
     let expected = body
         .get("expected_total")
         .and_then(|value| value.as_str());
-    let completed = ecom_checkout::complete(
+    let expected = ecom_checkout::Expected { total: expected, amount_due: expected_amount_due(&body)? };
+    let completed = ecom_checkout::complete_expecting(
         &state.db,
         &state.kernel.ports,
         &ctx,

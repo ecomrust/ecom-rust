@@ -32,6 +32,7 @@ pub struct Totals {
     pub additional_tax_total: String,
     pub adjustments: Adjustments,
     pub codes: Vec<AttachedCode>,
+    pub gift_card: Option<ecom_kernel::ports::dto::HeldGiftCard>,
 }
 
 fn invalid(err: ecom_types::MoneyError) -> WorkflowError {
@@ -109,6 +110,7 @@ pub async fn purchase_totals(
         additional_tax_total: col("additional_tax_total")?,
         adjustments: pricing.adjustments(tx, owner).await?,
         codes: pricing.codes(tx, owner).await?,
+        gift_card: pricing.held_gift_card(tx, owner).await?,
     })
 }
 
@@ -493,6 +495,7 @@ pub(crate) async fn recalculate_with(
                 &mut tx,
                 &*ports.fulfillment,
                 &*ports.pricing,
+                &*ports.payment,
                 cart_id,
                 draft.order_id,
             )
@@ -574,6 +577,7 @@ pub(crate) async fn recalculate_with(
         let rows = ports.pricing.adjustments(&tx, owner).await?;
         fold(&tx, cart_id, c, &rows).await?;
         write_lines(&tx, &purchase, c, &rows, &quotes).await?;
+        crate::stored_value::resize(&mut tx, ports, cart_id).await?;
         return tx.commit().await.map_err(internal);
     }
     let read = db.begin_read(ctx).await.map_err(internal)?;
@@ -679,6 +683,10 @@ pub(crate) async fn copy_to_draft(
             &maps,
         )
         .await?;
+    let draws = ports.payment.store_credit_draws(tx, PurchaseRef::Order(order_id)).await?;
+    if !draws.is_empty() {
+        ports.pricing.check_store_credit(tx, &draws).await?;
+    }
 
     let fulfillments = ports.fulfillment.fulfillments(tx, order_id).await?;
     for f in fulfillments {
@@ -719,7 +727,16 @@ pub(crate) async fn consume(tx: &mut Tx, ports: &Ports, order_id: Uuid) -> Resul
 
 /// Attach a coupon code to the cart. The caller commits and recalculates.
 pub async fn apply_code(tx: &mut Tx, ports: &Ports, cart_id: Uuid, code: &str) -> Result<CartBody> {
-    crate::guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    apply_code_as(tx, ports, cart_id, code, None).await
+}
+
+/// Attach a coupon code or gift card for `shopper`, the signed-in customer if any.
+pub async fn apply_code_as(tx: &mut Tx, ports: &Ports, cart_id: Uuid, code: &str, shopper: Option<Uuid>) -> Result<CartBody> {
+    let holder = crate::stored_value::lock_with_holder(tx, ports, cart_id, code).await?;
+    crate::guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
+    if crate::stored_value::apply_gift_card(tx, ports, cart_id, code, shopper, holder).await? {
+        return load_body(tx, ports, cart_id, false).await;
+    }
     let owner = PurchaseRef::Cart(cart_id);
     let before = ports.pricing.codes(tx, owner).await?;
     let promotion = ports.pricing.apply_code(tx, owner, code).await?;
@@ -753,7 +770,10 @@ pub async fn remove_code(
     cart_id: Uuid,
     code: &str,
 ) -> Result<CartBody> {
-    crate::guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    crate::guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
+    if crate::stored_value::remove_gift_card(tx, ports, cart_id, code).await? {
+        return load_body(tx, ports, cart_id, false).await;
+    }
     ports
         .pricing
         .remove_code(tx, PurchaseRef::Cart(cart_id), code)
