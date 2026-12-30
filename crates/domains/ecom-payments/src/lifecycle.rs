@@ -410,8 +410,29 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
         }
         None => payments.iter().filter(|p| !p.unapplied).collect(),
     };
+    let issued_rows = sql::all(
+        tx,
+        "SELECT amount FROM store_credits WHERE store_id = $1 AND refunded_order_id = $2 AND deleted_at IS NULL",
+        args![plan.order],
+    )
+    .await?;
+    let mut issued = Decimal::ZERO;
+    for row in issued_rows {
+        issued += sql::money(tx, &row, "amount", currency)?.amount;
+    }
     let mut left = amount.amount;
     let mut draws = Vec::new();
+    let mut room: Decimal = candidates
+        .iter()
+        .map(|p| p.refundable(&order.status, taken(&refunds, p.id)).amount)
+        .sum::<Decimal>()
+        - issued;
+    if room < Decimal::ZERO {
+        room = Decimal::ZERO;
+    }
+    if amount.amount > room {
+        return Err(err("refund_amount_exceeds_balance", "refund exceeds the remaining balance"));
+    }
     for p in candidates {
         if p.amount.currency != currency {
             return Err(err("currency_mismatch", "payment currency differs from the order"));
@@ -711,6 +732,7 @@ impl Payments {
                 let draw = crate::store_credit::draw_of(sql::id(&tx, &source, "store_credit_id")?, amount);
                 ports.pricing.store_credit_credit(&mut tx, &draw, p.id, id).await?;
                 ports.order.refresh_payment_status(&mut tx, p.order).await?;
+                ports.fulfillment.refund_settled(&mut tx, id).await?;
             }
             let status = sql::get(&sql::one(&tx, read, args![id]).await?.ok_or_else(missing)?, "status")?;
             tx.commit().await.map_err(internal)?;
@@ -794,6 +816,9 @@ impl Payments {
         )
         .await?;
         ports.order.refresh_payment_status(&mut tx, p.order).await?;
+        if status == "completed" || status == "failed" {
+            ports.fulfillment.refund_settled(&mut tx, id).await?;
+        }
         tx.commit().await.map_err(internal)?;
         Ok((amount, status.into(), unknown))
     }
