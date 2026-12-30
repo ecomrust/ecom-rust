@@ -517,16 +517,7 @@ impl StoreClient {
             json_body(&mut request, &body)?;
         }
         if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") && route != "/files" {
-            // The server ignores a non-ASCII key, which would leave the write unkeyed.
-            if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(ClientError::Api {
-                    status: 400,
-                    code: "invalid_idempotency_key".into(),
-                    message: "Idempotency-Key is invalid".into(),
-                    fields: BTreeMap::new(),
-                    details: Value::Null,
-                });
-            }
+            check_idempotency_key(key)?;
             request.headers.push(("Idempotency-Key", key.to_owned()));
         }
         self.client.authorized(request).await
@@ -581,7 +572,17 @@ impl StoreClient {
         key: &str,
     ) -> Result<T, ClientError> {
         let route = store_route(path)?;
-        let boundary = format!("ecom-{}", new_idempotency_key());
+        if route != "/files" {
+            check_idempotency_key(key)?;
+        }
+        // The kernel fingerprints the raw multipart bytes, so a held-key retry
+        // must rebuild the same boundary. `ecom-` plus a 16-hex digest stays
+        // inside the kernel's 200-character boundary limit.
+        let boundary = if route == "/files" {
+            format!("ecom-{}", new_idempotency_key())
+        } else {
+            upload_boundary(key)
+        };
         let clean = |value: &str| value.replace(['\r', '\n', '"', '\\'], "_");
         let mut body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
@@ -597,15 +598,6 @@ impl StoreClient {
             format!("multipart/form-data; boundary={boundary}"),
         ));
         if route != "/files" {
-            if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(ClientError::Api {
-                    status: 400,
-                    code: "invalid_idempotency_key".into(),
-                    message: "Idempotency-Key is invalid".into(),
-                    fields: BTreeMap::new(),
-                    details: Value::Null,
-                });
-            }
             request.headers.push(("Idempotency-Key", key.to_owned()));
         }
         request.body = Some(body);
@@ -698,6 +690,29 @@ fn signed_out() -> ClientError {
         fields: BTreeMap::new(),
         details: Value::Null,
     }
+}
+
+fn check_idempotency_key(key: &str) -> Result<(), ClientError> {
+    // The server ignores a non-ASCII key, which would leave the write unkeyed.
+    if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ClientError::Api {
+            status: 400,
+            code: "invalid_idempotency_key".into(),
+            message: "Idempotency-Key is invalid".into(),
+            fields: BTreeMap::new(),
+            details: Value::Null,
+        });
+    }
+    Ok(())
+}
+
+fn upload_boundary(key: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("ecom-{hash:016x}")
 }
 
 /// A fresh key for `StoreClient::request_with_key`, from browser crypto on wasm32.
