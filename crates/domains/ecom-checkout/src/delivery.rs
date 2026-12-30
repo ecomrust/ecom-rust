@@ -121,17 +121,23 @@ async fn quote_delivery(
             .conn()
             .query_one_raw(query(
                 &tx,
-                "SELECT delivery_method_id, ship_address_id, total_quantity FROM carts WHERE store_id = $1 AND id = $2",
+                "SELECT delivery_method_id, ship_address_id, preferred_stock_location_id, total_quantity FROM carts WHERE store_id = $1 AND id = $2",
                 vec![cart_id.into()],
             ))
             .await
             .map_err(db_err)?
             .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
         let method = opt_uuid(tx.dialect(), &row, "delivery_method_id").map_err(parse_err)?;
-        let addressed = opt_uuid(tx.dialect(), &row, "ship_address_id")
-            .map_err(parse_err)?
-            .is_some();
+        let pickup = opt_uuid(tx.dialect(), &row, "preferred_stock_location_id").map_err(parse_err)?;
+        let addressed = pickup.is_some()
+            || opt_uuid(tx.dialect(), &row, "ship_address_id")
+                .map_err(parse_err)?
+                .is_some();
         let quantity: i32 = row.try_get("", "total_quantity").map_err(db_err)?;
+        // A digital method left from a digital-only cart does not carry over.
+        let method = method.filter(|id| {
+            !plan.parcels.iter().any(|p| p.fulfillment_type == "digital" && p.rates.iter().any(|r| r.delivery_method_id == *id))
+        });
         let chosen = match ports
             .fulfillment
             .plan(&mut tx, cart_id, &plan, method)
@@ -147,7 +153,19 @@ async fn quote_delivery(
             Some(rate) => {
                 set_delivery(&mut tx, cart_id, Some(rate.delivery_method_id), &rate.cost).await?
             }
-            None if addressed && quantity > 0 => set_delivery(&mut tx, cart_id, None, "0").await?,
+            None if addressed && quantity > 0 => {
+                // A pickup method waits for its location.
+                let waiting = match method {
+                    Some(_) if pickup.is_none() => ports
+                        .fulfillment
+                        .requirements(&tx, cart_id)
+                        .await?
+                        .iter()
+                        .any(|r| r.code == "pickup_location_required"),
+                    _ => false,
+                };
+                set_delivery(&mut tx, cart_id, method.filter(|_| waiting), "0").await?
+            }
             None => set_delivery(&mut tx, cart_id, method, "0").await?,
         }
         return tx.commit().await.map_err(internal);
@@ -211,7 +229,7 @@ async fn set_delivery(
     Ok(())
 }
 
-pub async fn select_delivery_rate(
+async fn select_delivery_rate(
     tx: &mut Tx,
     ports: &Ports,
     cart_id: Uuid,
@@ -225,6 +243,48 @@ pub async fn select_delivery_rate(
         .await?;
     set_delivery(tx, cart_id, Some(rate.delivery_method_id), &rate.cost).await?;
     load_body(tx, ports, cart_id, true).await
+}
+
+/// Choose a cart fulfillment's rate, its pickup location, or both.
+pub async fn choose_fulfillment(
+    tx: &mut Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    fulfillment_id: Uuid,
+    rate_id: Option<Uuid>,
+    pickup: Option<Uuid>,
+) -> Result<CartBody, WorkflowError> {
+    let Some(pickup) = pickup else {
+        let rate = rate_id.ok_or_else(|| WorkflowError::invalid("selected_delivery_rate_id", "is required"))?;
+        return select_delivery_rate(tx, ports, cart_id, fulfillment_id, rate).await;
+    };
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    let view = ports
+        .fulfillment
+        .fulfillments(tx, cart_id)
+        .await?
+        .into_iter()
+        .find(|f| f.id == fulfillment_id)
+        .ok_or_else(|| WorkflowError::new("not_found", "fulfillment was not found"))?;
+    if view.fulfillment_type == "digital" {
+        return Err(WorkflowError::invalid("pickup_location_id", "digital delivery has no pickup location"));
+    }
+    let method = match rate_id {
+        Some(rate) => Some(
+            view.delivery_rates
+                .iter()
+                .find(|r| r.id == rate)
+                .ok_or_else(|| WorkflowError::new("rate_not_on_fulfillment", "rate is not on this fulfillment"))?
+                .delivery_method_id,
+        ),
+        None => None,
+    };
+    let patch = crate::UpdateCart {
+        delivery_method_id: method,
+        preferred_stock_location_id: Some(Some(pickup)),
+        ..Default::default()
+    };
+    crate::update(tx, ports, cart_id, patch).await
 }
 
 pub(crate) async fn cart_fulfillments(
@@ -256,30 +316,33 @@ pub(crate) async fn cart_fulfillments(
     Ok(found)
 }
 
-/// Replaces the delivery requirement of an addressed cart with the fulfillment port's answer.
+/// Codes a staff edit of a product or method can raise on a cart that was already quoted.
+pub(crate) fn drifted(code: &str) -> bool {
+    matches!(code, "ship_address_required" | "pickup_location_required")
+}
+
+/// The address and delivery requirements the fulfillment port reports for the cart.
 pub(crate) async fn delivery_requirements(
     tx: &Tx,
     ports: &Ports,
     cart_id: Uuid,
-    out: &mut Vec<RequirementView>,
-) -> Result<(), WorkflowError> {
+    method: Option<Uuid>,
+) -> Result<Vec<RequirementView>, WorkflowError> {
     let found = ports.fulfillment.requirements(tx, cart_id).await?;
-    if found.is_empty() {
-        return Ok(());
-    }
     // A completion in flight keeps the delivery it was priced with.
-    if found.iter().any(|r| r.code == "delivery_unavailable")
-        && !editable(tx, ports, cart_id).await?
-    {
-        return Ok(());
+    if found.iter().any(|r| r.code == "delivery_unavailable") && !editable(tx, ports, cart_id).await? {
+        return Ok(method.map_or_else(|| vec![req("delivery", "delivery_method_required")], |_| Vec::new()));
     }
-    let at = out
-        .iter()
-        .position(|r| r.step == "delivery")
-        .unwrap_or(out.len());
-    out.retain(|r| r.step != "delivery");
-    out.splice(at..at, found.into_iter().map(|r| req("delivery", &r.code)));
-    Ok(())
+    if found.iter().any(|r| drifted(&r.code))
+        && !editable(tx, ports, cart_id).await?
+        && ports.fulfillment.keeps_quote(tx, cart_id).await?
+    {
+        return Ok(Vec::new());
+    }
+    Ok(found
+        .into_iter()
+        .map(|r| req(if r.code == "ship_address_required" { "address" } else { "delivery" }, &r.code))
+        .collect())
 }
 
 /// Signals `complete` to release its transaction and requote.

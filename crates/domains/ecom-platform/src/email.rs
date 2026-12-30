@@ -57,12 +57,16 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         key: "fulfillment.fulfilled",
-        subject: "Order {{ order.number }} is on its way",
-        body: "<h1>Your order is on its way</h1><p>Items from order {{ order.number }} have shipped.</p>\
+        subject: "Order {{ order.number }} is {% if fulfillment.fulfillment_type == 'pickup' %}ready for pickup{% else %}on its way{% endif %}",
+        body: "{% if fulfillment.fulfillment_type == 'pickup' %}<h1>Your order is ready for pickup</h1>\
+               <p>Items from order {{ order.number }} are ready to collect.</p>\
+               {% else %}<h1>Your order is on its way</h1><p>Items from order {{ order.number }} have shipped.</p>{% endif %}\
                <ul>{% for item in fulfillment.items %}<li>{{ item.quantity }} × {{ item.name }}</li>{% endfor %}</ul>\
                {% if fulfillment.tracking_number %}<p>Tracking: {{ fulfillment.tracking_number }}\
                {% if fulfillment.carrier %} ({{ fulfillment.carrier }}){% endif %}</p>{% endif %}",
-        text: "Your order is on its way.\nItems from order {{ order.number }} have shipped.\n\n\
+        text: "{% if fulfillment.fulfillment_type == 'pickup' %}Your order is ready for pickup.\n\
+               Items from order {{ order.number }} are ready to collect.\n\n\
+               {% else %}Your order is on its way.\nItems from order {{ order.number }} have shipped.\n\n{% endif %}\
                {% for item in fulfillment.items %}{{ item.quantity }} x {{ item.name }}\n{% endfor %}\
                {% if fulfillment.tracking_number %}\nTracking: {{ fulfillment.tracking_number }}\
                {% if fulfillment.carrier %} ({{ fulfillment.carrier }}){% endif %}\n{% endif %}",
@@ -693,6 +697,30 @@ mod tests {
         assert!(confirm.html.contains("&lt;b&gt;Mug"));
         assert!(confirm.text.contains("Total: 1200 JPY"), "{}", confirm.text);
         assert!(!confirm.text.contains("Fees"));
+        let fulfilled = TEMPLATES
+            .iter()
+            .find(|t| t.key == "fulfillment.fulfilled")
+            .unwrap();
+        assert!(
+            render(fulfilled, &ctx)
+                .unwrap()
+                .subject
+                .ends_with("is on its way")
+        );
+        let mut pickup = ctx.clone();
+        pickup["fulfillment"]["fulfillment_type"] = "pickup".into();
+        let mail = render(fulfilled, &pickup).unwrap();
+        assert!(
+            mail.subject.ends_with("is ready for pickup"),
+            "{}",
+            mail.subject
+        );
+        for body in [&mail.html, &mail.text] {
+            assert!(
+                body.contains("ready to collect") && !body.contains("shipped"),
+                "{body}"
+            );
+        }
         assert_eq!(money("12.5", "USD").unwrap(), "12.50");
         let charged = OrderEmail { fee_total: "150.00".into(), total: "1350.00".into(), ..order };
         let mail = render(&TEMPLATES[0], &json!({"store": {"name": "S"}, "order": order_json(&charged).unwrap()})).unwrap();

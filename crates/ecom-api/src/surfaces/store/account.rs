@@ -251,5 +251,5 @@ pub async fn customer_me_orders_show(State(state): State<AppState>, Path(raw): P
     let (tx, customer) = read(&state, req).await?;
     ecom_orders::authorize_shopper(&tx, order, None, Some(customer)).await.map_err(ApiError::from_workflow)?;
     let found = ecom_orders::load_order(&tx, order).await.map_err(ApiError::from_workflow)?;
-    crate::purchase::order_detail(tx, &found, true).await.map(Json)
+    crate::purchase::store_order_detail(&state, tx, &found).await.map(Json)
 }

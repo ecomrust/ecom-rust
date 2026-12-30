@@ -104,9 +104,29 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::account::customer_me_orders_show,
         )
         .get(
+            "/customers/me/digital_links",
+            Access::Customer,
+            surfaces::store::digital::customer_me_digital_links,
+        )
+        .get(
+            "/digital_links/{token}",
+            Access::Storefront,
+            surfaces::store::digital::digital_links_download,
+        )
+        .head(
+            "/digital_links/{token}",
+            Access::Storefront,
+            surfaces::store::digital::digital_links_check,
+        )
+        .get(
             "/delivery_methods",
             Access::Storefront,
             surfaces::store::delivery_methods_index,
+        )
+        .get(
+            "/delivery_methods/{id}/pickup_locations",
+            Access::Storefront,
+            surfaces::store::pickup_locations_index,
         )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
@@ -368,6 +388,36 @@ pub fn build_router(state: AppState) -> Router {
             "/files",
             Access::Permission(PermissionKey::from_static("write_media")),
             surfaces::admin::files_upload,
+        )
+        .get(
+            "/products/{id}/digital_assets",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::digital::digital_assets_index,
+        )
+        .post(
+            "/products/{id}/digital_assets",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::digital::digital_assets_create,
+        )
+        .delete(
+            "/products/{id}/digital_assets/{asset_id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::digital::digital_assets_destroy,
+        )
+        .get(
+            "/digital_links",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::digital::digital_links_index,
+        )
+        .post(
+            "/digital_links/{id}/reset",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::digital::digital_links_reset,
+        )
+        .get(
+            "/files/{id}/download",
+            Access::Permission(PermissionKey::from_static("write_media")),
+            surfaces::admin::files_download,
         )
         .get(
             "/products/{id}/media",

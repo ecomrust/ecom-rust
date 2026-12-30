@@ -2,7 +2,9 @@
 
 mod calculator;
 mod config;
+mod digital;
 mod fulfill;
+mod pickup;
 mod quoting;
 mod sql;
 
@@ -17,7 +19,9 @@ use ecom_kernel::{Db, Plugins, TenantContext, Tx};
 use uuid::Uuid;
 
 pub use config::*;
+pub use digital::*;
 pub use fulfill::*;
+pub use pickup::*;
 use sql::Result;
 
 #[derive(Clone)]
@@ -62,6 +66,34 @@ impl FulfillmentPort for Fulfillment {
 
     async fn is_stale(&self, tx: &Tx, cart: Uuid) -> Result<bool> {
         quoting::is_stale(tx, cart).await
+    }
+
+    async fn delivery_profiles(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashMap<Uuid, String>> {
+        digital::profile_kinds(tx, ids).await
+    }
+
+    async fn auto_fulfill(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, order: Uuid) -> Result<()> {
+        digital::auto_fulfill(self, tenant, ports, order).await
+    }
+
+    async fn send_digital_links(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, fulfillment: Uuid) -> Result<()> {
+        digital::send_links(self, tenant, ports, fulfillment).await
+    }
+
+    async fn require_pickup_location(&self, tx: &Tx, location: Uuid) -> Result<()> {
+        pickup::require_location(tx, location).await
+    }
+
+    async fn ships(&self, tx: &Tx, method: Uuid) -> Result<bool> {
+        Ok(config::storefront_methods(tx, Some("shipping")).await?.iter().any(|m| m.id == method))
+    }
+
+    async fn pickup_destination(&self, tx: &Tx, cart: Uuid) -> Result<Option<ecom_kernel::ports::dto::TaxDestination>> {
+        pickup::tax_destination(tx, cart).await
+    }
+
+    async fn keeps_quote(&self, tx: &Tx, cart: Uuid) -> Result<bool> {
+        quoting::keeps_quote(tx, cart).await
     }
 
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {

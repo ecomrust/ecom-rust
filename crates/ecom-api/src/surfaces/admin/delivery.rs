@@ -53,8 +53,11 @@ where
 #[serde(deny_unknown_fields)]
 pub struct MethodBody {
     pub name: Option<String>,
-    /// `shipping`.
+    /// `shipping` or `pickup`.
     pub fulfillment_type: Option<String>,
+    /// Pickup locations of a `pickup` method.
+    #[schema(value_type = Option<Vec<String>>)]
+    pub stock_location_ids: Option<Vec<Uuid>>,
     /// Null serves everywhere.
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<String>)]
@@ -83,6 +86,7 @@ impl From<MethodBody> for MethodInput {
             transit_min: body.estimated_transit_business_days_min,
             transit_max: body.estimated_transit_business_days_max,
             storefront_visible: body.storefront_visible,
+            stock_location_ids: body.stock_location_ids,
         }
     }
 }
@@ -94,7 +98,7 @@ async fn body<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, ApiErro
     serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())
 }
 
-async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
+pub(super) async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
     let ctx = admin_tenant(&req)?;
     drop(req);
     state
@@ -104,7 +108,7 @@ async fn read(state: &AppState, req: Request) -> Result<Tx, ApiError> {
         .map_err(|_| ApiError::internal())
 }
 
-async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
+pub(super) async fn write(state: &AppState, req: Request) -> Result<Tx, ApiError> {
     let ctx = admin_tenant(&req)?;
     let claim = req
         .extensions()
@@ -130,7 +134,7 @@ async fn begin(
     Ok(tx)
 }
 
-async fn write_with<T: serde::de::DeserializeOwned>(
+pub(super) async fn write_with<T: serde::de::DeserializeOwned>(
     state: &AppState,
     req: Request,
 ) -> Result<(Tx, T), ApiError> {
@@ -143,7 +147,7 @@ async fn write_with<T: serde::de::DeserializeOwned>(
     Ok((begin(state, &ctx, claim).await?, input))
 }
 
-async fn commit(tx: Tx) -> Result<(), ApiError> {
+pub(super) async fn commit(tx: Tx) -> Result<(), ApiError> {
     tx.commit().await.map_err(|_| ApiError::internal())
 }
 
@@ -178,6 +182,7 @@ fn method_json(method: &Method, zones: &[Zone], currency: &str) -> Value {
         "estimated_transit_business_days_min": method.transit_min,
         "estimated_transit_business_days_max": method.transit_max,
         "storefront_visible": method.storefront_visible,
+        "stock_location_ids": method.stock_location_ids,
         "editable": method.editable(),
     })
 }

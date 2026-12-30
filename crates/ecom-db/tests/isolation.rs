@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 74] = [
+const TENANT_TABLES: [&str; 77] = [
     "channels",
     "markets",
     "outbox_events",
@@ -78,6 +78,9 @@ const TENANT_TABLES: [&str; 74] = [
     "email_deliveries",
     "webhook_endpoints",
     "webhook_deliveries",
+    "digital_assets",
+    "digital_links",
+    "delivery_method_stock_locations",
 ];
 
 fn require_postgres_isolation() {
@@ -518,6 +521,18 @@ async fn seed_commerce_rows(
             Uuid::now_v7()
         ),
         format!(
+            "INSERT INTO digital_assets (id, store_id, variant_id, file_id, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO digital_links (id, store_id, digital_asset_id, order_id, line_item_id, token_nonce, issued_at, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, 'nonce', now(), now(), now())"
+        ),
+        format!(
+            "INSERT INTO delivery_method_stock_locations (id, store_id, delivery_method_id, stock_location_id, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, '{method_id}'::uuid, '{method_id}'::uuid, now(), now())"
+        ),
+        format!(
             "INSERT INTO number_sequences (id, store_id, key, value, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, 'order', 1001, now(), now())",
             Uuid::now_v7()
@@ -632,7 +647,7 @@ async fn cross_store_raw_sql_returns_zero() {
 async fn force_rls_on_products_and_payments() {
     require_postgres_isolation();
     let db = TestDb::new().await;
-    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens"] {
+    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "digital_assets", "digital_links", "delivery_method_stock_locations"] {
         let row = db
             .db()
             .conn()
@@ -715,7 +730,7 @@ async fn orders_and_payments_stay_in_store() {
     .await
     .expect("set store A");
 
-    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens"] {
+    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "digital_assets", "digital_links", "delivery_method_stock_locations"] {
         let foreign = count_sql(
             &txn,
             &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),

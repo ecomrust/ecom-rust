@@ -115,9 +115,12 @@ async fn dispatch(
         .and_then(|value| value.to_str().ok())
         .map(ToOwned::to_owned);
     let mut body_bytes = Vec::new();
-    if spec.method != "GET" {
+    if !matches!(spec.method, "GET" | "HEAD") {
         let (parts, body) = req.into_parts();
-        body_bytes = axum::body::to_bytes(body, spec.body_limit)
+        let private = spec.body_limit == crate::routing::UPLOAD_BODY_LIMIT
+            && parts.uri.query().is_some_and(|q| q.split('&').any(|pair| pair == "visibility=private"));
+        let limit = if private { crate::routing::PRIVATE_UPLOAD_BODY_LIMIT } else { spec.body_limit };
+        body_bytes = axum::body::to_bytes(body, limit)
             .await
             .map_err(|_| ApiError::request_too_large())?
             .to_vec();
