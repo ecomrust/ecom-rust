@@ -85,6 +85,9 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "digital_assets",
         "digital_links",
         "delivery_method_stock_locations",
+        "return_reasons",
+        "returns",
+        "return_line_items",
     ];
     let touches_tenant = TABLES.iter().any(|table| {
         lower.contains(&format!(" {table} "))
