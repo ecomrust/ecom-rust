@@ -626,6 +626,67 @@ async fn record(tx: &Tx, c: &Credit, e: Event<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Issue store credit that settles a return. Repeating the same return returns the same credit.
+pub async fn issue_refund_credit(tx: &mut Tx, req: &ecom_kernel::ports::dto::RefundCredit) -> Result<Uuid> {
+    begin_write(tx).await?;
+    if let Some(row) = one(
+        tx,
+        "SELECT id FROM store_credits WHERE store_id = $1 AND originator_type = 'return' AND originator_id = $2 AND deleted_at IS NULL",
+        args![req.record],
+    )
+    .await?
+    {
+        return id(&row, "id");
+    }
+    let currency = currency_code(&req.currency)?;
+    let value = parse_money(&req.amount, currency)
+        .ok()
+        .filter(|m| m.amount > Decimal::ZERO)
+        .ok_or_else(|| WorkflowError::invalid("amount", "must be a positive amount at the currency's decimals"))?;
+    let new = Uuid::now_v7();
+    exec(
+        tx,
+        "INSERT INTO store_credits (id, store_id, customer_id, currency, amount, memo, originator_type, originator_id, refunded_order_id, created_at, updated_at) \
+         VALUES ($2, $1, $3, $4, $5, $6, 'return', $7, $8, now(), now())",
+        args![new, req.customer, value.currency.as_str(), value, Option::<String>::None, req.record, req.order],
+    )
+    .await?;
+    let c = credit(tx, new).await?;
+    record(tx, &c, Event { action: "allocation", amount: value, code: &new.to_string(), payment: None, refund: None }).await?;
+    emit(tx, "store_credit", "created", new).await?;
+    Ok(new)
+}
+
+/// Store credit already issued against this order's returns.
+pub async fn refund_credit_issued(tx: &Tx, order: Uuid) -> Result<ecom_kernel::ports::dto::MoneyAmount> {
+    let row = one(
+        tx,
+        "SELECT currency FROM orders WHERE store_id = $1 AND id = $2",
+        args![order],
+    )
+    .await?
+    .ok_or_else(|| err("not_found", "order was not found"))?;
+    let currency = currency_code(&text_col(&row, "currency")?)?;
+    let rows = all(
+        tx,
+        "SELECT amount FROM store_credits WHERE store_id = $1 AND refunded_order_id = $2 AND deleted_at IS NULL",
+        args![order],
+    )
+    .await?;
+    let mut total = Money::zero(currency);
+    for row in rows {
+        total = total.checked_add(stored(tx, &row, "amount", currency)?).map_err(|e| db_err(e.to_string()))?;
+    }
+    Ok(ecom_kernel::ports::dto::MoneyAmount {
+        amount: crate::sql::amount(total),
+        currency: currency.as_str().to_string(),
+    })
+}
+
+fn text_col(row: &QueryResult, col: &str) -> Result<String> {
+    row.try_get("", col).map_err(db_err)
+}
+
 async fn insert_credit(tx: &Tx, customer: Option<Uuid>, value: Money, memo: Option<String>, gift_card: Option<Uuid>) -> Result<Credit> {
     let new = Uuid::now_v7();
     exec(
