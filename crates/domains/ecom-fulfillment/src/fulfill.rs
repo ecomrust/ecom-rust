@@ -109,8 +109,10 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     }
     let lines = all(
         tx,
-        "SELECT id, variant_id, quantity FROM line_items \
-         WHERE store_id = $1 AND order_id = $2 AND quantity > 0 ORDER BY id",
+        "SELECT l.id, l.source_line_item_id, l.variant_id, l.quantity, COALESCE(d.kind, 'shipping') AS kind FROM line_items l \
+         LEFT JOIN products p ON p.store_id = l.store_id AND p.id = l.product_id \
+         LEFT JOIN delivery_profiles d ON d.store_id = p.store_id AND d.id = p.delivery_profile_id \
+         WHERE l.store_id = $1 AND l.order_id = $2 AND l.quantity > 0 ORDER BY l.id",
         vec![order.into()],
     )
     .await?;
@@ -122,45 +124,82 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     }
     let row = one(
         tx,
-        "SELECT number, currency, ship_address_id, delivery_total FROM orders \
+        "SELECT number, currency, ship_address_id, delivery_total, preferred_stock_location_id FROM orders \
          WHERE store_id = $1 AND id = $2",
         vec![order.into()],
     )
     .await?
     .ok_or_else(missing_order)?;
-    let rate = one(
-        tx,
-        "SELECT fulfillment_id, delivery_profile_id FROM delivery_rates \
-         WHERE store_id = $1 AND order_id = $2 ORDER BY selected DESC, id LIMIT 1",
-        vec![order.into()],
-    )
-    .await?;
-    let (id, profile) = match rate {
-        Some(rate) => (
-            sql::id(&rate, "fulfillment_id")?,
-            sql::opt_id(&rate, "delivery_profile_id")?,
-        ),
-        None => (Uuid::now_v7(), config::shipping_profile(tx).await?),
-    };
-    let cost = sql::money(tx, &row, "delivery_total")?;
-    exec(
-        tx,
-        "INSERT INTO fulfillments (id, store_id, order_id, sequence, number, stock_location_id, \
-         address_id, delivery_profile_id, currency, cost, pre_tax_amount, created_at, updated_at) \
-         VALUES ($2, $1, $3, 1, $4, $5, $6, $7, $8, $9, $9, now(), now())",
-        vec![
-            id.into(),
-            order.into(),
-            format!("{}-F1", sql::text(&row, "number")?).into(),
-            location.into(),
-            sql::opt_id(&row, "ship_address_id")?.into(),
-            profile.into(),
-            sql::text(&row, "currency")?.into(),
-            cost.into(),
-        ],
-    )
-    .await?;
+    // A quoted order keeps the delivery it was priced with.
+    let snapshot = crate::quoting::quoted_downloads(tx, order).await?;
+    let (mut physical, mut downloads) = (Vec::new(), Vec::new());
     for line in &lines {
+        let digital = match (&snapshot, sql::opt_id(line, "source_line_item_id")?) {
+            (Some(quoted), Some(source)) => quoted.contains(&source),
+            _ => sql::text(line, "kind")? == "digital",
+        };
+        if digital {
+            downloads.push(line)
+        } else {
+            physical.push(line)
+        }
+    }
+    let mut sequence = 0;
+    for (kind, lines) in [("shipping", physical), ("digital", downloads)] {
+        if lines.is_empty() {
+            continue;
+        }
+        sequence += 1;
+        let digital = kind == "digital";
+        let pickup = sql::opt_id(&row, "preferred_stock_location_id")?.filter(|_| !digital);
+        let kind = if pickup.is_some() { "pickup" } else { kind };
+        let rate = one(
+            tx,
+            &format!(
+                "SELECT fulfillment_id, delivery_profile_id FROM delivery_rates \
+                 WHERE store_id = $1 AND order_id = $2 AND fulfillment_type {} 'digital' \
+                 ORDER BY selected DESC, id LIMIT 1",
+                if digital { "=" } else { "<>" }
+            ),
+            vec![order.into()],
+        )
+        .await?;
+        let (id, profile) = match rate {
+            Some(rate) => (
+                sql::id(&rate, "fulfillment_id")?,
+                sql::opt_id(&rate, "delivery_profile_id")?,
+            ),
+            None if digital => (Uuid::now_v7(), config::digital_profile(tx).await?),
+            None => (Uuid::now_v7(), config::shipping_profile(tx).await?),
+        };
+        let cost = if sequence == 1 { sql::money(tx, &row, "delivery_total")? } else { Decimal::ZERO };
+        let address = if kind == "shipping" { sql::opt_id(&row, "ship_address_id")? } else { None };
+        exec(
+            tx,
+            "INSERT INTO fulfillments (id, store_id, order_id, sequence, number, stock_location_id, \
+             address_id, delivery_profile_id, currency, cost, pre_tax_amount, fulfillment_type, created_at, updated_at) \
+             VALUES ($2, $1, $3, $10, $4, $5, $6, $7, $8, $9, $9, $11, now(), now())",
+            vec![
+                id.into(),
+                order.into(),
+                format!("{}-F{sequence}", sql::text(&row, "number")?).into(),
+                pickup.unwrap_or(location).into(),
+                address.into(),
+                profile.into(),
+                sql::text(&row, "currency")?.into(),
+                cost.into(),
+                sequence.into(),
+                kind.into(),
+            ],
+        )
+        .await?;
+        add_items(tx, order, id, &lines, finalized).await?;
+    }
+    Ok(())
+}
+
+async fn add_items(tx: &Tx, order: Uuid, id: Uuid, lines: &[&QueryResult], finalized: bool) -> Result<()> {
+    for line in lines {
         exec(
             tx,
             "INSERT INTO fulfillment_items (id, store_id, fulfillment_id, line_item_id, variant_id, \
@@ -230,7 +269,8 @@ pub(crate) async fn finalize(tx: &mut Tx, order: Uuid) -> Result<()> {
         exec(
             tx,
             "UPDATE fulfillments SET stock_location_id = $3, updated_at = now() \
-             WHERE store_id = $1 AND order_id = $2 AND status = 'unfulfilled' AND stock_location_id <> $3",
+             WHERE store_id = $1 AND order_id = $2 AND status = 'unfulfilled' AND fulfillment_type <> 'pickup' \
+             AND stock_location_id <> $3",
             vec![order.into(), location.into()],
         )
         .await?;
@@ -746,7 +786,8 @@ pub async fn fulfill(
         }
         _ => return Err(refused("cannot_fulfill", "fulfillment cannot be fulfilled")),
     }
-    if state.unpaid {
+    let digital = f.fulfillment_type == "digital";
+    if state.unpaid || (digital && !state.funds_held) {
         return Err(refused("order_not_paid", "order is not paid"));
     }
     let ship = requested(&f, input.items.as_deref())?;
@@ -765,7 +806,10 @@ pub async fn fulfill(
         split_off(tx, &state, &f, &ship).await?;
         f = load(tx, order, id).await?;
     }
-    ports.inventory.ship(tx, order, id, &stock(&f)).await?;
+    // Digital units hold no stock, even if the product became physical since.
+    if !digital {
+        ports.inventory.ship(tx, order, id, &stock(&f)).await?;
+    }
     if number.is_some() || carrier.is_some() {
         upsert_delivery(tx, &f, number, carrier.map(Some)).await?;
     }
@@ -776,6 +820,9 @@ pub async fn fulfill(
         vec![id.into()],
     )
     .await?;
+    if digital {
+        crate::digital::issue(tx, &f).await?;
+    }
     set_status(tx, id, "fulfilled", "fulfilled_at").await?;
     ports.order.refresh_status(tx, ports, order).await?;
     let f = load(tx, order, id).await?;
@@ -917,10 +964,12 @@ pub async fn cancel_fulfillment(
     if state.status != "placed" {
         return Err(refused("order_not_placed", "order is not placed"));
     }
-    ports
-        .inventory
-        .deallocate(tx, order, id, &stock(&f))
-        .await?;
+    if f.fulfillment_type != "digital" {
+        ports
+            .inventory
+            .deallocate(tx, order, id, &stock(&f))
+            .await?;
+    }
     set_status(tx, id, "canceled", "canceled_at").await?;
     ports.order.refresh_status(tx, ports, order).await?;
     load(tx, order, id).await

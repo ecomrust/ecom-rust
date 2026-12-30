@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth;
+pub mod digital;
 pub mod sessions;
 
 use crate::error::ApiError;
@@ -106,6 +107,32 @@ pub async fn delivery_methods_index(
         })
     });
     Ok(Json(purchase::list(data.collect())))
+}
+
+#[utoipa::path(get, path = "/api/v1/store/delivery_methods/{id}/pickup_locations", params(("cart_id" = Option<String>, Query, description = "Only locations that can supply this cart; send its cart token")), responses((status = 200, description = "Pickup locations")), tag = "store")]
+pub async fn pickup_locations_index(
+    State(state): State<crate::state::AppState>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let method = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
+    let (auth, _, _) = cart_context(&req)?;
+    let pairs = query_pairs(&req);
+    let cart = query_value(&pairs, "cart_id")
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| Uuid::parse_str(raw).map_err(|_| ApiError::validation().with_field("cart_id", "is not an id")))
+        .transpose()?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(cart) = cart {
+        ecom_checkout::authorize(&tx, cart, auth.cart_token.as_deref(), auth.customer_id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+    }
+    let found = ecom_fulfillment::pickup_locations(&tx, method, cart).await.map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(purchase::list(found.iter().map(purchase::pickup_location_json).collect())))
 }
 
 #[utoipa::path(get, path = "/api/v1/store/carts/{id}/payment_methods", responses((status = 200, description = "Payment methods")), tag = "store")]
@@ -255,6 +282,7 @@ fn store_product_json(state: &crate::state::AppState, product: &ecom_catalog::Pr
         "description": product.description,
         "purchasable": product.purchasable,
         "in_stock": product.in_stock(),
+        "digital": product.digital,
         "default_variant_id": product.default_variant_id,
         "price": product.price.as_ref().map(money_json),
         "thumbnail_url": product.thumbnail().map(|m| crate::files::public_url(state, &m.storage_key)),
@@ -562,8 +590,11 @@ pub async fn cart_update(
 
 #[derive(serde::Deserialize, ToSchema)]
 pub struct FulfillmentChoice {
-    #[schema(value_type = String)]
-    pub selected_delivery_rate_id: Uuid,
+    #[schema(value_type = Option<String>)]
+    pub selected_delivery_rate_id: Option<Uuid>,
+    /// Where the shopper collects this fulfillment.
+    #[schema(value_type = Option<String>)]
+    pub pickup_location_id: Option<Uuid>,
 }
 
 #[utoipa::path(patch, path = "/api/v1/store/carts/{id}/fulfillments/{fulfillment_id}", request_body = FulfillmentChoice, responses((status = 200, description = "Delivery rate selected")), tag = "store")]
@@ -588,12 +619,13 @@ pub async fn cart_update_fulfillment(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let cart = ecom_checkout::select_delivery_rate(
+    let cart = ecom_checkout::choose_fulfillment(
         &mut tx,
         &state.kernel.ports,
         cart_id,
         fulfillment_id,
         choice.selected_delivery_rate_id,
+        choice.pickup_location_id,
     )
     .await
     .map_err(ApiError::from_workflow)?;
@@ -908,7 +940,18 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
         }),
         _ => None,
     };
+    let preferred_stock_location_id = match body.get("preferred_stock_location_id") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(value) => Some(Some(
+            value
+                .as_str()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+                .ok_or_else(|| ApiError::validation().with_field("preferred_stock_location_id", "is not an id"))?,
+        )),
+    };
     Ok(ecom_checkout::UpdateCart {
+        preferred_stock_location_id,
         email,
         shipping_address,
         saved_shipping_address: None,
@@ -1096,7 +1139,7 @@ pub async fn cart_complete(
     let order = ecom_orders::load_order(&tx, order.order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    let order = purchase::order_detail(tx, &order, true).await?;
+    let order = purchase::store_order_detail(&state, tx, &order).await?;
     Ok(Json(serde_json::json!({ "kind": "order", "order": order })))
 }
 
@@ -1117,7 +1160,7 @@ pub async fn order_show(
     let order = ecom_orders::load_order(&tx, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    purchase::order_detail(tx, &order, true).await.map(Json)
+    purchase::store_order_detail(&state, tx, &order).await.map(Json)
 }
 
 #[utoipa::path(post, path = "/api/v1/store/orders/{id}/cancel", responses((status = 200, description = "Order canceled")), tag = "store")]
@@ -1140,5 +1183,5 @@ pub async fn order_cancel(
     let order = ecom_orders::shopper_cancel_order(&mut tx, &state.kernel.ports, order_id)
         .await
         .map_err(ApiError::from_workflow)?;
-    purchase::order_detail(tx, &order, true).await.map(Json)
+    purchase::store_order_detail(&state, tx, &order).await.map(Json)
 }

@@ -12,6 +12,10 @@ use crate::tx::{Db, Tx};
 use crate::TenantContext;
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// The largest private file an upload accepts.
+pub const PRIVATE_MAX_BYTES: u64 = 6 * 1024 * 1024;
+/// Seconds a signed private file URL stays valid.
+pub const PRIVATE_URL_TTL: i64 = 300;
 
 #[derive(Clone)]
 pub struct LocalFiles {
@@ -29,6 +33,69 @@ impl LocalFiles {
 
     fn path_for(&self, storage_key: &str) -> PathBuf {
         self.root.join(storage_key)
+    }
+
+    async fn store(
+        &self,
+        tenant: &TenantContext,
+        bytes: &[u8],
+        filename: &str,
+        content_type: &str,
+        visibility: &'static str,
+    ) -> Result<FileInfo, WorkflowError> {
+        let id = Uuid::now_v7();
+        let now = chrono_stamp();
+        let storage_key = format!("{}/{}/{}", tenant.store_id(), &now[..7], id);
+        let path = self.path_for(&storage_key);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        }
+        std::fs::write(&path, bytes).map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+
+        let tx = self
+            .db
+            .begin(tenant)
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let filename = sanitize_filename(filename);
+        let sql = match tx.dialect() {
+            ecom_db::Dialect::Postgres => format!(
+                "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
+                 byte_size, status, metadata, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, '{visibility}', $3, $4, $5, $6, 'ready', '{{}}'::jsonb, now(), now())"
+            ),
+            ecom_db::Dialect::Sqlite => format!(
+                "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
+                 byte_size, status, metadata, created_at, updated_at) \
+                 VALUES (?, ?, '{visibility}', ?, ?, ?, ?, 'ready', '{{}}', datetime('now'), datetime('now'))"
+            ),
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    uuid_val(tx.dialect(), id),
+                    uuid_val(tx.dialect(), tenant.store_id()),
+                    storage_key.clone().into(),
+                    filename.clone().into(),
+                    content_type.to_string().into(),
+                    (bytes.len() as i64).into(),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.commit()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        Ok(FileInfo {
+            id,
+            filename,
+            content_type: content_type.to_string(),
+            byte_size: bytes.len() as u64,
+            storage_key,
+        })
     }
 }
 
@@ -127,15 +194,19 @@ async fn load_file(tx: &Tx, id: Uuid) -> Result<(FileInfo, String, String), Work
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 async fn public_ready(tx: &Tx, id: Uuid) -> Result<bool, WorkflowError> {
+    ready_as(tx, id, "public").await
+}
+
+async fn ready_as(tx: &Tx, id: Uuid, visibility: &'static str) -> Result<bool, WorkflowError> {
     let sql = match tx.dialect() {
-        ecom_db::Dialect::Postgres => {
+        ecom_db::Dialect::Postgres => format!(
             "SELECT id FROM files WHERE store_id = $1::uuid AND id = $2::uuid \
-             AND deleted_at IS NULL AND visibility = 'public' AND status = 'ready'"
-        }
-        ecom_db::Dialect::Sqlite => {
+             AND deleted_at IS NULL AND visibility = '{visibility}' AND status = 'ready'"
+        ),
+        ecom_db::Dialect::Sqlite => format!(
             "SELECT id FROM files WHERE store_id = ? AND id = ? \
-             AND deleted_at IS NULL AND visibility = 'public' AND status = 'ready'"
-        }
+             AND deleted_at IS NULL AND visibility = '{visibility}' AND status = 'ready'"
+        ),
     };
     let values = [uuid_val(tx.dialect(), tx.store_id()), uuid_val(tx.dialect(), id)];
     let row = tx
@@ -169,59 +240,59 @@ impl FilePort for LocalFiles {
                 "declared content type does not match the file bytes",
             ));
         }
-        let id = Uuid::now_v7();
-        let now = chrono_stamp();
-        let storage_key = format!("{}/{}/{}", tenant.store_id(), &now[..7], id);
-        let path = self.path_for(&storage_key);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-        }
-        std::fs::write(&path, bytes).map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        self.store(tenant, bytes, &meta.filename, sniffed, "public").await
+    }
 
+    async fn put_private(
+        &self,
+        tenant: &TenantContext,
+        bytes: &[u8],
+        meta: FileMeta,
+    ) -> Result<FileInfo, WorkflowError> {
+        if bytes.len() as u64 > PRIVATE_MAX_BYTES {
+            return Err(WorkflowError::new("file_too_large", "file is too large"));
+        }
+        if bytes.is_empty() {
+            return Err(WorkflowError::new("validation_error", "file is empty"));
+        }
+        let content_type = private_type(&meta.content_type)?;
+        self.store(tenant, bytes, &meta.filename, &content_type, "private").await
+    }
+
+    async fn claim_private(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError> {
+        let (info, _, status) = load_file(tx, id).await.map_err(|err| match err.code {
+            "not_found" => WorkflowError::new("upload_not_found", "file was not found"),
+            _ => err,
+        })?;
+        if status != "ready" {
+            return Err(WorkflowError::new("validation_error", "file is not ready"));
+        }
+        if !ready_as(tx, id, "private").await? {
+            return Err(WorkflowError::new("attachment_must_be_private", "file is not private"));
+        }
+        attach(tx, id).await?;
+        Ok(info)
+    }
+
+    async fn open_private(&self, tenant: &TenantContext, id: Uuid) -> Result<(FileInfo, Vec<u8>), WorkflowError> {
+        let missing = || WorkflowError::new("not_found", "file was not found");
         let tx = self
             .db
-            .begin(tenant)
+            .begin_read(tenant)
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-        let filename = sanitize_filename(&meta.filename);
-        let sql = match tx.dialect() {
-            ecom_db::Dialect::Postgres => {
-                "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
-                 byte_size, status, metadata, created_at, updated_at) \
-                 VALUES ($1::uuid, $2::uuid, 'public', $3, $4, $5, $6, 'ready', '{}'::jsonb, now(), now())"
-            }
-            ecom_db::Dialect::Sqlite => {
-                "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
-                 byte_size, status, metadata, created_at, updated_at) \
-                 VALUES (?, ?, 'public', ?, ?, ?, ?, 'ready', '{}', datetime('now'), datetime('now'))"
-            }
-        };
-        tx.conn()
-            .execute_raw(Statement::from_sql_and_values(
-                backend(tx.dialect()),
-                sql,
-                [
-                    uuid_val(tx.dialect(), id),
-                    uuid_val(tx.dialect(), tenant.store_id()),
-                    storage_key.clone().into(),
-                    filename.clone().into(),
-                    sniffed.to_string().into(),
-                    (bytes.len() as i64).into(),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-        tx.commit()
+        if !ready_as(&tx, id, "private").await? {
+            return Err(missing());
+        }
+        let (info, stored, _) = load_file(&tx, id).await?;
+        tx.rollback()
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
-        Ok(FileInfo {
-            id,
-            filename,
-            content_type: sniffed.to_string(),
-            byte_size: bytes.len() as u64,
-            storage_key,
-        })
+        let bytes = std::fs::read(self.path_for(&stored)).map_err(|_| missing())?;
+        if bytes.len() as u64 != info.byte_size {
+            return Err(missing());
+        }
+        Ok((info, bytes))
     }
 
     async fn get_many(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, FileInfo>, WorkflowError> {
@@ -332,6 +403,12 @@ impl FilePort for LocalFiles {
         if !public_ready(tx, id).await? {
             return Err(WorkflowError::new("validation_error", "file is not public"));
         }
+        attach(tx, id).await?;
+        Ok(info)
+    }
+}
+
+async fn attach(tx: &Tx, id: Uuid) -> Result<(), WorkflowError> {
         let sql = match tx.dialect() {
             ecom_db::Dialect::Postgres => {
                 "UPDATE files SET attached_at = COALESCE(attached_at, now()), updated_at = now() \
@@ -350,8 +427,7 @@ impl FilePort for LocalFiles {
             ))
             .await
             .map_err(db_err)?;
-        Ok(info)
-    }
+        Ok(())
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -380,4 +456,101 @@ fn chrono_stamp() -> String {
     let days = secs / 86400;
     let year = 1970 + (days / 365);
     format!("{year:04}-01")
+}
+
+/// A declared media type, lowercased and without parameters.
+fn private_type(raw: &str) -> Result<String, WorkflowError> {
+    let value = raw.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Ok("application/octet-stream".into());
+    }
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    match value.split_once('/') {
+        Some((kind, sub)) if value.len() <= 127 && token(kind) && token(sub) => Ok(value),
+        _ => Err(WorkflowError::new("unsupported_file_type", "content type is invalid")),
+    }
+}
+
+/// HMAC-SHA256 of `parts` under `key`, each part length-prefixed.
+pub fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("hmac key");
+    for part in parts {
+        mac.update(&(part.len() as u64).to_le_bytes());
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether two strings are equal, in time that depends only on their length.
+pub fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left.bytes().zip(right.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// `secs` since the epoch as an RFC 3339 UTC timestamp.
+pub fn rfc3339(secs: i64) -> String {
+    let at = sea_orm::prelude::TimeDateTimeWithTimeZone::from_unix_timestamp(secs)
+        .unwrap_or(sea_orm::prelude::TimeDateTimeWithTimeZone::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+/// A token that opens private file `file` of `store` until `expires`.
+pub fn private_token(key: &[u8], store: Uuid, file: Uuid, expires: i64) -> String {
+    let body = format!("{}.{}.{expires}", store.simple(), file.simple());
+    let sig = hex(&mac(key, &[b"ecom:private-file", body.as_bytes()]));
+    format!("{body}.{sig}")
+}
+
+/// The store and file a live, untampered token opens.
+pub fn open_token(key: &[u8], token: &str, now: i64) -> Option<(Uuid, Uuid)> {
+    let (body, sig) = token.rsplit_once('.')?;
+    if !same(sig, &hex(&mac(key, &[b"ecom:private-file", body.as_bytes()]))) {
+        return None;
+    }
+    let mut parts = body.split('.');
+    let store = Uuid::parse_str(parts.next()?).ok()?;
+    let file = Uuid::parse_str(parts.next()?).ok()?;
+    let expires: i64 = parts.next()?.parse().ok()?;
+    (now < expires).then_some((store, file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_tokens_expire_and_resist_tampering() {
+        let (store, file) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let token = private_token(b"key", store, file, 100);
+        assert_eq!(open_token(b"key", &token, 99), Some((store, file)));
+        assert_eq!(open_token(b"key", &token, 100), None);
+        assert_eq!(open_token(b"other", &token, 99), None);
+        assert_eq!(open_token(b"key", &token.replace(".100.", ".200."), 99), None);
+        assert_eq!(rfc3339(1_688_096_058), "2023-06-30T03:34:18Z");
+    }
 }

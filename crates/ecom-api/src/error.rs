@@ -125,6 +125,12 @@ impl ApiError {
                 "A variant uses this option value",
             ),
             "file_too_large" => Self::request_too_large(),
+            "upload_not_found" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "upload_not_found", "Uploaded file was not found"),
+            "attachment_must_be_private" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "attachment_must_be_private",
+                "The file must be uploaded privately",
+            ),
             "invalid_name" => Self::validation().with_field("name", err.message),
             "invalid_price" => Self::validation().with_field("price", err.message),
             "invalid_stock" => Self::validation().with_field("stock", err.message),

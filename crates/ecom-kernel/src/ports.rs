@@ -109,6 +109,8 @@ pub mod dto {
     pub struct StockCount {
         pub on_hand: i32,
         pub available: i32,
+        /// The most available at the default location or any open pickup location.
+        pub shopper_available: i32,
     }
 
     #[derive(Clone, Debug)]
@@ -372,6 +374,8 @@ pub mod dto {
         pub number: String,
         /// Whether checkout payment is still owed.
         pub unpaid: bool,
+        /// Whether captured or gateway-authorized money covers the total.
+        pub funds_held: bool,
     }
 
     #[derive(Clone, Debug)]
@@ -1075,6 +1079,11 @@ pub trait OrderPort: Send + Sync {
         Err(missing("OrderPort"))
     }
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
+    /// The order's state without locking it.
+    async fn state(&self, tx: &Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("OrderPort"))
+    }
     /// Lock the order row, which every fulfillment write takes before stock levels.
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
         let _ = (tx, id);
@@ -1219,6 +1228,8 @@ pub const RETURN_UNAPPLIED: &str = "payments.return_unapplied";
 /// Job enqueued with a settled inbound webhook as `{"webhook_id": ...}`.
 pub const HANDLE_WEBHOOK: &str = "payments.handle_webhook";
 pub const ORDER_PLACED: &str = "order.placed";
+/// Job enqueued when a placed order's funds become held as `{"order_id": ...}`.
+pub const AUTO_FULFILL: &str = "fulfillment.auto_fulfill";
 pub const ORDER_CANCELED: &str = "order.canceled";
 pub const FULFILLMENT_FULFILLED: &str = "fulfillment.fulfilled";
 /// Emitted once every refund of a return completed. The payload carries `order_id` and
@@ -1254,6 +1265,41 @@ pub trait FulfillmentPort: Send + Sync {
     }
     /// Whether the cart's stored quote no longer matches its contents or the delivery setup.
     async fn is_stale(&self, tx: &Tx, cart: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(false)
+    }
+    /// The kind of each live delivery profile among `ids`: `shipping` or `digital`.
+    async fn delivery_profiles(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, WorkflowError> {
+        let _ = (tx, ids);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Fulfill the order's digital fulfillments once it is paid.
+    async fn auto_fulfill(&self, tenant: &TenantContext, ports: &Ports, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tenant, ports, order);
+        Ok(())
+    }
+    /// Email the download links of a fulfilled digital fulfillment.
+    async fn send_digital_links(&self, tenant: &TenantContext, ports: &Ports, fulfillment: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tenant, ports, fulfillment);
+        Ok(())
+    }
+    /// Refuse a location shoppers cannot pick up from.
+    async fn require_pickup_location(&self, tx: &Tx, location: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, location);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Whether `method` is a shipping method.
+    async fn ships(&self, tx: &Tx, method: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, method);
+        Ok(false)
+    }
+    /// Where the cart's pickup location is, for tax.
+    async fn pickup_destination(&self, tx: &Tx, cart: Uuid) -> Result<Option<TaxDestination>, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(None)
+    }
+    /// Whether the cart's stored quote is a complete delivery that a paid cart can keep.
+    async fn keeps_quote(&self, tx: &Tx, cart: Uuid) -> Result<bool, WorkflowError> {
         let _ = (tx, cart);
         Ok(false)
     }
@@ -1370,6 +1416,21 @@ pub trait FilePort: Send + Sync {
     async fn claim(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError>;
     /// Bytes of a live, public, ready image named exactly by `storage_key`.
     async fn open_public(&self, storage_key: &str) -> Result<(FileInfo, Vec<u8>), WorkflowError>;
+    /// Store a file that only a signed URL can serve.
+    async fn put_private(&self, tenant: &TenantContext, bytes: &[u8], meta: FileMeta) -> Result<FileInfo, WorkflowError> {
+        let _ = (tenant, bytes, meta);
+        Err(missing("FilePort"))
+    }
+    /// Mark a live, private, ready file attached.
+    async fn claim_private(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
+    /// Bytes of a live, private, ready file.
+    async fn open_private(&self, tenant: &TenantContext, id: Uuid) -> Result<(FileInfo, Vec<u8>), WorkflowError> {
+        let _ = (tenant, id);
+        Err(missing("FilePort"))
+    }
 }
 
 #[async_trait::async_trait]

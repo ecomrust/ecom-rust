@@ -52,7 +52,7 @@ fn route_table_is_valid() {
 }
 
 fn next_registration(src: &str) -> Option<usize> {
-    [".get(", ".post(", ".patch(", ".delete("]
+    [".get(", ".head(", ".post(", ".patch(", ".delete("]
         .iter()
         .filter_map(|method| src.find(method))
         .min()
@@ -60,7 +60,7 @@ fn next_registration(src: &str) -> Option<usize> {
 
 #[test]
 fn registration_scan_sees_every_method() {
-    for method in [".get(", ".post(", ".patch(", ".delete("] {
+    for method in [".get(", ".head(", ".post(", ".patch(", ".delete("] {
         assert_eq!(next_registration(&format!("x{method}")), Some(1), "{method}");
     }
 }

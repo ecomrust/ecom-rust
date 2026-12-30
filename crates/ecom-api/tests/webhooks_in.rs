@@ -704,3 +704,129 @@ async fn a_webhook_for_a_draft_out_of_stock_returns_the_payment() {
     assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
     assert_eq!(shop.count("payments", "unapplied_at IS NOT NULL").await, 1);
 }
+
+async fn profile(shop: &Shop, kind: &str) -> Value {
+    let profiles = shop.admin("GET", "/delivery_profiles", Value::Null).await;
+    profiles["data"].as_array().unwrap().iter().find(|p| p["kind"] == kind).unwrap()["id"].clone()
+}
+
+/// A digital-only cart ready for payment, and its product.
+async fn digital_cart(shop: &Shop) -> (hosted::Cart, Value) {
+    let digital = profile(shop, "digital").await;
+    let product = shop
+        .admin("POST", "/products", json!({"name": "Guide", "price": {"amount": "12", "currency": "USD"}, "delivery_profile_id": digital}))
+        .await;
+    shop.admin("POST", &format!("/products/{}/activate", product["id"].as_str().unwrap()), json!({})).await;
+    let (_, created) = shop.send("POST", "/carts", "", None, json!({})).await;
+    let cart = hosted::Cart { id: created["id"].as_str().unwrap().into(), token: created["token"].as_str().unwrap().into() };
+    shop.ok(&cart, "POST", &format!("{}/items", cart.path()), json!({"variant_id": product["default_variant_id"], "quantity": 1})).await;
+    let shown = shop.ok(&cart, "PATCH", &cart.path(), json!({"email": "buyer@example.com"})).await;
+    assert!(shown["delivery_method_id"].is_string(), "{shown}");
+    (cart, product)
+}
+
+async fn make_physical(shop: &Shop, product: &Value) {
+    let shipping = profile(shop, "shipping").await;
+    shop.admin("PATCH", &format!("/products/{}", product["id"].as_str().unwrap()), json!({"delivery_profile_id": shipping})).await;
+}
+
+async fn auto_jobs(shop: &Shop) -> u64 {
+    shop.exec("UPDATE outbox_events SET name = name WHERE store_id = $1 AND name = 'fulfillment.auto_fulfill'", &[]).await
+}
+
+#[tokio::test]
+async fn gateway_webhooks_pay_for_digital_delivery() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    let (cart, _) = digital_cart(&shop).await;
+    let session = shop.session(&cart).await;
+    let settlement = shop.gateway.pay(&session);
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "authorized", &session, settlement.clone())).await.0, 200);
+    let order = uuid(&shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await["order_id"]);
+    let tx = shop.state.db.begin_read(&shop.ctx()).await.unwrap();
+    assert!(ports.order.state(&tx, order).await.unwrap().funds_held);
+    tx.commit().await.unwrap();
+
+    // A capture webhook queues the delivery again while it waits.
+    let payment = uuid(&shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await["payment"]["id"]);
+    *shop.gateway.modify.lock().unwrap() = Some(json!({"outcome": "requested", "operation_reference": "ch_1"}));
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let claim = ecom_payments::lifecycle::claim_capture(&mut tx, payment, None).await.unwrap();
+    tx.commit().await.unwrap();
+    let payments = ecom_payments::Payments::new(shop.state.db.clone(), shop.state.kernel.plugins.clone());
+    payments.run(&shop.ctx(), ports, claim).await.unwrap();
+    let before = auto_jobs(&shop).await;
+    assert_eq!(deliver(&shop, hook, &modification("evt_2", "capture-succeeded", "ch_1", &settlement["reference"])).await.0, 200);
+    assert_eq!(shop.count("payments", "status = 'completed'").await, 1);
+    assert_eq!(auto_jobs(&shop).await, before + 1);
+    ports.fulfillment.auto_fulfill(&shop.ctx(), ports, order).await.unwrap();
+    assert_eq!(shop.count("fulfillments", "fulfillment_type = 'digital' AND status = 'fulfilled'").await, 1);
+}
+
+#[tokio::test]
+async fn paid_carts_keep_their_quoted_delivery() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+
+    // A digital product made physical while its payment is held stays digital.
+    let (cart, product) = digital_cart(&shop).await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    shop.complete(&cart, &session).await;
+    make_physical(&shop, &product).await;
+    let order = shop.ok(&cart, "POST", &format!("{}/complete", cart.path()), json!({})).await["order"].clone();
+    assert_eq!(order["fulfillments"].as_array().unwrap().len(), 1);
+    assert_eq!(order["fulfillments"][0]["fulfillment_type"], "digital");
+
+    // The same edit before a webhook settles the payment.
+    let (cart, product) = digital_cart(&shop).await;
+    let session = shop.session(&cart).await;
+    make_physical(&shop, &product).await;
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "captured", &session, shop.gateway.pay(&session))).await.0, 200);
+    assert_eq!(shop.count("fulfillments", "fulfillment_type = 'digital'").await, 2);
+
+    // A shipping method turned into pickup still ships to the quoted address.
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    shop.complete(&cart, &session).await;
+    shop.exec("UPDATE delivery_methods SET fulfillment_type = 'pickup' WHERE store_id = $1 AND fulfillment_type = 'shipping'", &[]).await;
+    let order = shop.ok(&cart, "POST", &format!("{}/complete", cart.path()), json!({})).await["order"].clone();
+    assert_eq!(order["fulfillments"][0]["fulfillment_type"], "shipping");
+    assert!(order["shipping_address"].is_object());
+    assert_eq!(shop.count("payments", RETURNED).await, 0);
+}
+
+#[tokio::test]
+async fn paid_carts_without_a_destination_are_refused() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+
+    // A physical line the digital quote never covered still needs an address.
+    let (cart, product) = digital_cart(&shop).await;
+    let session = shop.session(&cart).await;
+    make_physical(&shop, &product).await;
+    shop.exec("UPDATE delivery_rates SET metadata = '{\"lines\":[]}' WHERE store_id = $1", &[]).await;
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "captured", &session, shop.gateway.pay(&session))).await.0, 200);
+    assert_eq!(shop.count("payments", RETURNED).await, 1);
+
+    // A remembered method without a selected rate is not a quote.
+    let cart = shop.cart().await;
+    let session = shop.session(&cart).await;
+    shop.gateway.pay(&session);
+    shop.complete(&cart, &session).await;
+    shop.exec("UPDATE delivery_rates SET selected = FALSE WHERE store_id = $1", &[]).await;
+    shop.exec("UPDATE delivery_methods SET fulfillment_type = 'pickup' WHERE store_id = $1 AND fulfillment_type = 'shipping'", &[]).await;
+    let (status, out) = shop.call(&cart, "POST", &format!("{}/complete", cart.path()), json!({})).await;
+    assert_eq!(status, 422, "{out}");
+    assert_eq!(shop.count("payments", RETURNED).await, 2);
+
+    // A pickup quote without its location is not kept either.
+    shop.exec("UPDATE delivery_rates SET fulfillment_type = 'pickup', selected = TRUE WHERE store_id = $1 AND fulfillment_type = 'shipping'", &[]).await;
+    let tx = shop.state.db.begin_read(&shop.ctx()).await.unwrap();
+    assert!(!ports.fulfillment.keeps_quote(&tx, Uuid::parse_str(&cart.id).unwrap()).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(shop.count("orders", "id IS NOT NULL").await, 0);
+}

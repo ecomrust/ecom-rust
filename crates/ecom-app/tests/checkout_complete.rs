@@ -4837,3 +4837,65 @@ mod stored_value {
         assert_eq!(edited["store_credit_total"], "6.00");
     }
 }
+
+#[tokio::test]
+async fn server_handlers_deliver_paid_digital_orders() {
+    use serde_json::json;
+    let shop = shop("digital@example.com", "Digital Shop").await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let staff = |method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let shop = &shop;
+        async move {
+            let (status, out) = as_admin(shop, method, &path, body).await;
+            assert!(status < 300, "{method} {path}: {status} {out}");
+            out
+        }
+    };
+    let store = staff("GET", "/store".into(), None).await;
+    staff("PATCH", "/store".into(), Some(json!({"storefront_url": "https://shop.example", "lock_version": store["lock_version"]}))).await;
+    let profiles = staff("GET", "/delivery_profiles".into(), None).await;
+    let digital = profiles["data"].as_array().unwrap().iter().find(|p| p["kind"] == "digital").unwrap()["id"].clone();
+    let product = staff("POST", "/products".into(), Some(json!({"name": "Guide", "price": {"amount": "12", "currency": "USD"}, "delivery_profile_id": digital}))).await;
+    let pid = product["id"].as_str().unwrap();
+    let meta = ecom_kernel::ports::dto::FileMeta { filename: "guide.pdf".into(), content_type: "application/pdf".into() };
+    let file = shop.ports.file.put_private(&ctx, b"%PDF guide", meta).await.unwrap();
+    staff("POST", format!("/products/{pid}/digital_assets"), Some(json!({"file_token": file.id}))).await;
+    staff("POST", format!("/products/{pid}/activate"), Some(json!({}))).await;
+
+    let place = || async {
+        let (cart_id, token) = create_cart(&shop).await;
+        let path = format!("/carts/{cart_id}");
+        let item = json!({"variant_id": product["default_variant_id"], "quantity": 1});
+        assert_eq!(as_store(&shop, "POST", &format!("{path}/items"), &token, Some(item)).await.0, 200);
+        assert_eq!(as_store(&shop, "PATCH", &path, &token, Some(json!({"email": "buyer@example.com"}))).await.0, 200);
+        pay(&shop, &cart_id, &token, false).await;
+        let (status, done) = complete(&shop, &cart_id, &token).await;
+        assert_eq!(status, 200, "{done}");
+        done["order"]["id"].as_str().unwrap().to_string()
+    };
+    let jobs = jobs_of(&shop);
+    let delivered = || count(&shop, "fulfillments", "fulfillment_type = 'digital' AND status = 'fulfilled'");
+    let mailed = || count(&shop, "email_deliveries", "key = 'order.digital_links'");
+
+    // Paid before its placement is handled.
+    let first = place().await;
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &first).await, None).await.unwrap();
+    update_payments(
+        &shop,
+        "DELETE FROM outbox_events WHERE store_id = $1::uuid AND name = 'fulfillment.auto_fulfill'",
+        "DELETE FROM outbox_events WHERE store_id = ? AND name = 'fulfillment.auto_fulfill'",
+    )
+    .await;
+    jobs.run_once().await.unwrap();
+    assert_eq!((delivered().await, mailed().await), (1, 1));
+
+    // Paid after its placement was handled.
+    let second = place().await;
+    jobs.run_once().await.unwrap();
+    assert_eq!((delivered().await, mailed().await), (1, 1));
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &second).await, None).await.unwrap();
+    jobs.run_once().await.unwrap();
+    assert_eq!((delivered().await, mailed().await), (2, 2));
+    assert_eq!(count(&shop, "digital_links", "id IS NOT NULL").await, 2);
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("ecom-complete-{}", shop.store_id)));
+}

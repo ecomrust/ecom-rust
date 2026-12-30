@@ -365,6 +365,7 @@ async fn tax_inputs(
         });
     }
     items.retain(|item| item.amount.bytes().any(|b| (b'1'..=b'9').contains(&b)));
+    let pickup = ports.fulfillment.pickup_destination(tx, cart_id).await?;
     let destination = match cart.ship_address_id {
         Some(id) => load_address(tx, id).await?.map(|a| TaxDestination {
             country_code: a.country_code,
@@ -374,6 +375,7 @@ async fn tax_inputs(
         }),
         None => None,
     };
+    let destination = pickup.or(destination);
     let r = row(
         tx,
         "SELECT delivery_total FROM carts WHERE store_id = $1 AND id = $2",

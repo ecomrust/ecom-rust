@@ -257,6 +257,36 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             Ok(())
         }
     });
+    let ports = kernel.ports.clone();
+    let auto_fulfill = move |ctx: ecom_jobs::JobCtx| {
+        let ports = ports.clone();
+        async move {
+            let order = id(&ctx.payload["order_id"])?;
+            ports
+                .fulfillment
+                .auto_fulfill(ctx.tenant()?, &ports, order)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    };
+    use ecom_kernel::ports::AUTO_FULFILL;
+    jobs.handle(AUTO_FULFILL, auto_fulfill.clone());
+    jobs.subscribe(AUTO_FULFILL, &[ORDER_PLACED], auto_fulfill);
+    let ports = kernel.ports.clone();
+    jobs.subscribe("fulfillment.send_digital_links", &[FULFILLMENT_FULFILLED], move |ctx| {
+        let ports = ports.clone();
+        async move {
+            if ctx.payload["fulfillment_type"] != "digital" || ctx.payload["notify_customer"] == false {
+                return Ok(());
+            }
+            let fulfillment = id(&ctx.payload["fulfillment_id"])?;
+            ports
+                .fulfillment
+                .send_digital_links(ctx.tenant()?, &ports, fulfillment)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
     use ecom_platform::{email, retry, webhooks};
     let mailer = kernel.ports.email.clone();
     jobs.handle(email::RETRY, move |ctx| {

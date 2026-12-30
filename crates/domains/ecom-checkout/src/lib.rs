@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use ecom_db::{DbDecimal, Dialect};
-use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, StockLine, VariantInfo, WorkflowError};
+use ecom_kernel::ports::dto::{Publishable, PurchaseView, Requirement, VariantInfo, WorkflowError};
 use ecom_kernel::ports::{CartPort, FulfillmentPort, PaymentPort, Ports, PricingPort};
 use ecom_kernel::{Db, TenantContext, Tx};
 use rand::RngCore;
@@ -24,7 +24,7 @@ use uuid::Uuid;
 use sql::{backend, bytes, opt_uuid, parse_uuid, uuid_val};
 
 pub use delivery::{
-    body_stale, delivery_stale, refresh_delivery, refresh_totals, select_delivery_rate,
+    body_stale, choose_fulfillment, delivery_stale, refresh_delivery, refresh_totals,
 };
 pub use purchase::{remove_item, update_item};
 pub use totals::{Totals, apply_code, apply_code_as, purchase_totals, recalculate as recalculate_totals, remove_code};
@@ -52,6 +52,7 @@ pub struct CartBody {
     pub total: String,
     pub total_quantity: i32,
     pub delivery_method_id: Option<Uuid>,
+    pub preferred_stock_location_id: Option<Uuid>,
     pub ship_address_id: Option<Uuid>,
     pub customer_id: Option<Uuid>,
     pub current_step: String,
@@ -81,6 +82,8 @@ pub struct UpdateCart {
     /// A saved address and the signed-in customer choosing it.
     pub saved_shipping_address: Option<(Uuid, Uuid)>,
     pub delivery_method_id: Option<Uuid>,
+    /// `Some(None)` returns the cart to shipping.
+    pub preferred_stock_location_id: Option<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +213,7 @@ pub async fn add_item(
     let wanted = existing + quantity;
     // Availability opens its own read transaction. SQLite serializes writers, so
     // the stock check stays on this cart transaction.
-    if stock_short(tx, cart_id, variant_id, wanted).await? {
+    if stock_short(tx, cart_id, variant_id, wanted, true).await? {
         return Err(WorkflowError::new(
             "out_of_stock",
             "variant is out of stock",
@@ -364,6 +367,49 @@ pub async fn update(
                     uuid_val(tx.dialect(), tx.store_id()),
                     uuid_val(tx.dialect(), cart_id),
                 ],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    let mut preferred = patch.preferred_stock_location_id;
+    // Choosing shipping leaves pickup.
+    if preferred.is_none()
+        && let Some(method) = patch.delivery_method_id
+        && ports.fulfillment.ships(tx, method).await?
+    {
+        preferred = Some(None);
+    }
+    if let Some(location) = preferred {
+        if let Some(location) = location {
+            ports.fulfillment.require_pickup_location(tx, location).await?;
+        } else if patch.delivery_method_id.is_none() {
+            let waiting = ports.fulfillment.requirements(tx, cart_id).await?;
+            let row = tx
+                .conn()
+                .query_one_raw(sql::query(
+                    tx,
+                    "SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND preferred_stock_location_id IS NOT NULL",
+                    vec![cart_id.into()],
+                ))
+                .await
+                .map_err(db_err)?;
+            // Leaving pickup drops the pickup method with its location.
+            if row.is_some() || waiting.iter().any(|r| r.code == "pickup_location_required") {
+                tx.conn()
+                    .execute_raw(sql::query(
+                        tx,
+                        "UPDATE carts SET delivery_method_id = NULL WHERE store_id = $1 AND id = $2",
+                        vec![cart_id.into()],
+                    ))
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        tx.conn()
+            .execute_raw(sql::query(
+                tx,
+                "UPDATE carts SET preferred_stock_location_id = $3, updated_at = now() WHERE store_id = $1 AND id = $2",
+                vec![cart_id.into(), location.into()],
             ))
             .await
             .map_err(db_err)?;
@@ -1040,36 +1086,33 @@ async fn save_address(tx: &mut Tx, input: &AddressInput) -> Result<Uuid, Workflo
 }
 
 async fn reserve_cart(tx: &mut Tx, ports: &Ports, cart_id: Uuid) -> Result<(), WorkflowError> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND cart_id = $2::uuid"
-        }
-        Dialect::Sqlite => {
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND cart_id = ?"
-        }
-    };
-    let rows = tx
-        .conn()
-        .query_all_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), tx.store_id()),
-                uuid_val(tx.dialect(), cart_id),
-            ],
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(StockLine {
-            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
-            quantity: row.try_get("", "quantity").map_err(db_err)?,
-            location_id: None,
-        });
-    }
+    let items = ports.fulfillment.stock_lines(tx, cart_id).await?;
     // reserve replaces the cart's previous holds in one locked pass.
+    if awaits_pickup(tx, cart_id, &items).await? {
+        return ports.inventory.reserve_available(tx, cart_id, &items).await;
+    }
     ports.inventory.reserve(tx, cart_id, &items).await
+}
+
+/// Whether an unplaced cart holds units only a pickup location can supply.
+async fn awaits_pickup(
+    tx: &Tx,
+    cart_id: Uuid,
+    items: &[ecom_kernel::ports::dto::StockLine],
+) -> Result<bool, WorkflowError> {
+    if !unplaced(tx, cart_id).await? {
+        return Ok(false);
+    }
+    let mut found = false;
+    for item in items {
+        if stock_short(tx, cart_id, item.variant_id, item.quantity, false).await? {
+            if stock_short(tx, cart_id, item.variant_id, item.quantity, true).await? {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 /// The client-facing cart. Every body it returns has its requirements evaluated.
@@ -1097,7 +1140,7 @@ async fn read_body(
     let completed_at = ecom_db::dialect::rfc3339_expr(dialect, "c.completed_at");
     let sql = format!(
         "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.total, c.total_quantity, \
-         c.delivery_method_id, c.ship_address_id, c.customer_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
+         c.delivery_method_id, c.preferred_stock_location_id, c.ship_address_id, c.customer_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
          (SELECT o.id FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id AND c.completed_at IS NOT NULL) AS order_id \
          FROM carts c WHERE c.store_id = $1 AND c.id = $2"
     );
@@ -1118,7 +1161,7 @@ async fn read_body(
     let catalog = completed_at
         .is_none()
         .then_some((ports, channel_id, currency.as_str()));
-    let mut requirements = evaluate(
+    let requirements = evaluate(
         tx,
         catalog,
         cart_id,
@@ -1130,9 +1173,6 @@ async fn read_body(
         completing,
     )
     .await?;
-    if completed_at.is_none() && ship_address_id.is_some() && !items.is_empty() {
-        delivery::delivery_requirements(tx, ports, cart_id, &mut requirements).await?;
-    }
     let order_id = opt_uuid(dialect, &row, "order_id").map_err(parse_err)?;
     let fulfillments = delivery::cart_fulfillments(tx, ports, cart_id, order_id).await?;
     let current_step = current_step(&requirements);
@@ -1151,6 +1191,7 @@ async fn read_body(
         total,
         total_quantity: row.try_get("", "total_quantity").map_err(db_err)?,
         delivery_method_id,
+        preferred_stock_location_id: opt_uuid(dialect, &row, "preferred_stock_location_id").map_err(parse_err)?,
         ship_address_id,
         customer_id: opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?,
         current_step,
@@ -1265,11 +1306,10 @@ async fn evaluate(
     if email.is_none_or(|value| value.trim().is_empty()) {
         out.push(req("address", "email_required"));
     }
-    if !items.is_empty() && ship_address_id.is_none() {
-        out.push(req("address", "ship_address_required"));
-    }
-    if !items.is_empty() && delivery_method_id.is_none() {
-        out.push(req("delivery", "delivery_method_required"));
+    if let Some((ports, _, _)) = catalog
+        && !items.is_empty()
+    {
+        out.extend(delivery::delivery_requirements(tx, ports, cart_id, delivery_method_id).await?);
     }
     let amount = Decimal::from_str(total).unwrap_or(Decimal::ZERO);
     // A zero total needs no payment; completion reports it as not_required.
@@ -1285,8 +1325,19 @@ async fn evaluate(
         }
     }
     if completing || ship_address_id.is_some() || email.is_some_and(|value| !value.is_empty()) {
+        let anywhere = unplaced(tx, cart_id).await?;
+        let held = match catalog {
+            Some((ports, _, _)) => Some(ports.fulfillment.stock_lines(tx, cart_id).await?),
+            None => None,
+        };
         for item in items {
-            if stock_short(tx, cart_id, item.variant_id, item.quantity).await? {
+            if held
+                .as_ref()
+                .is_some_and(|h| !h.iter().any(|s| s.variant_id == item.variant_id))
+            {
+                continue;
+            }
+            if stock_short(tx, cart_id, item.variant_id, item.quantity, anywhere).await? {
                 out.push(req("cart", "out_of_stock"));
                 break;
             }
@@ -1368,30 +1419,65 @@ async fn has_payment_method(tx: &Tx) -> Result<bool, WorkflowError> {
     Ok(row.is_some())
 }
 
+/// Whether the cart has neither a shipping address nor a pickup location.
+async fn unplaced(tx: &Tx, cart_id: Uuid) -> Result<bool, WorkflowError> {
+    exists(
+        tx,
+        sql::query(
+            tx,
+            "SELECT id FROM carts WHERE store_id = $1 AND id = $2 \
+             AND ship_address_id IS NULL AND preferred_stock_location_id IS NULL",
+            vec![cart_id.into()],
+        ),
+    )
+    .await
+}
+
+/// With `anywhere`, a cart without a destination may draw on the best open pickup location.
 async fn stock_short(
     tx: &Tx,
     cart_id: Uuid,
     variant_id: Uuid,
     quantity: i32,
+    anywhere: bool,
 ) -> Result<bool, WorkflowError> {
     // One statement, so expired and live holds are judged against the same timestamp.
     // Expired cart holds stay counted in reserved_count until their level is next locked.
-    // Only the default location counts, since reserve and allocate take stock there.
-    let sql = "SELECT COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
-               SELECT SUM(r.quantity) FROM stock_reservations r \
-               WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
-               AND r.cart_id IS NOT NULL AND r.order_id IS NULL \
-               AND (r.expires_at <= now() OR r.cart_id = $3) \
-             ), 0)), 0)::bigint AS available, \
-             (SELECT COUNT(*) FROM variants v WHERE v.store_id = $1 AND v.id = $2 \
-               AND NOT v.track_inventory)::bigint AS untracked \
-             FROM stock_levels l JOIN stock_locations s \
-             ON s.store_id = l.store_id AND s.id = l.stock_location_id \
-             WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL \
-             AND s.is_default AND s.seller_id IS NULL AND s.deleted_at IS NULL";
+    let pickup = if anywhere {
+        " OR (s.active AND s.pickup_enabled \
+           AND NOT EXISTS (SELECT 1 FROM carts c WHERE c.store_id = $1 AND c.id = $3 AND c.ship_address_id IS NOT NULL) \
+           AND EXISTS (SELECT 1 FROM delivery_method_stock_locations p JOIN delivery_methods m \
+             ON m.store_id = p.store_id AND m.id = p.delivery_method_id \
+             WHERE p.store_id = s.store_id AND p.stock_location_id = s.id \
+             AND m.fulfillment_type = 'pickup' AND m.active AND m.storefront_visible AND m.deleted_at IS NULL))"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE(MAX(t.free), 0)::bigint AS available, \
+         (SELECT COUNT(*) FROM variants v WHERE v.store_id = $1 AND v.id = $2 \
+           AND NOT v.track_inventory)::bigint AS untracked \
+         FROM (SELECT SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
+           SELECT SUM(r.quantity) FROM stock_reservations r \
+           WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
+           AND r.cart_id IS NOT NULL AND r.order_id IS NULL \
+           AND (r.expires_at <= now() OR r.cart_id = $3) \
+         ), 0)) AS free \
+         FROM stock_levels l JOIN stock_locations s \
+         ON s.store_id = l.store_id AND s.id = l.stock_location_id \
+         WHERE l.store_id = $1 AND l.variant_id = $2 AND l.deleted_at IS NULL \
+         AND s.seller_id IS NULL AND s.deleted_at IS NULL \
+         AND CASE WHEN EXISTS (SELECT 1 FROM carts c WHERE c.store_id = $1 AND c.id = $3 AND c.preferred_stock_location_id IS NOT NULL) \
+           THEN s.id = (SELECT c.preferred_stock_location_id FROM carts c WHERE c.store_id = $1 AND c.id = $3) AND s.active \
+           ELSE s.is_default{pickup} END GROUP BY s.id) t"
+    );
     let row = tx
         .conn()
-        .query_one_raw(sql::query(tx, sql, vec![variant_id.into(), cart_id.into()]))
+        .query_one_raw(sql::query(
+            tx,
+            &sql,
+            vec![variant_id.into(), cart_id.into()],
+        ))
         .await
         .map_err(db_err)?
         .ok_or_else(|| WorkflowError::new("internal_error", "stock sum missing"))?;
@@ -1597,10 +1683,13 @@ impl CartPort for Checkout {
         let requoted = body.requirements.iter().any(|r| r.code == "delivery_unavailable")
             && ports.fulfillment.is_stale(tx, id).await?
             && delivery::editable(tx, ports, id).await?;
+        let kept = body.requirements.iter().any(|r| delivery::drifted(&r.code))
+            && ports.fulfillment.keeps_quote(tx, id).await?;
         let mut out: Vec<Requirement> = body
             .requirements
             .into_iter()
             .filter(|r| r.code != "payment_required" && !(requoted && r.code == "delivery_unavailable"))
+            .filter(|r| !(kept && (delivery::drifted(&r.code) || r.code == "delivery_method_required")))
             .map(|r| Requirement { code: r.code })
             .collect();
         if requoted && body.delivery_method_id.is_none() {
@@ -2158,7 +2247,7 @@ async fn finish_order(
         }
         return Err(err);
     }
-    let items = stock_items(&tx, order_id).await?;
+    let items = ports.fulfillment.stock_lines(&tx, order_id).await?;
     if let Err(err) = ports.inventory.allocate(&mut tx, order_id, &items).await {
         let _ = tx.rollback().await;
         if err.code == "insufficient_stock" {
@@ -2461,28 +2550,6 @@ async fn finalize_cart(tx: &mut Tx, cart_id: Uuid) -> Result<(), WorkflowError> 
         .await
         .map_err(db_err)?;
     Ok(())
-}
-
-async fn stock_items(tx: &Tx, order_id: Uuid) -> Result<Vec<StockLine>, WorkflowError> {
-    let rows = tx
-        .conn()
-        .query_all_raw(stmt(
-            tx,
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = $1::uuid AND order_id = $2::uuid ORDER BY id",
-            "SELECT variant_id, quantity FROM line_items WHERE store_id = ? AND order_id = ? ORDER BY id",
-            order_id,
-        ))
-        .await
-        .map_err(db_err)?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(StockLine {
-            variant_id: parse_uuid(tx.dialect(), &row, "variant_id").map_err(parse_err)?,
-            quantity: row.try_get("", "quantity").map_err(db_err)?,
-            location_id: None,
-        });
-    }
-    Ok(items)
 }
 
 async fn load_placed(tx: &Tx, order_id: Uuid) -> Result<CompletedOrder, WorkflowError> {
