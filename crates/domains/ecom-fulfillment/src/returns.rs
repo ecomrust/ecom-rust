@@ -244,9 +244,15 @@ pub async fn load(tx: &Tx, order: Uuid, id: Uuid) -> Result<ReturnRecord> {
     .iter()
     .map(|line| line_from(tx, line, currency))
     .collect::<Result<Vec<_>>>()?;
+    let status = sql::text(&row, "status")?;
+    let received = status == "received" || status == "refunded";
     let mut total = Decimal::ZERO;
     for line in &lines {
-        total += line_value(line, currency)?;
+        total += if received {
+            line_value(line, currency)?
+        } else {
+            line_full(line, currency)?
+        };
     }
     let settlement = match sql::money(tx, &row, "settlement_amount") {
         Ok(amount) => Some(money_text(amount, currency)),
@@ -263,7 +269,7 @@ pub async fn load(tx: &Tx, order: Uuid, id: Uuid) -> Result<ReturnRecord> {
         order_id: sql::id(&row, "order_id")?,
         stock_location_id: sql::id(&row, "stock_location_id")?,
         reason_id: sql::opt_id(&row, "reason_id")?,
-        status: sql::text(&row, "status")?,
+        status,
         currency: currency.as_str().into(),
         memo: sql::opt_text(&row, "memo")?,
         refund_method: sql::opt_text(&row, "refund_method")?,
@@ -782,10 +788,10 @@ pub async fn prepare_refund(
     ports.order.lock(tx, order).await?;
     lock_return(tx, order, id).await?;
     let current = load(tx, order, id).await?;
-    if current.status == "refunded" {
+    if current.status == "refunded" && current.settlement_status.as_deref() != Some("failed") {
         return Ok((current, Vec::new()));
     }
-    if current.status != "received" {
+    if current.status != "received" && !(current.status == "refunded" && current.settlement_status.as_deref() == Some("failed")) {
         return Err(err("not_received", "return has not been received"));
     }
     let currency = currency_of(&current.currency)?;
@@ -999,7 +1005,7 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
         let settled = credited + completed_all;
         exec(
             tx,
-            "UPDATE returns SET settlement_amount = $3, settlement_status = 'failed', updated_at = now() \
+            "UPDATE returns SET status = 'received', refunded_at = NULL, settlement_amount = $3, settlement_status = 'failed', updated_at = now() \
              WHERE store_id = $1 AND id = $2",
             vec![return_id.into(), settled.into()],
         )
