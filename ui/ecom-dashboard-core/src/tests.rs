@@ -291,6 +291,8 @@ fn private_upload_query() {
     fake.reply("POST /files", 201, json!({ "id": "f2" }));
     fake.reply("POST /files?visibility=private", 201, json!({ "id": "f3" }));
     fake.reply("POST /imports/upload", 201, json!({ "file_id": "f4" }));
+    fake.reply("POST /imports/upload", 201, json!({ "file_id": "f4" }));
+    fake.reply("POST /imports/upload", 201, json!({ "file_id": "f4" }));
 
     block_on(store.upload::<Value>("a.png", "image/png", b"x")).unwrap();
     block_on(store.upload_with_visibility::<Value>(Visibility::Public, "a.png", "image/png", b"x"))
@@ -315,6 +317,35 @@ fn private_upload_query() {
     let body = String::from_utf8(csv.body.clone().unwrap()).unwrap();
     assert!(body.contains("name=\"file\"; filename=\"a.csv\""));
     assert!(body.contains("Content-Type: text/csv\r\n\r\nsku"));
+
+    block_on(store.upload_to_with_key::<Value>(
+        "/imports/upload",
+        "a.csv",
+        "text/csv",
+        b"sku",
+        "held-upload-key",
+    ))
+    .unwrap();
+    block_on(store.upload_to_with_key::<Value>(
+        "/imports/upload",
+        "a.csv",
+        "text/csv",
+        b"sku",
+        "held-upload-key",
+    ))
+    .unwrap();
+    let held = fake.calls("/imports/upload");
+    assert_eq!(held[1].header("Idempotency-Key"), Some("held-upload-key"));
+    assert_eq!(held[2].header("Idempotency-Key"), Some("held-upload-key"));
+    let err = block_on(store.upload_to_with_key::<Value>(
+        "/imports/upload",
+        "a.csv",
+        "text/csv",
+        b"sku",
+        "bad key",
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid_idempotency_key");
 
     for bad in ["imports/upload", "/auth/login"] {
         let err = block_on(store.upload_to::<Value>(bad, "a.csv", "text/csv", b"x")).unwrap_err();

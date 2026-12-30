@@ -566,6 +566,20 @@ impl StoreClient {
         content_type: &str,
         bytes: &[u8],
     ) -> Result<T, ClientError> {
+        self.upload_to_with_key(path, filename, content_type, bytes, &new_idempotency_key())
+            .await
+    }
+
+    /// Like `upload_to`, sending `key` as the `Idempotency-Key` of the upload.
+    /// Reuse a key from `new_idempotency_key` only to retry the same file.
+    pub async fn upload_to_with_key<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+        key: &str,
+    ) -> Result<T, ClientError> {
         let route = store_route(path)?;
         let boundary = format!("ecom-{}", new_idempotency_key());
         let clean = |value: &str| value.replace(['\r', '\n', '"', '\\'], "_");
@@ -583,9 +597,16 @@ impl StoreClient {
             format!("multipart/form-data; boundary={boundary}"),
         ));
         if route != "/files" {
-            request
-                .headers
-                .push(("Idempotency-Key", new_idempotency_key()));
+            if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(ClientError::Api {
+                    status: 400,
+                    code: "invalid_idempotency_key".into(),
+                    message: "Idempotency-Key is invalid".into(),
+                    fields: BTreeMap::new(),
+                    details: Value::Null,
+                });
+            }
+            request.headers.push(("Idempotency-Key", key.to_owned()));
         }
         request.body = Some(body);
         self.client.authorized(request).await
