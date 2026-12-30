@@ -53,8 +53,11 @@ where
 #[serde(deny_unknown_fields)]
 pub struct MethodBody {
     pub name: Option<String>,
-    /// `shipping`.
+    /// `shipping` or `pickup`.
     pub fulfillment_type: Option<String>,
+    /// Pickup locations of a `pickup` method.
+    #[schema(value_type = Option<Vec<String>>)]
+    pub stock_location_ids: Option<Vec<Uuid>>,
     /// Null serves everywhere.
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<String>)]
@@ -83,6 +86,7 @@ impl From<MethodBody> for MethodInput {
             transit_min: body.estimated_transit_business_days_min,
             transit_max: body.estimated_transit_business_days_max,
             storefront_visible: body.storefront_visible,
+            stock_location_ids: body.stock_location_ids,
         }
     }
 }
@@ -178,6 +182,7 @@ fn method_json(method: &Method, zones: &[Zone], currency: &str) -> Value {
         "estimated_transit_business_days_min": method.transit_min,
         "estimated_transit_business_days_max": method.transit_max,
         "storefront_visible": method.storefront_visible,
+        "stock_location_ids": method.stock_location_ids,
         "editable": method.editable(),
     })
 }

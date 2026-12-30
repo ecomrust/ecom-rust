@@ -121,16 +121,18 @@ async fn quote_delivery(
             .conn()
             .query_one_raw(query(
                 &tx,
-                "SELECT delivery_method_id, ship_address_id, total_quantity FROM carts WHERE store_id = $1 AND id = $2",
+                "SELECT delivery_method_id, ship_address_id, preferred_stock_location_id, total_quantity FROM carts WHERE store_id = $1 AND id = $2",
                 vec![cart_id.into()],
             ))
             .await
             .map_err(db_err)?
             .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
         let method = opt_uuid(tx.dialect(), &row, "delivery_method_id").map_err(parse_err)?;
-        let addressed = opt_uuid(tx.dialect(), &row, "ship_address_id")
-            .map_err(parse_err)?
-            .is_some();
+        let pickup = opt_uuid(tx.dialect(), &row, "preferred_stock_location_id").map_err(parse_err)?;
+        let addressed = pickup.is_some()
+            || opt_uuid(tx.dialect(), &row, "ship_address_id")
+                .map_err(parse_err)?
+                .is_some();
         let quantity: i32 = row.try_get("", "total_quantity").map_err(db_err)?;
         // A digital method left from a digital-only cart does not carry over.
         let method = method.filter(|id| {
@@ -151,7 +153,19 @@ async fn quote_delivery(
             Some(rate) => {
                 set_delivery(&mut tx, cart_id, Some(rate.delivery_method_id), &rate.cost).await?
             }
-            None if addressed && quantity > 0 => set_delivery(&mut tx, cart_id, None, "0").await?,
+            None if addressed && quantity > 0 => {
+                // A pickup method waits for its location.
+                let waiting = match method {
+                    Some(_) if pickup.is_none() => ports
+                        .fulfillment
+                        .requirements(&tx, cart_id)
+                        .await?
+                        .iter()
+                        .any(|r| r.code == "pickup_location_required"),
+                    _ => false,
+                };
+                set_delivery(&mut tx, cart_id, method.filter(|_| waiting), "0").await?
+            }
             None => set_delivery(&mut tx, cart_id, method, "0").await?,
         }
         return tx.commit().await.map_err(internal);
@@ -229,6 +243,48 @@ pub async fn select_delivery_rate(
         .await?;
     set_delivery(tx, cart_id, Some(rate.delivery_method_id), &rate.cost).await?;
     load_body(tx, ports, cart_id, true).await
+}
+
+/// Choose a cart fulfillment's rate, its pickup location, or both.
+pub async fn choose_fulfillment(
+    tx: &mut Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    fulfillment_id: Uuid,
+    rate_id: Option<Uuid>,
+    pickup: Option<Uuid>,
+) -> Result<CartBody, WorkflowError> {
+    let Some(pickup) = pickup else {
+        let rate = rate_id.ok_or_else(|| WorkflowError::invalid("selected_delivery_rate_id", "is required"))?;
+        return select_delivery_rate(tx, ports, cart_id, fulfillment_id, rate).await;
+    };
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, cart_id).await?;
+    let view = ports
+        .fulfillment
+        .fulfillments(tx, cart_id)
+        .await?
+        .into_iter()
+        .find(|f| f.id == fulfillment_id)
+        .ok_or_else(|| WorkflowError::new("not_found", "fulfillment was not found"))?;
+    if view.fulfillment_type == "digital" {
+        return Err(WorkflowError::invalid("pickup_location_id", "digital delivery has no pickup location"));
+    }
+    let method = match rate_id {
+        Some(rate) => Some(
+            view.delivery_rates
+                .iter()
+                .find(|r| r.id == rate)
+                .ok_or_else(|| WorkflowError::new("rate_not_on_fulfillment", "rate is not on this fulfillment"))?
+                .delivery_method_id,
+        ),
+        None => None,
+    };
+    let patch = crate::UpdateCart {
+        delivery_method_id: method,
+        preferred_stock_location_id: Some(Some(pickup)),
+        ..Default::default()
+    };
+    crate::update(tx, ports, cart_id, patch).await
 }
 
 pub(crate) async fn cart_fulfillments(

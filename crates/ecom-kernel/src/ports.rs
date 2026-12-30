@@ -1156,6 +1156,21 @@ pub trait FulfillmentPort: Send + Sync {
         let _ = (tenant, ports, fulfillment);
         Ok(())
     }
+    /// Refuse a location shoppers cannot pick up from.
+    async fn require_pickup_location(&self, tx: &Tx, location: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, location);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Whether `method` is a shipping method.
+    async fn ships(&self, tx: &Tx, method: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, method);
+        Ok(false)
+    }
+    /// Where the cart's pickup location is, for tax.
+    async fn pickup_destination(&self, tx: &Tx, cart: Uuid) -> Result<Option<TaxDestination>, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(None)
+    }
     /// Refuse a method the cart cannot be delivered with.
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, cart, method);

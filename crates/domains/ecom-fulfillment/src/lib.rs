@@ -4,6 +4,7 @@ mod calculator;
 mod config;
 mod digital;
 mod fulfill;
+mod pickup;
 mod quoting;
 mod sql;
 
@@ -20,6 +21,7 @@ use uuid::Uuid;
 pub use config::*;
 pub use digital::*;
 pub use fulfill::*;
+pub use pickup::*;
 use sql::Result;
 
 #[derive(Clone)]
@@ -76,6 +78,18 @@ impl FulfillmentPort for Fulfillment {
 
     async fn send_digital_links(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, fulfillment: Uuid) -> Result<()> {
         digital::send_links(self, tenant, ports, fulfillment).await
+    }
+
+    async fn require_pickup_location(&self, tx: &Tx, location: Uuid) -> Result<()> {
+        pickup::require_location(tx, location).await
+    }
+
+    async fn ships(&self, tx: &Tx, method: Uuid) -> Result<bool> {
+        Ok(config::storefront_methods(tx, Some("shipping")).await?.iter().any(|m| m.id == method))
+    }
+
+    async fn pickup_destination(&self, tx: &Tx, cart: Uuid) -> Result<Option<ecom_kernel::ports::dto::TaxDestination>> {
+        pickup::tax_destination(tx, cart).await
     }
 
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {

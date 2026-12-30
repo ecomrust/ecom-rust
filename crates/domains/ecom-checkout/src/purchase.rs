@@ -45,12 +45,18 @@ pub async fn update_item(
     lines[line].quantity = quantity;
     lines.retain(|line| line.quantity > 0);
     if in_checkout(&cart) {
+        let location_id = ports
+            .fulfillment
+            .stock_lines(tx, cart_id)
+            .await?
+            .first()
+            .and_then(|line| line.location_id);
         let items: Vec<StockLine> = lines
             .iter()
             .map(|line| StockLine {
                 variant_id: line.variant_id,
                 quantity: line.quantity,
-                location_id: None,
+                location_id,
             })
             .collect();
         // One ordered pass drops a removed line's hold while the line row still exists.

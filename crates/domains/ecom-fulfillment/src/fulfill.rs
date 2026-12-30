@@ -124,7 +124,7 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     }
     let row = one(
         tx,
-        "SELECT number, currency, ship_address_id, delivery_total FROM orders \
+        "SELECT number, currency, ship_address_id, delivery_total, preferred_stock_location_id FROM orders \
          WHERE store_id = $1 AND id = $2",
         vec![order.into()],
     )
@@ -141,6 +141,8 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
         }
         sequence += 1;
         let digital = kind == "digital";
+        let pickup = sql::opt_id(&row, "preferred_stock_location_id")?.filter(|_| !digital);
+        let kind = if pickup.is_some() { "pickup" } else { kind };
         let rate = one(
             tx,
             &format!(
@@ -162,7 +164,7 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
             None => (Uuid::now_v7(), config::shipping_profile(tx).await?),
         };
         let cost = if sequence == 1 { sql::money(tx, &row, "delivery_total")? } else { Decimal::ZERO };
-        let address = if digital { None } else { sql::opt_id(&row, "ship_address_id")? };
+        let address = if kind == "shipping" { sql::opt_id(&row, "ship_address_id")? } else { None };
         exec(
             tx,
             "INSERT INTO fulfillments (id, store_id, order_id, sequence, number, stock_location_id, \
@@ -172,7 +174,7 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
                 id.into(),
                 order.into(),
                 format!("{}-F{sequence}", sql::text(&row, "number")?).into(),
-                location.into(),
+                pickup.unwrap_or(location).into(),
                 address.into(),
                 profile.into(),
                 sql::text(&row, "currency")?.into(),
@@ -258,7 +260,8 @@ pub(crate) async fn finalize(tx: &mut Tx, order: Uuid) -> Result<()> {
         exec(
             tx,
             "UPDATE fulfillments SET stock_location_id = $3, updated_at = now() \
-             WHERE store_id = $1 AND order_id = $2 AND status = 'unfulfilled' AND stock_location_id <> $3",
+             WHERE store_id = $1 AND order_id = $2 AND status = 'unfulfilled' AND fulfillment_type <> 'pickup' \
+             AND stock_location_id <> $3",
             vec![order.into(), location.into()],
         )
         .await?;

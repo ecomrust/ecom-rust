@@ -23,6 +23,7 @@ use utoipa_axum::routes;
         crate::surfaces::store::cart_update_item,
         crate::surfaces::store::cart_remove_item,
         crate::surfaces::store::cart_update_fulfillment,
+        crate::surfaces::store::pickup_locations_index,
         crate::surfaces::store::digital::digital_links_check,
         crate::surfaces::store::digital::digital_links_download,
         crate::surfaces::store::digital::customer_me_digital_links,

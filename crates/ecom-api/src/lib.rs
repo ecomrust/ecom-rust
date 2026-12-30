@@ -123,6 +123,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::delivery_methods_index,
         )
+        .get(
+            "/delivery_methods/{id}/pickup_locations",
+            Access::Storefront,
+            surfaces::store::pickup_locations_index,
+        )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
         .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)

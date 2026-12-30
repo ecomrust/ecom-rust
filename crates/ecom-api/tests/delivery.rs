@@ -762,3 +762,145 @@ async fn associating_a_cart_refreshes_its_delivery_quote() {
         "{out}"
     );
 }
+
+impl Shop {
+    async fn pickup_spot(&self, name: &str, variant: &Value, count: i32) -> String {
+        let spot = self
+            .ok("POST", "/stock_locations", Some(json!({"name": name, "kind": "store", "city": "Austin", "country_code": "US", "pickup_enabled": true, "pickup_instructions": "Front desk"})))
+            .await;
+        let id = spot["id"].as_str().unwrap().to_string();
+        self.ok("POST", "/stock_levels/bulk_upsert", Some(json!({"stock_levels": [{"variant_id": variant, "stock_location_id": id, "count_on_hand": count}]})))
+            .await;
+        id
+    }
+
+    async fn pickup_method(&self, spots: &[&str], amount: &str) -> String {
+        let out = self
+            .ok("POST", "/delivery_methods", Some(json!({
+                "name": "Collect",
+                "fulfillment_type": "pickup",
+                "calculator": {"kind": "flat_rate", "amount": amount},
+                "stock_location_ids": spots,
+            })))
+            .await;
+        assert_eq!(out["fulfillment_type"], "pickup");
+        assert_eq!(out["stock_location_ids"].as_array().unwrap().len(), spots.len());
+        out["id"].as_str().unwrap().into()
+    }
+
+    async fn on(&self, token: &str, method: &str, path: &str, body: Value) -> Value {
+        let (status, out) = self.store(method, path, token, Some(body)).await;
+        assert!(status < 300, "{method} {path}: {status} {out}");
+        out
+    }
+}
+
+#[tokio::test]
+async fn pickup_without_address() {
+    let shop = Shop::in_country("JP").await;
+    let product = shop.ok("POST", "/products", Some(json!({"name": "Tote", "stock": 5, "price": {"amount": "100", "currency": "JPY"}}))).await;
+    shop.ok("POST", &format!("/products/{}/activate", product["id"].as_str().unwrap()), Some(json!({}))).await;
+    let variant = &product["default_variant_id"];
+    let full = shop.pickup_spot("Full", variant, 4).await;
+    let short = shop.pickup_spot("Short", variant, 1).await;
+
+    let bad = json!({"name": "X", "fulfillment_type": "pickup", "calculator": {"kind": "flat_rate", "amount": "0"}});
+    assert_eq!(shop.admin("POST", "/delivery_methods", Some(bad)).await.0, 422);
+    let bad = json!({"name": "X", "calculator": {"kind": "flat_rate", "amount": "0"}, "stock_location_ids": [full]});
+    assert_eq!(shop.admin("POST", "/delivery_methods", Some(bad)).await.0, 422);
+    let method = shop.pickup_method(&[&full, &short], "50").await;
+    let (_, listed) = shop.store("GET", "/delivery_methods?filter[fulfillment_type][eq]=pickup", "", None).await;
+    assert_eq!(listed["data"][0]["id"], method.as_str());
+
+    let (_, created) = shop.store("POST", "/carts", "", Some(json!({}))).await;
+    let cart_id = created["id"].as_str().unwrap();
+    let path = format!("/carts/{cart_id}");
+    let token = created["token"].as_str().unwrap();
+    shop.on(token, "POST", &format!("{path}/items"), json!({"variant_id": variant, "quantity": 2})).await;
+
+    let spots = format!("/delivery_methods/{method}/pickup_locations");
+    assert_eq!(shop.store("GET", &spots, "", None).await.1["data"].as_array().unwrap().len(), 2);
+    let for_cart = format!("{spots}?cart_id={cart_id}");
+    assert_eq!(shop.store("GET", &for_cart, "", None).await.0, 404);
+    let (status, found) = shop.store("GET", &for_cart, token, None).await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["data"].as_array().unwrap().len(), 1);
+    assert_eq!(found["data"][0]["id"], full.as_str());
+    assert_eq!(found["data"][0]["pickup_instructions"], "Front desk");
+
+    let cart = shop.on(token, "PATCH", &path, json!({"email": "buyer@example.com", "delivery_method_id": method})).await;
+    assert_eq!(cart["requirements"][0], json!({"code": "pickup_location_required", "step": "delivery"}));
+    let (status, out) = shop.store("PATCH", &path, token, Some(json!({"preferred_stock_location_id": short}))).await;
+    assert_eq!(status, 422, "{out}");
+    let (status, _) = shop.store("PATCH", &path, token, Some(json!({"preferred_stock_location_id": Uuid::now_v7()}))).await;
+    assert_eq!(status, 422);
+
+    let cart = shop.on(token, "PATCH", &path, json!({"preferred_stock_location_id": full})).await;
+    assert_eq!(cart["preferred_stock_location_id"], full.as_str());
+    assert_eq!(cart["requirements"], json!([{"code": "payment_required", "step": "payment"}]), "{cart}");
+    assert_eq!(cart["delivery_total"], "50");
+    assert_eq!(cart["fulfillments"][0]["fulfillment_type"], "pickup");
+    assert_eq!(cart["fulfillments"][0]["pickup_location"]["name"], "Full");
+
+    shop.on(token, "POST", &format!("{path}/payments"), json!({})).await;
+    let order = shop.on(token, "POST", &format!("{path}/complete"), json!({})).await["order"].clone();
+    assert!(order["shipping_address"].is_null());
+    let f = &order["fulfillments"][0];
+    assert_eq!(f["fulfillment_type"], "pickup");
+    assert_eq!(f["stock_location_id"], full.as_str());
+    assert_eq!(f["pickup_location"]["id"], full.as_str());
+    let ready = shop
+        .ok("POST", &format!("/orders/{}/fulfillments/{}/fulfill", order["id"].as_str().unwrap(), f["id"].as_str().unwrap()), None)
+        .await;
+    assert_eq!(ready["status"], "fulfilled");
+    let levels = shop.ok("GET", &format!("/stock_levels?filter[stock_location_id][eq]={full}"), None).await;
+    let level = levels["data"].as_array().unwrap().iter().find(|l| l["stock_location_id"] == full.as_str()).unwrap();
+    assert_eq!(level["count_on_hand"], 2);
+}
+
+#[tokio::test]
+async fn preferred_stock_location_replay() {
+    let shop = Shop::new().await;
+    let (path, token, cart) = shop.cart("US").await;
+    let variant = cart["items"][0]["variant_id"].clone();
+    let a = shop.pickup_spot("A", &variant, 10).await;
+    let b = shop.pickup_spot("B", &variant, 10).await;
+    let method = shop.pickup_method(&[&a, &b], "0").await;
+
+    // A pickup method chosen on an addressed cart waits for its location.
+    let waiting = shop.on(&token, "PATCH", &path, json!({"delivery_method_id": method})).await;
+    assert_eq!(waiting["delivery_method_id"], method.as_str());
+    assert_eq!(waiting["requirements"][0]["code"], "pickup_location_required");
+
+    let headers = [("x-ecom-api-key", shop.publishable.as_str()), ("x-ecom-cart-token", token.as_str()), ("idempotency-key", "spot")];
+    let pick = json!({"preferred_stock_location_id": a});
+    let (status, first) = shop.call("PATCH", &format!("/store{path}"), &headers, Some(pick.clone())).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(shop.call("PATCH", &format!("/store{path}"), &headers, Some(pick.clone())).await.1, first);
+    let again = shop.on(&token, "PATCH", &path, pick).await;
+    assert_eq!(again["preferred_stock_location_id"], a.as_str());
+    assert_eq!(again["fulfillments"].as_array().unwrap().len(), 1);
+    assert_eq!(again["delivery_method_id"], method.as_str());
+
+    let f = &again["fulfillments"][0];
+    let choose = format!("{path}/fulfillments/{}", f["id"].as_str().unwrap());
+    let body = json!({"pickup_location_id": b, "selected_delivery_rate_id": f["delivery_rates"][0]["id"]});
+    for _ in 0..2 {
+        let moved = shop.on(&token, "PATCH", &choose, body.clone()).await;
+        assert_eq!(moved["preferred_stock_location_id"], b.as_str());
+        assert_eq!(moved["fulfillments"][0]["id"], f["id"]);
+        assert_eq!(moved["fulfillments"][0]["pickup_location"]["id"], b.as_str());
+        assert_eq!(moved["delivery_method_id"], method.as_str());
+    }
+    assert_eq!(shop.store("PATCH", &choose, &token, Some(json!({}))).await.0, 422);
+
+    let back = shop.on(&token, "PATCH", &path, json!({"preferred_stock_location_id": null})).await;
+    assert!(back["preferred_stock_location_id"].is_null());
+    assert_eq!(back["fulfillments"][0]["fulfillment_type"], "shipping");
+    assert!(back["delivery_method_id"].is_null());
+
+    let edited = shop.ok("PATCH", &format!("/delivery_methods/{method}"), Some(json!({"stock_location_ids": [a]}))).await;
+    assert_eq!(edited["stock_location_ids"], json!([a]));
+    let (status, out) = shop.store("PATCH", &path, &token, Some(json!({"delivery_method_id": method, "preferred_stock_location_id": b}))).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("delivery_unavailable")));
+}

@@ -46,6 +46,8 @@ pub struct Method {
     pub calculator_config: Value,
     pub transit_min: Option<i32>,
     pub transit_max: Option<i32>,
+    /// Where shoppers may pick up orders of a pickup method.
+    pub stock_location_ids: Vec<Uuid>,
 }
 
 impl Method {
@@ -84,6 +86,7 @@ pub struct MethodInput {
     pub transit_min: Option<Option<i32>>,
     pub transit_max: Option<Option<i32>>,
     pub storefront_visible: Option<bool>,
+    pub stock_location_ids: Option<Vec<Uuid>>,
 }
 
 fn not_found(what: &str) -> WorkflowError {
@@ -393,11 +396,12 @@ fn method_row(row: &QueryResult) -> Result<Method> {
         calculator_config: sql::json(row, "calculator_config")?,
         transit_min: sql::opt_int(row, "estimated_transit_business_days_min")?,
         transit_max: sql::opt_int(row, "estimated_transit_business_days_max")?,
+        stock_location_ids: Vec::new(),
     })
 }
 
 pub async fn methods(tx: &Tx) -> Result<Vec<Method>> {
-    all(
+    let mut methods = all(
         tx,
         "SELECT id, name, code, is_default, active, storefront_visible, fulfillment_type, \
          delivery_profile_id, delivery_zone_id, calculator_kind, calculator_config::text AS calculator_config, \
@@ -409,7 +413,38 @@ pub async fn methods(tx: &Tx) -> Result<Vec<Method>> {
     .await?
     .iter()
     .map(method_row)
-    .collect()
+    .collect::<Result<Vec<_>>>()?;
+    if methods.iter().any(|m| m.fulfillment_type == "pickup") {
+        for row in all(
+            tx,
+            "SELECT l.delivery_method_id, l.stock_location_id FROM delivery_method_stock_locations l \
+             JOIN stock_locations s ON s.store_id = l.store_id AND s.id = l.stock_location_id \
+             WHERE l.store_id = $1 AND s.deleted_at IS NULL ORDER BY l.stock_location_id",
+            vec![],
+        )
+        .await?
+        {
+            let owner = sql::id(&row, "delivery_method_id")?;
+            if let Some(m) = methods.iter_mut().find(|m| m.id == owner) {
+                m.stock_location_ids.push(sql::id(&row, "stock_location_id")?);
+            }
+        }
+    }
+    Ok(methods)
+}
+
+async fn save_locations(tx: &Tx, method: Uuid, locations: &[Uuid]) -> Result<()> {
+    exec(tx, "DELETE FROM delivery_method_stock_locations WHERE store_id = $1 AND delivery_method_id = $2", vec![method.into()]).await?;
+    for &location in locations {
+        exec(
+            tx,
+            "INSERT INTO delivery_method_stock_locations (id, store_id, delivery_method_id, stock_location_id, created_at, updated_at) \
+             VALUES ($2, $1, $3, $4, now(), now())",
+            vec![Uuid::now_v7().into(), method.into(), location.into()],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Methods shoppers may see. Without a filter, digital delivery is left out.
@@ -499,13 +534,32 @@ async fn apply(tx: &Tx, current: &mut Method, input: MethodInput) -> Result<()> 
         current.name = clean_name(&name)?;
     }
     if let Some(kind) = input.fulfillment_type {
-        // shortcut: only shipping methods are configurable, until pickup delivery lands.
-        if kind.trim() != "shipping" {
-            return Err(WorkflowError::invalid(
-                "fulfillment_type",
-                "must be shipping",
-            ));
+        let kind = kind.trim();
+        if !matches!(kind, "shipping" | "pickup") {
+            return Err(WorkflowError::invalid("fulfillment_type", "must be shipping or pickup"));
         }
+        if kind != current.fulfillment_type {
+            current.delivery_zone_id = None;
+            current.stock_location_ids.clear();
+        }
+        current.fulfillment_type = kind.into();
+    }
+    if let Some(mut ids) = input.stock_location_ids {
+        ids.sort();
+        ids.dedup();
+        if ids.len() > 100 {
+            return Err(WorkflowError::invalid("stock_location_ids", "lists more than 100 locations"));
+        }
+        for &id in &ids {
+            one(
+                tx,
+                "SELECT id FROM stock_locations WHERE store_id = $1 AND id = $2 AND seller_id IS NULL AND deleted_at IS NULL",
+                vec![id.into()],
+            )
+            .await?
+            .ok_or_else(|| WorkflowError::invalid("stock_location_ids", "names an unknown location"))?;
+        }
+        current.stock_location_ids = ids;
     }
     if let Some(zone_id) = input.delivery_zone_id {
         if let Some(zone_id) = zone_id {
@@ -535,6 +589,16 @@ async fn apply(tx: &Tx, current: &mut Method, input: MethodInput) -> Result<()> 
         current.transit_max = days;
     }
     check_transit(current.transit_min, current.transit_max)?;
+    if current.fulfillment_type == "pickup" {
+        if current.delivery_zone_id.is_some() {
+            return Err(WorkflowError::invalid("delivery_zone_id", "is only for shipping"));
+        }
+        if current.stock_location_ids.is_empty() {
+            return Err(WorkflowError::invalid("stock_location_ids", "needs at least one pickup location"));
+        }
+    } else if !current.stock_location_ids.is_empty() {
+        return Err(WorkflowError::invalid("stock_location_ids", "is only for pickup"));
+    }
     if let Some(visible) = input.storefront_visible {
         current.storefront_visible = visible;
     }
@@ -571,6 +635,7 @@ pub async fn create_method(tx: &mut Tx, input: MethodInput) -> Result<Method> {
         calculator_config: json!({}),
         transit_min: None,
         transit_max: None,
+        stock_location_ids: Vec::new(),
     };
     apply(tx, &mut new, input).await?;
     exec(
@@ -593,6 +658,7 @@ pub async fn create_method(tx: &mut Tx, input: MethodInput) -> Result<Method> {
         ],
     )
     .await?;
+    save_locations(tx, new.id, &new.stock_location_ids).await?;
     emit(tx, "delivery_method.created", new.id).await?;
     method(tx, new.id).await
 }
@@ -616,7 +682,7 @@ pub async fn update_method(tx: &mut Tx, id: Uuid, input: MethodInput) -> Result<
         tx,
         "UPDATE delivery_methods SET name = $3, storefront_visible = $4, delivery_zone_id = $5, \
          calculator_kind = $6, calculator_config = $7, estimated_transit_business_days_min = $8, \
-         estimated_transit_business_days_max = $9, updated_at = now() WHERE store_id = $1 AND id = $2",
+         estimated_transit_business_days_max = $9, fulfillment_type = $10, updated_at = now() WHERE store_id = $1 AND id = $2",
         vec![
             id.into(),
             current.name.into(),
@@ -626,9 +692,11 @@ pub async fn update_method(tx: &mut Tx, id: Uuid, input: MethodInput) -> Result<
             (&current.calculator_config).into(),
             current.transit_min.into(),
             current.transit_max.into(),
+            current.fulfillment_type.into(),
         ],
     )
     .await?;
+    save_locations(tx, id, &current.stock_location_ids).await?;
     emit(tx, "delivery_method.updated", id).await?;
     method(tx, id).await
 }

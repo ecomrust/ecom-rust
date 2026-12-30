@@ -13,6 +13,7 @@ pub mod customer_refresh_tokens;
 pub mod customer_sessions;
 pub mod customers;
 pub mod deliveries;
+pub mod delivery_method_stock_locations;
 pub mod delivery_methods;
 pub mod delivery_profiles;
 pub mod delivery_rates;

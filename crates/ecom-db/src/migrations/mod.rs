@@ -32,6 +32,7 @@ mod m20261229_000080_customer_tokens;
 mod m20261229_000081_customer_accounts;
 mod m20261229_000082_customer_totals_backfill;
 mod m20261229_000090_digital_goods;
+mod m20261229_000091_pickup_locations;
 
 use sea_orm_migration::prelude::*;
 
@@ -75,6 +76,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000081_customer_accounts::Migration),
             Box::new(m20261229_000082_customer_totals_backfill::Migration),
             Box::new(m20261229_000090_digital_goods::Migration),
+            Box::new(m20261229_000091_pickup_locations::Migration),
         ]
     }
 }

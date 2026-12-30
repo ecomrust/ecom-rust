@@ -80,6 +80,28 @@ fn fulfillment_json(fulfillment: &ecom_kernel::ports::dto::FulfillmentView) -> V
     })
 }
 
+pub fn pickup_location_json(l: &ecom_fulfillment::PickupLocation) -> Value {
+    json!({
+        "id": l.id,
+        "name": l.name,
+        "address1": l.address1,
+        "address2": l.address2,
+        "city": l.city,
+        "state_code": l.state_code,
+        "postal_code": l.postal_code,
+        "country_code": l.country_code,
+        "phone": l.phone,
+        "pickup_instructions": l.pickup_instructions,
+        "pickup_ready_in_minutes": l.pickup_ready_in_minutes,
+    })
+}
+
+async fn pickup_json(tx: &Tx, id: Option<uuid::Uuid>) -> Result<Value, ApiError> {
+    let Some(id) = id else { return Ok(Value::Null) };
+    let found = ecom_fulfillment::pickup_location(tx, id).await.map_err(ApiError::from_workflow)?;
+    Ok(found.as_ref().map_or(Value::Null, pickup_location_json))
+}
+
 fn address_json(id: Option<uuid::Uuid>, a: &ecom_checkout::AddressInput) -> Value {
     json!({
         "id": id,
@@ -211,7 +233,13 @@ pub async fn cart_response(
     let payments = ecom_payments::reads::for_cart(&tx, cart.id)
         .await
         .map_err(ApiError::from_workflow)?;
+    let pickup = pickup_json(&tx, cart.preferred_stock_location_id).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    let fulfillments = cart.fulfillments.iter().map(|f| {
+        let mut body = fulfillment_json(f);
+        body["pickup_location"] = if f.fulfillment_type == "pickup" { pickup.clone() } else { Value::Null };
+        body
+    });
     let address = cart.shipping_address.as_ref().map(|a| address_json(cart.ship_address_id, a));
     let mut body = json!({
         "id": cart.id,
@@ -224,6 +252,7 @@ pub async fn cart_response(
         "total_quantity": cart.total_quantity,
         "totals_stale": cart.totals_stale,
         "delivery_method_id": cart.delivery_method_id,
+        "preferred_stock_location_id": cart.preferred_stock_location_id,
         "shipping_address": address,
         "customer_id": cart.customer_id,
         "current_step": cart.current_step,
@@ -233,7 +262,7 @@ pub async fn cart_response(
         "requirements": requirements_json(&cart.requirements),
         "items": cart.items.iter().map(line_json).collect::<Vec<_>>(),
         "payments": payments.iter().map(payment_json).collect::<Vec<_>>(),
-        "fulfillments": cart.fulfillments.iter().map(fulfillment_json).collect::<Vec<_>>(),
+        "fulfillments": fulfillments.collect::<Vec<_>>(),
         "discount_codes": cart.totals.codes.iter().map(|c| json!({ "code": c.code, "status": c.status })).collect::<Vec<_>>(),
     });
     add_totals(&mut body, &cart.totals, &cart.currency, &cart.total, &payments, false)?;
@@ -328,7 +357,14 @@ pub async fn order_detail(
         let fulfillments = ecom_fulfillment::order_fulfillments(&tx, order.id)
             .await
             .map_err(ApiError::from_workflow)?;
-        body["fulfillments"] = fulfillments.iter().map(order_fulfillment_json).collect();
+        let mut out = Vec::with_capacity(fulfillments.len());
+        for f in &fulfillments {
+            let mut view = order_fulfillment_json(f);
+            let at = (f.fulfillment_type == "pickup").then_some(f.stock_location_id);
+            view["pickup_location"] = pickup_json(&tx, at).await?;
+            out.push(view);
+        }
+        body["fulfillments"] = Value::Array(out);
     }
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(body)

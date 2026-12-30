@@ -43,12 +43,21 @@ struct Inputs {
     lines: Vec<Line>,
     digital: Option<(Method, Money)>,
     method: Option<Uuid>,
+    /// The pickup location the shopper chose.
+    pickup: Option<Uuid>,
     location: Option<Uuid>,
     profile: Option<Uuid>,
     offers: Vec<(Method, Money)>,
     fingerprint: String,
     stored: Option<String>,
     today: i64,
+}
+
+impl Inputs {
+    /// Whether there is something to deliver and somewhere to deliver it.
+    fn quotable(&self) -> bool {
+        !self.lines.is_empty() && (self.pickup.is_some() || self.address.is_some())
+    }
 }
 
 fn fits_total(item_total: Decimal, cost: Money) -> bool {
@@ -141,22 +150,35 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
     .iter()
     .map(|row| sql::id(row, "id"))
     .collect::<Result<Vec<_>>>()?;
+    let pickup = preferred;
     let location = preferred
         .filter(|id| locations.contains(id))
         .or_else(|| locations.first().copied());
     let profile = config::shipping_profile(tx).await?;
 
     let mut offers = Vec::new();
-    if let Some(address) = address.as_ref().filter(|_| !lines.is_empty()) {
-        let load = Load {
-            currency,
-            quantity: lines.iter().map(|l| i64::from(l.quantity)).sum(),
-            item_total: lines
-                .iter()
-                .map(|l| l.price * Decimal::from(l.quantity))
-                .sum(),
-            digital: false,
-        };
+    let load = Load {
+        currency,
+        quantity: lines.iter().map(|l| i64::from(l.quantity)).sum(),
+        item_total: lines
+            .iter()
+            .map(|l| l.price * Decimal::from(l.quantity))
+            .sum(),
+        digital: false,
+    };
+    if let Some(at) = pickup.filter(|_| !lines.is_empty()) {
+        let open = crate::pickup::open_locations(tx).await?.iter().any(|l| l.id == at);
+        for method in config::storefront_methods(tx, Some("pickup")).await? {
+            if !open || !method.stock_location_ids.contains(&at) {
+                continue;
+            }
+            if let Some(cost) = compute(&method.calculator_kind, &method.calculator_config, load)
+                && fits_total(load.item_total, cost)
+            {
+                offers.push((method, cost));
+            }
+        }
+    } else if let Some(address) = address.as_ref().filter(|_| !lines.is_empty()) {
         let zones = config::zones(tx).await?;
         for method in config::methods(tx).await? {
             let serves = method.active
@@ -186,6 +208,9 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
     };
     put(currency.to_string());
     put(format!("{address_id:?}{location:?}{profile:?}"));
+    if let Some(at) = pickup {
+        put(format!("pickup:{at}"));
+    }
     for line in &lines {
         put(format!(
             "{}:{}:{}",
@@ -228,6 +253,7 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
         lines,
         digital,
         method,
+        pickup,
         location,
         profile,
         offers,
@@ -407,16 +433,19 @@ pub(crate) async fn quote(
             estimated_delivery_date: None,
         }],
     });
-    let Some(address) = inputs.address.as_ref().filter(|_| !inputs.lines.is_empty()) else {
+    if !inputs.quotable() {
         plan.parcels.extend(digital);
         return Ok(plan);
-    };
+    }
     if inputs.offers.is_empty() {
         plan.undeliverable = inputs.lines.iter().map(|l| l.id).collect();
         plan.parcels.extend(digital);
         return Ok(plan);
     }
-    let costs = estimates(f, tenant, &inputs, address).await;
+    let costs = match inputs.address.as_ref().filter(|_| inputs.pickup.is_none()) {
+        Some(address) => estimates(f, tenant, &inputs, address).await,
+        None => inputs.offers.iter().map(|(_, cost)| *cost).collect(),
+    };
     let today = inputs.today;
     let mut rates: Vec<(Decimal, RateQuote)> = inputs
         .offers
@@ -440,7 +469,7 @@ pub(crate) async fn quote(
     plan.parcels.push(Parcel {
         stock_location_id: inputs.location,
         delivery_profile_id: inputs.profile,
-        fulfillment_type: "shipping".into(),
+        fulfillment_type: if inputs.pickup.is_some() { "pickup" } else { "shipping" }.into(),
         currency: inputs.currency.to_string(),
         rates: rates.into_iter().map(|(_, rate)| rate).collect(),
     });
@@ -450,23 +479,23 @@ pub(crate) async fn quote(
 
 pub(crate) async fn is_stale(tx: &Tx, cart: Uuid) -> Result<bool> {
     let inputs = inputs(tx, cart).await?;
-    if inputs.stored.is_none() && inputs.digital.is_none() && (inputs.address.is_none() || inputs.lines.is_empty()) {
+    if inputs.stored.is_none() && inputs.digital.is_none() && !inputs.quotable() {
         return Ok(!fulfillments(tx, cart).await?.is_empty());
     }
     Ok(inputs.stored.as_deref() != Some(inputs.fingerprint.as_str()))
 }
 
 pub(crate) async fn require_method(tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {
-    let offered = config::storefront_methods(tx, Some("shipping")).await?;
-    if !offered.iter().any(|m| m.id == method) {
+    let offered = config::storefront_methods(tx, None).await?;
+    let Some(chosen) = offered.iter().find(|m| m.id == method) else {
         return Err(WorkflowError::new(
             "delivery_method_required",
             "delivery method is unavailable",
         ));
-    }
+    };
     let inputs = inputs(tx, cart).await?;
     // Before there is an address and something to ship, the choice is only remembered.
-    if inputs.address.is_none() || inputs.lines.is_empty() {
+    if !inputs.quotable() || (chosen.fulfillment_type == "pickup" && inputs.pickup.is_none()) {
         return Ok(());
     }
     if inputs.offers.iter().any(|(m, _)| m.id == method) {
@@ -659,7 +688,13 @@ pub(crate) async fn requirements(tx: &Tx, cart: Uuid) -> Result<Vec<Requirement>
     if inputs.lines.is_empty() {
         return Ok(if inputs.digital.is_some() && stale { vec![need("delivery_unavailable")] } else { Vec::new() });
     }
-    if inputs.address.is_none() {
+    if inputs.pickup.is_none()
+        && let Some(method) = inputs.method
+        && one(tx, "SELECT id FROM delivery_methods WHERE store_id = $1 AND id = $2 AND fulfillment_type = 'pickup'", vec![method.into()]).await?.is_some()
+    {
+        return Ok(vec![need("pickup_location_required")]);
+    }
+    if !inputs.quotable() {
         let mut out = vec![need("ship_address_required")];
         if inputs.method.is_none() {
             out.push(need("delivery_method_required"));
@@ -681,6 +716,16 @@ pub(crate) async fn requirements(tx: &Tx, cart: Uuid) -> Result<Vec<Requirement>
 }
 
 pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {
+    let at = one(
+        tx,
+        "SELECT preferred_stock_location_id AS at FROM carts WHERE store_id = $1 AND id = $2 \
+         UNION ALL SELECT preferred_stock_location_id AS at FROM orders WHERE store_id = $1 AND id = $2",
+        vec![owner.into()],
+    )
+    .await?
+    .map(|row| sql::opt_id(&row, "at"))
+    .transpose()?
+    .flatten();
     all(
         tx,
         "SELECT variant_id, quantity FROM line_items \
@@ -693,7 +738,7 @@ pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> 
         Ok(StockLine {
             variant_id: sql::id(row, "variant_id")?,
             quantity: sql::int(row, "quantity")?,
-            location_id: None,
+            location_id: at,
         })
     })
     .collect()
