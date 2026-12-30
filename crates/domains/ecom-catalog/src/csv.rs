@@ -12,7 +12,7 @@ use crate::sql::{all, args, exec, one, uid};
 use crate::{
     CreateProduct, CreateVariant, UpdateProduct, UpdateVariant, activate_product, archive_product,
     begin_write, create_category, create_option_type, create_option_value, create_product,
-    create_variant, db_err, draft_product, field_code, hold_tax_category, index_product,
+    create_variant, draft_product, field_code, hold_tax_category, index_product,
     list_categories, load_option_type, load_product, load_products,
     lock_product, product_option_types, slugify, update_product, update_variant,
 };
@@ -20,10 +20,6 @@ use crate::{
 type Res<T> = Result<T, WorkflowError>;
 
 const PAGE: usize = 200;
-
-fn text(row: &sea_orm::QueryResult, col: &str) -> Res<String> {
-    row.try_get("", col).map_err(db_err)
-}
 
 fn bounded<'a>(row: &'a CsvRow, field: &'static str, max: usize) -> Res<Option<&'a str>> {
     let value = row.get(field);
@@ -38,9 +34,10 @@ fn required<'a>(row: &'a CsvRow, field: &'static str, max: usize) -> Res<&'a str
 }
 
 pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid> {
-    let slug = slugify(required(&row, "slug", 255)?);
-    let sku = required(&row, "sku", 255)?;
-    let name = required(&row, "name", 255)?;
+    // Only price is always required; slug, sku, and name are checked once the row is known to create.
+    let slug = bounded(&row, "slug", 255)?.map(slugify);
+    let sku = bounded(&row, "sku", 255)?;
+    let name = bounded(&row, "name", 255)?;
     let price = required(&row, "price", 64)?;
     let status = bounded(&row, "status", 32)?.map(str::to_ascii_lowercase);
     if status.as_deref().is_some_and(|s| !["draft", "active", "archived"].contains(&s)) {
@@ -98,12 +95,36 @@ pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid>
         None => None,
     };
 
-    let existing = one(tx, "SELECT id FROM products WHERE store_id = $1 AND slug = $2 AND deleted_at IS NULL", args![slug.as_str()])
+    let existing = match &slug {
+        Some(slug) => one(tx, "SELECT id FROM products WHERE store_id = $1 AND slug = $2 AND deleted_at IS NULL", args![slug.as_str()])
+            .await?
+            .map(|r| uid(tx, &r, "id"))
+            .transpose()?,
+        None => None,
+    };
+    // A row without a slug can still name one variant of an existing product by its SKU.
+    let existing = match (existing, slug.is_none(), sku) {
+        (None, true, Some(sku)) => one(
+            tx,
+            "SELECT v.product_id FROM variants v JOIN products p ON p.store_id = v.store_id AND p.id = v.product_id \
+             WHERE v.store_id = $1 AND lower(v.sku) = lower($2) AND v.deleted_at IS NULL AND p.deleted_at IS NULL",
+            args![sku],
+        )
         .await?
-        .map(|r| uid(tx, &r, "id"))
-        .transpose()?;
+        .map(|r| uid(tx, &r, "product_id"))
+        .transpose()?,
+        (found, ..) => found,
+    };
+    let creates = existing.is_none();
+    let sku = match sku {
+        Some(sku) => sku,
+        None if creates => return Err(WorkflowError::invalid("sku", "is required to create a product")),
+        None => "",
+    };
     let (product, variant) = match existing {
         None => {
+            let name = name.ok_or_else(|| WorkflowError::invalid("name", "is required to create a product"))?;
+            let slug = slug.clone().unwrap_or_else(|| slugify(name));
             let created = create_product(
                 tx,
                 ports,
@@ -130,27 +151,33 @@ pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid>
                 ports,
                 id,
                 UpdateProduct {
-                    name: Some(name.into()),
+                    name: name.map(str::to_string),
                     description: description.map(str::to_string),
                     tax_category_id: tax_category.map(Some),
                     ..Default::default()
                 },
             )
             .await?;
-            let found = one(
-                tx,
-                "SELECT id FROM variants WHERE store_id = $1 AND product_id = $2 AND lower(sku) = lower($3) AND deleted_at IS NULL",
-                args![id, sku],
-            )
-            .await?
-            .map(|r| uid(tx, &r, "id"))
-            .transpose()?;
+            let found = if sku.is_empty() {
+                one(tx, "SELECT default_variant_id AS id FROM products WHERE store_id = $1 AND id = $2", args![id]).await?
+            } else {
+                one(
+                    tx,
+                    "SELECT id FROM variants WHERE store_id = $1 AND product_id = $2 AND lower(sku) = lower($3) AND deleted_at IS NULL",
+                    args![id, sku],
+                )
+                .await?
+            }
+            .and_then(|r| crate::sql::opt_uuid(tx.dialect(), &r, "id").ok().flatten());
             let variant = match found {
                 Some(variant) => {
                     let patch = UpdateVariant { price: Some(price.into()), ..Default::default() };
                     update_variant(tx, ports, id, variant, patch).await?.id
                 }
                 None => {
+                    if sku.is_empty() {
+                        return Err(WorkflowError::invalid("sku", "is required to add a variant"));
+                    }
                     let input = CreateVariant { sku: Some(sku.into()), price: Some(price.into()), stock: None, options: Vec::new(), tax_category_id: None };
                     create_variant(tx, ports, id, input).await?.id
                 }
@@ -202,29 +229,26 @@ pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid>
 }
 
 async fn category_id(tx: &mut Tx, name: &str) -> Res<Uuid> {
-    let wanted = name.to_lowercase();
-    let permalink = slugify(name);
-    let categories = list_categories(tx).await?;
-    let found = categories
-        .iter()
-        .find(|c| c.name.to_lowercase() == wanted)
-        .or_else(|| categories.iter().find(|c| c.permalink == permalink));
+    let found = one(
+        tx,
+        "SELECT id FROM categories WHERE store_id = $1 AND (lower(name) = lower($2) OR permalink = $3) \
+         ORDER BY CASE WHEN lower(name) = lower($2) THEN 0 ELSE 1 END, id LIMIT 1",
+        args![name, slugify(name)],
+    )
+    .await?
+    .map(|r| uid(tx, &r, "id"))
+    .transpose()?;
     match found {
-        Some(c) => Ok(c.id),
+        Some(id) => Ok(id),
         None => Ok(create_category(tx, name, None).await?.id),
     }
 }
 
 async fn option_ids(tx: &mut Tx, kind: &str, value: &str) -> Res<(Uuid, Uuid)> {
-    let wanted = kind.to_lowercase();
-    let found = all(tx, "SELECT id, label FROM option_types WHERE store_id = $1 ORDER BY position, id", vec![]).await?;
-    let mut id = None;
-    for r in &found {
-        if text(r, "label")?.to_lowercase() == wanted {
-            id = Some(uid(tx, r, "id")?);
-            break;
-        }
-    }
+    let id = one(tx, "SELECT id FROM option_types WHERE store_id = $1 AND lower(label) = lower($2) ORDER BY position, id LIMIT 1", args![kind])
+        .await?
+        .map(|r| uid(tx, &r, "id"))
+        .transpose()?;
     let Some(id) = id else {
         let created = create_option_type(tx, kind, &[value.to_string()]).await?;
         return Ok((created.id, created.values[0].id));
@@ -253,11 +277,9 @@ async fn option_ids(tx: &mut Tx, kind: &str, value: &str) -> Res<(Uuid, Uuid)> {
 
 pub(crate) async fn export(tx: &Tx, ports: &Ports, search: &str, after: Option<Uuid>) -> Res<ExportPage> {
     let search = search.trim();
-    let mut sql = String::from("SELECT p.id FROM products p WHERE p.store_id = $1 AND p.deleted_at IS NULL");
+    let mut sql = String::from("SELECT p.id FROM products p WHERE p.store_id = $1 AND p.deleted_at IS NULL AND p.status <> 'archived'");
     let mut binds = Vec::new();
-    if search.is_empty() {
-        sql.push_str(" AND p.status <> 'archived'");
-    } else {
+    if !search.is_empty() {
         let escaped = search.replace('!', "!!").replace('%', "!%").replace('_', "!_");
         binds.push(format!("%{escaped}%").into());
         sql.push_str(

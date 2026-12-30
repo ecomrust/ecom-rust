@@ -27,6 +27,7 @@ pub struct CsvDraft {
     file: Option<std::fs::File>,
     size: u64,
     limit: u64,
+    keep: bool,
 }
 
 impl CsvDraft {
@@ -35,7 +36,35 @@ impl CsvDraft {
             std::fs::create_dir_all(parent).map_err(io_err)?;
         }
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(io_err)?;
-        Ok(Self { path, file: Some(file), size: 0, limit })
+        Ok(Self { path, file: Some(file), size: 0, limit, keep: false })
+    }
+
+    /// Continue writing a draft left by an earlier run of the same work.
+    fn reopen(path: PathBuf, limit: u64) -> Result<Self, WorkflowError> {
+        let file = std::fs::OpenOptions::new().append(true).open(&path).map_err(io_err)?;
+        let size = file.metadata().map_err(io_err)?.len();
+        Ok(Self { path, file: Some(file), size, limit, keep: false })
+    }
+
+    /// Leave the draft on disk when it is dropped, so later work can continue it.
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+
+    /// Drop everything written past `bytes`, and keep appending from there.
+    pub fn truncate(&mut self, bytes: u64) -> Result<(), WorkflowError> {
+        let file = self.file.as_mut().ok_or_else(|| WorkflowError::new("internal_error", "draft is closed"))?;
+        file.set_len(bytes).map_err(io_err)?;
+        self.size = bytes;
+        Ok(())
+    }
+
+    /// Flush what was written, so a kept draft holds every byte written so far.
+    pub fn sync(&mut self) -> Result<(), WorkflowError> {
+        match self.file.as_mut() {
+            Some(file) => file.sync_all().map_err(io_err),
+            None => Ok(()),
+        }
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), WorkflowError> {
@@ -59,7 +88,9 @@ impl CsvDraft {
 impl Drop for CsvDraft {
     fn drop(&mut self) {
         self.file = None;
-        let _ = std::fs::remove_file(&self.path);
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -385,6 +416,47 @@ impl FilePort for LocalFiles {
     fn csv_draft(&self, tenant: &TenantContext, limit: u64) -> Result<CsvDraft, WorkflowError> {
         let key = format!("{}/csv/{}.part", tenant.store_id(), Uuid::now_v7());
         CsvDraft::create(self.path_for(&key), limit)
+    }
+
+    fn csv_draft_named(&self, tenant: &TenantContext, name: &str, limit: u64) -> Result<CsvDraft, WorkflowError> {
+        let path = self.path_for(&format!("{}/csv/{name}.part", tenant.store_id()));
+        if path.exists() { CsvDraft::reopen(path, limit) } else { CsvDraft::create(path, limit) }
+    }
+
+    fn csv_draft_path(&self, tenant: &TenantContext, name: &str) -> PathBuf {
+        self.path_for(&format!("{}/csv/{name}.part", tenant.store_id()))
+    }
+
+    async fn abandoned_csv(&self, tx: &Tx, before: i64) -> Result<Vec<Uuid>, WorkflowError> {
+        let dialect = tx.dialect();
+        let sql = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "SELECT id FROM files WHERE store_id = $1::uuid AND storage_key LIKE $2 AND attached_at IS NULL \
+                 AND deleted_at IS NULL AND created_at < to_timestamp($3::bigint) ORDER BY id LIMIT 500"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "SELECT id FROM files WHERE store_id = ? AND storage_key LIKE ? AND attached_at IS NULL \
+                 AND deleted_at IS NULL AND created_at < datetime(?, 'unixepoch') ORDER BY id LIMIT 500"
+            }
+        };
+        let prefix = format!("{}/csv/import-%", tx.store_id());
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [
+                    uuid_val(dialect, tx.store_id()),
+                    prefix.into(),
+                    match dialect {
+                        ecom_db::Dialect::Postgres => before.to_string().into(),
+                        ecom_db::Dialect::Sqlite => before.into(),
+                    },
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(|row| parse_uuid(dialect, row, "id")).collect()
     }
 
     async fn put_csv(&self, tx: &mut Tx, mut draft: CsvDraft, filename: &str, purpose: CsvUse) -> Result<FileInfo, WorkflowError> {

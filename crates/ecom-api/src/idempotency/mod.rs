@@ -88,6 +88,29 @@ fn caller_hash(identity: &str) -> Vec<u8> {
     Sha256::digest(identity.as_bytes()).to_vec()
 }
 
+/// The stored response of a finished request under `key`, without checking its fingerprint.
+pub async fn finished(
+    state: &AppState,
+    spec: &RouteSpec,
+    auth: &RequestAuth,
+    key: &str,
+    identity: &str,
+) -> Result<Option<Response>, ApiError> {
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, identity.to_string());
+    let surface = match spec.surface {
+        Surface::Store => "store",
+        Surface::Admin => "admin",
+    };
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let row = load_row(&tx, surface, &caller_hash(identity), key).await?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    match row {
+        Some(row) if row.status == "completed" && !row.expired => replay_response(&state.settings.secret_keys, &row).map(Some),
+        _ => Ok(None),
+    }
+}
+
 pub async fn claim(
     state: &AppState,
     spec: &RouteSpec,

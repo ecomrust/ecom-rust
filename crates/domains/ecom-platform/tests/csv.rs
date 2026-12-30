@@ -54,7 +54,8 @@ const TAIL: &[u8] = b"\r\n--b--\r\n";
 /// A multipart body holding a CSV of exactly `size` bytes, streamed in chunks.
 fn sized(size: u64) -> Body {
     let header = b"email\n".to_vec();
-    let chunk = Bytes::from(b"a@example.com\n".repeat(4096));
+    // Long rows keep a 100 MiB file under the 500,000-row import cap.
+    let chunk = Bytes::from(format!("a@example.com{}\n", "x".repeat(300)).repeat(200));
     let left = size - header.len() as u64;
     let body = futures_util::stream::unfold((0u8, left), move |(step, left)| {
         let (header, chunk) = (header.clone(), chunk.clone());
@@ -195,7 +196,7 @@ async fn csv_upload_100mb() {
     assert_eq!(stored.len(), 1);
     assert_eq!(std::fs::metadata(&stored[0]).unwrap().len(), CSV_IMPORT_MAX_BYTES);
     let import = shop.ok("POST", "/imports", json!({"kind": "customers", "file_id": out["id"]})).await;
-    assert_eq!(import["sample_row"]["email"], "a@example.com");
+    assert!(import["sample_row"]["email"].as_str().unwrap().starts_with("a@example.com"), "{import}");
 }
 
 #[tokio::test]
@@ -371,4 +372,91 @@ async fn stalled_jobs_resume_and_uploads_replay() {
     shop.jobs().await;
     assert_eq!(shop.ok("GET", &format!("/imports/{}", id(&import)), Value::Null).await["status"], "completed");
     assert_eq!(shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn price_only_rows_update_and_create_rows_need_identity() {
+    let shop = Shop::new("US").await;
+    let product = shop.ok("POST", "/products", json!({"name": "Mug", "slug": "mug", "sku": "MUG", "price": {"amount": "10", "currency": "USD"}})).await;
+    let import = shop.import("products", "sku,name,price\nMUG,,12\n,Cup,8\nNEW,Bowl,6\n").await;
+    assert_eq!(import["schema_fields"].as_array().unwrap().iter().filter(|f| f["required"] == true).count(), 1);
+    let start = format!("/imports/{}/complete_mapping", id(&import));
+    shop.ok("POST", &start, json!({})).await;
+    shop.jobs().await;
+    let done = shop.ok("GET", &format!("/imports/{}", id(&import)), Value::Null).await;
+    assert_eq!((done["completed_rows_count"].as_i64(), done["failed_rows_count"].as_i64()), (Some(2), Some(1)), "{done}");
+    let mug = shop.ok("GET", &format!("/products/{}", id(&product)), Value::Null).await;
+    assert_eq!(mug["name"], "Mug");
+    assert_eq!(mug["price"]["amount"], "12.00");
+    let failed = shop.ok("GET", &format!("/imports/{}/rows?filter[status][eq]=failed", id(&import)), Value::Null).await;
+    assert_eq!(failed["data"][0]["errors"]["field"], "sku");
+    assert_eq!(shop.ok("GET", "/products?filter[search][contains]=Bowl", Value::Null).await["data"][0]["slug"], "bowl");
+}
+
+#[tokio::test]
+async fn abandoned_uploads_are_purged_after_two_days() {
+    let shop = Shop::new("US").await;
+    let kept = shop.upload("email\nann@example.com\n").await;
+    let stale = shop.upload("email\nbob@example.com\n").await;
+    shop.ok("POST", "/imports", json!({"kind": "customers", "file_id": kept})).await;
+    shop.exec("UPDATE files SET created_at = '2000-01-01 00:00:00' WHERE store_id = $1").await;
+    assert_eq!(shop.stored().len(), 2);
+    ecom_platform::csv::purge_uploads(&shop.state.db, &shop.state.kernel.ports, &shop.ctx).await.unwrap();
+    assert_eq!(shop.stored().len(), 1);
+    assert_eq!(shop.count("files", "deleted_at IS NOT NULL").await, 1);
+    let fresh = shop.upload("email\ncy@example.com\n").await;
+    ecom_platform::csv::purge_uploads(&shop.state.db, &shop.state.kernel.ports, &shop.ctx).await.unwrap();
+    shop.ok("POST", "/imports", json!({"kind": "customers", "file_id": fresh})).await;
+}
+
+#[tokio::test]
+async fn too_many_rows_are_refused_at_upload() {
+    let shop = Shop::new("US").await;
+    let mut csv = String::from("email\n");
+    for _ in 0..=ecom_platform::csv::MAX_IMPORT_ROWS {
+        csv.push_str("a@b.c\n");
+    }
+    let body = [head("many.csv"), csv.into_bytes(), TAIL.to_vec()].concat();
+    let (status, out) = shop.post_body("/imports/upload", Body::from(body)).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("invalid_csv")), "{out}");
+    assert!(shop.stored().is_empty());
+}
+
+#[tokio::test]
+async fn searched_export_skips_archived_products() {
+    let shop = Shop::new("US").await;
+    for (name, archived) in [("Kept mug", false), ("Old mug", true)] {
+        let p = shop.ok("POST", "/products", json!({"name": name, "price": {"amount": "5", "currency": "USD"}})).await;
+        if archived {
+            shop.ok("POST", &format!("/products/{}/archive", id(&p)), json!({})).await;
+        }
+    }
+    let export = shop.ok("POST", "/exports", json!({"kind": "products", "filters": [{"field": "search", "op": "contains", "value": "mug"}]})).await;
+    ecom_platform::csv::generate(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, id(&export).parse().unwrap()).await.unwrap();
+    let done = shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await;
+    assert_eq!(done["rows_count"], 1, "{done}");
+}
+
+#[tokio::test]
+async fn export_resumes_from_its_saved_draft() {
+    let shop = Shop::new("US").await;
+    for n in 0..3 {
+        shop.ok("POST", "/products", json!({"name": format!("Item {n}"), "sku": format!("S{n}"), "price": {"amount": "5", "currency": "USD"}})).await;
+    }
+    let export = shop.ok("POST", "/exports", json!({"kind": "products"})).await;
+    let export_id: Uuid = id(&export).parse().unwrap();
+    // A run that stopped after the first product leaves its draft and cursor behind.
+    let first = shop.ok("GET", "/products", Value::Null).await["data"][0].clone();
+    let header = ecom_platform::csv::Kind::Products.columns().join(",");
+    let partial = format!("{header}\r\n{},{},{},5.00,draft,,,,,,,\r\n", first["slug"].as_str().unwrap(), first["variants"][0]["sku"].as_str().unwrap_or(""), first["name"].as_str().unwrap());
+    let dir = shop.files.join(shop.ctx.store_id().to_string()).join("csv");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("export-{export_id}.part")), format!("{partial}junk from a torn write")).unwrap();
+    std::fs::write(dir.join(format!("export-{export_id}.json")), json!({"after": first["id"], "rows": 1, "bytes": partial.len()}).to_string()).unwrap();
+    ecom_platform::csv::generate(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, export_id).await.unwrap();
+    let done = shop.ok("GET", &format!("/exports/{export_id}"), Value::Null).await;
+    assert_eq!(done["rows_count"], 3, "{done}");
+    assert!(done["byte_size"].as_u64().unwrap() > partial.len() as u64);
+    assert!(!dir.join(format!("export-{export_id}.json")).exists());
+    assert!(!dir.join(format!("export-{export_id}.part")).exists());
 }

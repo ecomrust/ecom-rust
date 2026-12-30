@@ -321,10 +321,15 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         }
     });
     let runtime = kernel.ports.webhooks.clone();
+    let ports = kernel.ports.clone();
     jobs.handle(retry::RECOVER, move |ctx| {
         let runtime = runtime.clone();
+        let ports = ports.clone();
         async move {
             retry::recover(&ctx.db, &runtime, ctx.tenant()?)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+            ecom_platform::csv::purge_uploads(&ctx.db, &ports, ctx.tenant()?)
                 .await
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }

@@ -69,7 +69,8 @@ impl Kind {
 
     pub fn required(self) -> &'static [&'static str] {
         match self {
-            Kind::Products => &["slug", "sku", "name", "price"],
+            // Slug, sku, and name are only needed by rows that create a product, so each row checks them.
+            Kind::Products => &["price"],
             Kind::Customers => &["email"],
         }
     }
@@ -173,9 +174,13 @@ fn cell(raw: &str) -> Res<String> {
 
 impl Parser {
     fn open(path: &Path) -> Res<Self> {
+        Self::build(path, false)
+    }
+
+    fn build(path: &Path, flexible: bool) -> Res<Self> {
         let file = std::fs::File::open(path).map_err(|_| missing("file"))?;
         let source = Bounded { inner: BufReader::new(file), read: 0, limit: MAX_HEADER + 64 * 1024 };
-        let mut reader = ::csv::ReaderBuilder::new().buffer_capacity(8 * 1024).from_reader(source);
+        let mut reader = ::csv::ReaderBuilder::new().flexible(flexible).buffer_capacity(8 * 1024).from_reader(source);
         let record = reader.headers().map_err(|e| invalid(e.to_string()))?.clone();
         if reader.position().byte() > MAX_HEADER {
             return Err(invalid("the header row is too long"));
@@ -219,9 +224,21 @@ impl Parser {
     }
 }
 
-/// Check that an uploaded file starts with a readable header row.
+/// Rows an import processes at most.
+pub const MAX_IMPORT_ROWS: i32 = MAX_ROWS;
+
+/// Check that an uploaded file is readable and has no more rows than an import processes.
 pub fn check_upload(path: &Path) -> Res<()> {
-    Parser::open(path).map(|_| ())
+    // Uneven rows are left for processing to fail; only the row count is checked here.
+    let mut parser = Parser::build(path, true)?;
+    let mut rows = 0;
+    while parser.next()?.is_some() {
+        rows += 1;
+        if rows > MAX_ROWS {
+            return Err(invalid("the file has more than 500000 rows"));
+        }
+    }
+    Ok(())
 }
 
 /// The header and first row of an uploaded CSV, read outside any transaction.
@@ -765,6 +782,11 @@ async fn apply(db: &Db, ports: &Ports, tenant: &TenantContext, kind: Kind, colum
             .await?;
             "completed_rows_count"
         }
+        // A save failure is not the row's fault: return it so the job retries the row later.
+        Err(err) if err.code == "internal_error" || err.code == "port_unimplemented" => {
+            tx.rollback().await.map_err(internal)?;
+            return Err(err);
+        }
         Err(err) => {
             tx.rollback().await.map_err(internal)?;
             tx = sql::write(db, tenant, "imports").await?;
@@ -776,7 +798,7 @@ async fn apply(db: &Db, ports: &Ports, tenant: &TenantContext, kind: Kind, colum
                 sql::commit(tx).await?;
                 return Ok(true);
             }
-            let message = if err.code == "internal_error" { "This row could not be saved.".to_string() } else { sql::stored(&err.message, 500) };
+            let message = sql::stored(&err.message, 500);
             let field = err.field.or(match err.code {
                 "invalid_price" => Some("price"),
                 "invalid_stock" => Some("inventory_count"),
@@ -1000,19 +1022,24 @@ async fn fail_export(tx: &Tx, id: Uuid, message: &str) -> Res<()> {
     Ok(())
 }
 
-/// Write an export's CSV. A replay of a finished export does nothing.
+/// Write an export's CSV. A replay of a finished export does nothing. A long export keeps its
+/// draft and cursor on disk and queues itself again after each time slice.
 pub async fn generate(db: &Db, ports: &Ports, tenant: &TenantContext, id: Uuid) -> Res<()> {
     let tx = sql::write(db, tenant, "exports").await?;
     let Some(export) = open_export(&tx, id).await? else { return sql::commit(tx).await };
     exec(&tx, "UPDATE exports SET status = 'processing', updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
     sql::commit(tx).await?;
     let kind = Kind::parse(&export.kind)?;
-    match write_export(db, ports, tenant, kind, &export.search).await {
-        Ok((draft, rows)) => {
+    let name = format!("export-{id}");
+    let progress = ports.file.csv_draft_path(tenant, &name).with_extension("json");
+    // Only one run writes an export at a time; a second run leaves it to the first or to recovery.
+    let Some(_writer) = ExportWriter::claim(ports.file.csv_draft_path(tenant, &name).with_extension("lock")) else { return Ok(()) };
+    match write_export(db, ports, tenant, kind, &export.search, &name, &progress).await {
+        Ok(Some((draft, rows))) => {
             let mut tx = sql::write(db, tenant, "exports").await?;
             if open_export(&tx, id).await?.is_some() {
-                let name = format!("{}-{}.csv", kind.as_str(), export.number);
-                let file = ports.file.put_csv(&mut tx, draft, &name, CsvUse::Export).await?;
+                let file_name = format!("{}-{}.csv", kind.as_str(), export.number);
+                let file = ports.file.put_csv(&mut tx, draft, &file_name, CsvUse::Export).await?;
                 ports.file.claim_csv(&mut tx, file.id).await?;
                 exec(
                     &tx,
@@ -1023,6 +1050,15 @@ pub async fn generate(db: &Db, ports: &Ports, tenant: &TenantContext, id: Uuid) 
                 .await?;
                 emit(&mut tx, "export.completed", json!({"export_id": id})).await?;
             }
+            let _ = std::fs::remove_file(&progress);
+            sql::commit(tx).await
+        }
+        Ok(None) => {
+            let mut tx = sql::write(db, tenant, "exports").await?;
+            if open_export(&tx, id).await?.is_some() {
+                exec(&tx, "UPDATE exports SET updated_at = now() WHERE store_id = $1 AND id = $2", args![id]).await?;
+                enqueue(&mut tx, GENERATE, json!({"export_id": id})).await?;
+            }
             sql::commit(tx).await
         }
         Err(err) if err.code == "internal_error" => Err(err),
@@ -1031,16 +1067,69 @@ pub async fn generate(db: &Db, ports: &Ports, tenant: &TenantContext, id: Uuid) 
             if open_export(&tx, id).await?.is_some() {
                 fail_export(&tx, id, &err.message).await?;
             }
+            let _ = std::fs::remove_file(ports.file.csv_draft_path(tenant, &name));
+            let _ = std::fs::remove_file(&progress);
             sql::commit(tx).await
         }
     }
 }
 
-async fn write_export(db: &Db, ports: &Ports, tenant: &TenantContext, kind: Kind, search: &str) -> Res<(CsvDraft, i32)> {
-    let mut draft = ports.file.csv_draft(tenant, CSV_EXPORT_MAX_BYTES)?;
-    let mut out = writer();
-    out.write_record(kind.columns()).map_err(internal)?;
-    let (mut after, mut rows) = (None, 0i32);
+/// A lock file that marks an export as being written. A lock older than the stalled period is stale.
+struct ExportWriter(std::path::PathBuf);
+
+impl ExportWriter {
+    fn claim(path: std::path::PathBuf) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        let stale = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age.as_secs() as i64 > STALLED);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+        Some(Self(path))
+    }
+}
+
+impl Drop for ExportWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write pages until the export is done. `None` means the time slice ran out first.
+#[allow(clippy::too_many_arguments)]
+async fn write_export(
+    db: &Db,
+    ports: &Ports,
+    tenant: &TenantContext,
+    kind: Kind,
+    search: &str,
+    name: &str,
+    progress: &Path,
+) -> Res<Option<(CsvDraft, i32)>> {
+    let started = Instant::now();
+    let saved: Option<(Option<Uuid>, i32, u64)> = std::fs::read(progress).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()).map(|v| {
+        (v["after"].as_str().and_then(|a| a.parse().ok()), v["rows"].as_i64().unwrap_or(0) as i32, v["bytes"].as_u64().unwrap_or(0))
+    });
+    let mut draft = ports.file.csv_draft_named(tenant, name, CSV_EXPORT_MAX_BYTES)?;
+    let (mut after, mut rows) = match saved {
+        // A draft that does not match its saved cursor is rewritten from the start.
+        Some((after, rows, bytes)) if draft.size() >= bytes && bytes > 0 => {
+            draft.truncate(bytes)?;
+            (after, rows)
+        }
+        _ => {
+            let mut out = writer();
+            out.write_record(kind.columns()).map_err(internal)?;
+            drain(&mut out, &mut draft)?;
+            (None, 0)
+        }
+    };
     loop {
         let tx = db.begin_read(tenant).await.map_err(internal)?;
         let page = match kind {
@@ -1048,6 +1137,7 @@ async fn write_export(db: &Db, ports: &Ports, tenant: &TenantContext, kind: Kind
             Kind::Customers => ports.customer.export_customers(&tx, search, after).await?,
         };
         sql::commit(tx).await?;
+        let mut out = writer();
         for row in &page.rows {
             let cells = kind.columns().iter().map(|c| escape(row.fields.get(*c).map(String::as_str).unwrap_or_default()));
             out.write_record(cells).map_err(internal)?;
@@ -1055,8 +1145,44 @@ async fn write_export(db: &Db, ports: &Ports, tenant: &TenantContext, kind: Kind
         }
         drain(&mut out, &mut draft)?;
         match page.next {
+            Some(next) if started.elapsed() > SLICE => {
+                draft.sync()?;
+                let saved = json!({"after": next, "rows": rows, "bytes": draft.size()});
+                std::fs::write(progress, saved.to_string()).map_err(internal)?;
+                draft.keep();
+                return Ok(None);
+            }
             Some(next) => after = Some(next),
-            None => return Ok((draft, rows)),
+            None => return Ok(Some((draft, rows))),
+        }
+    }
+}
+
+/// Uploads never claimed by an import are kept this long, as other unused uploads are.
+const UNATTACHED_RETENTION: i64 = 2 * 86_400;
+
+/// Delete CSV uploads that no import claimed within the retention period.
+pub async fn purge_uploads(db: &Db, ports: &Ports, tenant: &TenantContext) -> Res<()> {
+    let before = sql::unix_now() - UNATTACHED_RETENTION;
+    loop {
+        let tx = db.begin_read(tenant).await.map_err(internal)?;
+        let ids = ports.file.abandoned_csv(&tx, before).await?;
+        sql::commit(tx).await?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            let mut tx = sql::write(db, tenant, "files").await?;
+            // An import may have claimed the file since it was listed.
+            let free = one(&tx, "SELECT id FROM files WHERE store_id = $1 AND id = $2 AND attached_at IS NULL FOR UPDATE", args![id]).await?;
+            if free.is_some()
+                && let Ok(path) = ports.file.remove_csv(&mut tx, id).await
+            {
+                sql::commit(tx).await?;
+                let _ = std::fs::remove_file(path);
+            } else {
+                tx.rollback().await.map_err(internal)?;
+            }
         }
     }
 }

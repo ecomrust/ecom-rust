@@ -67,6 +67,8 @@ pub(crate) async fn import(customers: &Customers, tx: &mut Tx, row: CsvRow) -> R
 
 pub(crate) async fn export(tx: &Tx, search: &str, after: Option<Uuid>) -> Res<ExportPage> {
     let (page, next) = list(tx, search, after, 200).await?;
+    let ids: Vec<Uuid> = page.iter().map(|c| c.id).collect();
+    let mut defaults = addresses::default_values(tx, &ids).await?;
     let mut rows = Vec::with_capacity(page.len());
     for c in &page {
         let mut row = CsvRow::default();
@@ -79,9 +81,7 @@ pub(crate) async fn export(tx: &Tx, search: &str, after: Option<Uuid>) -> Res<Ex
         put("first_name", c.first_name.clone());
         put("last_name", c.last_name.clone());
         put("phone", c.phone.clone());
-        let book = addresses::list(tx, c.id).await?;
-        if let Some(a) = default_address(c, &book) {
-            let a = a.value.clone();
+        if let Some(a) = defaults.remove(&c.id) {
             put("address1", a.address1);
             put("address2", a.address2);
             put("city", Some(a.city));

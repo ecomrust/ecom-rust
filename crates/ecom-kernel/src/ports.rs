@@ -1492,6 +1492,21 @@ pub trait FilePort: Send + Sync {
         let _ = (tenant, limit);
         Err(missing("FilePort"))
     }
+    /// Start or continue the named CSV draft of one piece of work, such as an export.
+    fn csv_draft_named(&self, tenant: &TenantContext, name: &str, limit: u64) -> Result<crate::files::CsvDraft, WorkflowError> {
+        let _ = (tenant, name, limit);
+        Err(missing("FilePort"))
+    }
+    /// Where a named CSV draft is kept.
+    fn csv_draft_path(&self, tenant: &TenantContext, name: &str) -> std::path::PathBuf {
+        let _ = (tenant, name);
+        std::path::PathBuf::new()
+    }
+    /// CSV uploads never claimed by an import and stored before `before`, in Unix seconds.
+    async fn abandoned_csv(&self, tx: &Tx, before: i64) -> Result<Vec<Uuid>, WorkflowError> {
+        let _ = (tx, before);
+        Err(missing("FilePort"))
+    }
     /// Store a finished CSV apart from media files.
     async fn put_csv(&self, tx: &mut Tx, draft: crate::files::CsvDraft, filename: &str, purpose: crate::files::CsvUse) -> Result<FileInfo, WorkflowError> {
         let _ = (tx, draft, filename, purpose);

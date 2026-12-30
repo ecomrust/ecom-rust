@@ -235,3 +235,24 @@ async fn templates_and_kind_permissions() {
     let (status, out) = shop.call("DELETE", &format!("/imports/{}", id(&import)), Value::Null).await;
     assert_eq!((status, &out["error"]["code"]), (422, &json!("import_in_progress")));
 }
+
+#[tokio::test]
+async fn finished_upload_key_replays_before_staging() {
+    let shop = Shop::new("US").await;
+    let send = |len: String, body: Vec<u8>| {
+        axum::http::Request::post("/api/v1/admin/imports/upload")
+            .header("authorization", format!("Bearer {}", shop.staff))
+            .header("x-ecom-store-id", shop.store.to_string())
+            .header("idempotency-key", "upload-replay")
+            .header("content-type", "multipart/form-data; boundary=b")
+            .header("content-length", len)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let (status, _, first) = shop.raw(send(multipart(b"email\nann@example.com\n").len().to_string(), multipart(b"email\nann@example.com\n"))).await;
+    assert_eq!(status, 201);
+    // A retry is answered from the stored response before its body is read or staged.
+    let (status, headers, again) = shop.raw(send("999999999".into(), Vec::new())).await;
+    assert_eq!((status, again), (201, first));
+    assert_eq!(headers["idempotent-replayed"], "true");
+}
