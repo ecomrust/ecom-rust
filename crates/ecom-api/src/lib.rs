@@ -570,6 +570,71 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::admin::customers::customer_addresses_destroy,
         )
         .get(
+            "/imports",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_index,
+        )
+        .post(
+            "/imports",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_create,
+        )
+        .post(
+            "/imports/upload",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_upload,
+        )
+        .get(
+            "/imports/template",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_template,
+        )
+        .get(
+            "/imports/{id}",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_show,
+        )
+        .delete(
+            "/imports/{id}",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_destroy,
+        )
+        .post(
+            "/imports/{id}/complete_mapping",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_complete_mapping,
+        )
+        .get(
+            "/imports/{id}/rows",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_rows,
+        )
+        .post(
+            "/imports/{id}/retry_failed_rows",
+            Access::AnyPermission(&["write_products", "write_customers"]),
+            surfaces::admin::imports::imports_retry,
+        )
+        .get(
+            "/exports",
+            Access::AnyPermission(&["read_products", "read_customers"]),
+            surfaces::admin::imports::exports_index,
+        )
+        .post(
+            "/exports",
+            Access::AnyPermission(&["read_products", "read_customers"]),
+            surfaces::admin::imports::exports_create,
+        )
+        .get(
+            "/exports/{id}",
+            Access::AnyPermission(&["read_products", "read_customers"]),
+            surfaces::admin::imports::exports_show,
+        )
+        .delete(
+            "/exports/{id}",
+            Access::AnyPermission(&["read_products", "read_customers"]),
+            surfaces::admin::imports::exports_destroy,
+        )
+        .get(
             "/gift_cards",
             Access::Permission(PermissionKey::from_static("read_gift_cards")),
             surfaces::admin::loyalty::gift_cards_index,

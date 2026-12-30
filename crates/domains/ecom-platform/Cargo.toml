@@ -10,6 +10,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+csv = { workspace = true }
 ecom-db = { path = "../../ecom-db" }
 ecom-kernel = { path = "../../ecom-kernel" }
 ecom-types = { path = "../../ecom-types" }
@@ -37,3 +38,4 @@ axum = { workspace = true }
 base64 = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
+futures-util = { workspace = true }

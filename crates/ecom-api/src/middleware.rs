@@ -115,7 +115,15 @@ async fn dispatch(
         .and_then(|value| value.to_str().ok())
         .map(ToOwned::to_owned);
     let mut body_bytes = Vec::new();
-    if !matches!(spec.method, "GET" | "HEAD") {
+    if spec.surface == Surface::Admin && spec.path == "/imports/upload" {
+        // CSV uploads go straight to disk; idempotency fingerprints their digest.
+        let store = auth.store_id.ok_or_else(ApiError::store_required)?;
+        let (mut parts, body) = req.into_parts();
+        let (staged, digest) = crate::surfaces::admin::imports::stage(&state, store, &parts.headers, body, spec.body_limit).await?;
+        body_bytes = digest;
+        parts.extensions.insert(staged);
+        req = Request::from_parts(parts, axum::body::Body::empty());
+    } else if !matches!(spec.method, "GET" | "HEAD") {
         let (parts, body) = req.into_parts();
         let private = spec.body_limit == crate::routing::UPLOAD_BODY_LIMIT
             && parts.uri.query().is_some_and(|q| q.split('&').any(|pair| pair == "visibility=private"));

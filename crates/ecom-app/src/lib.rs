@@ -321,10 +321,15 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         }
     });
     let runtime = kernel.ports.webhooks.clone();
+    let ports = kernel.ports.clone();
     jobs.handle(retry::RECOVER, move |ctx| {
         let runtime = runtime.clone();
+        let ports = ports.clone();
         async move {
             retry::recover(&ctx.db, &runtime, ctx.tenant()?)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+            ecom_platform::csv::purge_uploads(&ctx.db, &ports, ctx.tenant()?)
                 .await
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
@@ -342,6 +347,30 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                     "storefront_url_missing" => ecom_jobs::JobError::fatal(err.message),
                     _ => ecom_jobs::JobError::retry(err.message),
                 })
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_platform::csv::PROCESS, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let import = id(&ctx.payload["import_id"])?;
+            let run = ctx.payload["run"]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| ecom_jobs::JobError::fatal("job payload has no run"))?;
+            ecom_platform::csv::process(&ctx.db, &ports, ctx.tenant()?, import, run)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+        }
+    });
+    let ports = kernel.ports.clone();
+    jobs.handle(ecom_platform::csv::GENERATE, move |ctx| {
+        let ports = ports.clone();
+        async move {
+            let export = id(&ctx.payload["export_id"])?;
+            ecom_platform::csv::generate(&ctx.db, &ports, ctx.tenant()?, export)
+                .await
+                .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
     jobs.handle(retry::PRUNE_LOGS, |ctx| async move {

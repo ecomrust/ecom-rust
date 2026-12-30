@@ -125,6 +125,25 @@ impl ApiError {
                 "A variant uses this option value",
             ),
             "file_too_large" => Self::request_too_large(),
+            "invalid_csv" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_csv",
+                "This file is not a readable CSV. Save it as UTF-8 CSV with one header row.",
+            )
+            .with_field("file", err.message),
+            "import_in_progress" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "import_in_progress", "This import is still running"),
+            "missing_required_fields" => {
+                let mut out = Self::new(StatusCode::UNPROCESSABLE_ENTITY, "missing_required_fields", "Map every required field");
+                let fields: Vec<&str> = err.message.split(',').collect();
+                out.details.insert("fields".into(), serde_json::json!(fields));
+                fields.into_iter().fold(out, |out, field| out.with_field(field, "must be mapped"))
+            }
+            code @ ("duplicate_column" | "unknown_column") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The column mapping is invalid").with_field("mappings", err.message)
+            }
+            code @ ("import_not_mapping" | "import_not_completed" | "no_failed_rows") => {
+                Self::new(StatusCode::CONFLICT, code, "This import cannot do that now")
+            }
             "upload_not_found" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "upload_not_found", "Uploaded file was not found"),
             "attachment_must_be_private" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,

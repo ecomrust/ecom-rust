@@ -641,3 +641,24 @@ async fn category_blank_name_has_field() {
 async fn option_type_blank_label_has_field() {
     rejected_field("/api/v1/admin/option_types", serde_json::json!({ "label": "  " }), "label").await;
 }
+
+#[tokio::test]
+async fn colliding_option_type_slugs() {
+    let shop = shop("slugs@example.com", "Slug Store").await;
+    let headers = admin(&shop);
+    let create = |label: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({"label": label, "values": ["A"]})).unwrap();
+        call(shop.app.clone(), "POST", "/api/v1/admin/option_types", &headers, Some(body), Some("application/json"))
+    };
+    let (status, first) = create("Shoe Size").await;
+    assert_eq!(status, 201, "{first}");
+    let (status, second) = create("shoe-size").await;
+    assert_eq!(status, 201, "{second}");
+    assert_eq!(first["name"], "shoe-size");
+    assert_eq!(second["name"], "shoe-size-2");
+    let ((a, third), (b, fourth)) = tokio::join!(create("Shoe size"), create("SHOE SIZE"));
+    assert_eq!((a, b), (201, 201), "{third} {fourth}");
+    let mut names = [third["name"].as_str().unwrap(), fourth["name"].as_str().unwrap()];
+    names.sort();
+    assert_eq!(names, ["shoe-size-3", "shoe-size-4"]);
+}

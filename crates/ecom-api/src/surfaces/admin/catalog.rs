@@ -176,7 +176,7 @@ fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
         category_ids: view.category_ids,
         tax_category_id: view.tax_category_id,
         delivery_profile_id: view.delivery_profile_id,
-        purchasable: view.purchasable,
+        purchasable: view.variants.iter().any(|v| v.price.is_some() && staff_in_stock(v)),
         price: view.price.map(money_body),
         created_at: view.created_at,
         updated_at: view.updated_at,
@@ -191,9 +191,13 @@ fn money_body(price: ecom_kernel::ports::dto::BasePrice) -> MoneyBody {
     }
 }
 
+/// Staff see the default location's stock.
+fn staff_in_stock(variant: &ecom_catalog::VariantView) -> bool {
+    !variant.track_inventory || variant.available_stock > 0
+}
+
 fn variant_body(variant: ecom_catalog::VariantView) -> VariantBody {
-    // Staff see the default location's stock.
-    let in_stock = !variant.track_inventory || variant.available_stock > 0;
+    let in_stock = staff_in_stock(&variant);
     VariantBody {
         id: variant.id,
         in_stock,
