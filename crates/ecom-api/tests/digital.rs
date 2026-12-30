@@ -619,3 +619,15 @@ async fn digital_only_carts_ignore_a_leftover_pickup_location() {
     assert_eq!(cart["additional_tax_total"], "0.00", "{cart}");
     assert_eq!(cart["fulfillments"][0]["fulfillment_type"], "digital");
 }
+
+#[tokio::test]
+async fn locations_saved_with_any_stock_policy_stay_editable() {
+    let shop = Shop::new().await;
+    let spot = shop.admin("POST", "/stock_locations", json!({"name": "Shop"})).await;
+    shop.exec("UPDATE stock_locations SET pickup_stock_policy = 'any' WHERE store_id = $1").await;
+    let path = format!("/stock_locations/{}", id(&spot));
+    let renamed = shop.admin("PATCH", &path, json!({"name": "Main"})).await;
+    assert_eq!(renamed["name"], "Main");
+    assert_eq!(renamed["pickup_stock_policy"], "local");
+    assert_eq!(shop.staff("PATCH", &path, json!({"pickup_stock_policy": "any"})).await.0, 422);
+}

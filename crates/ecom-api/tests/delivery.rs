@@ -924,6 +924,8 @@ async fn pickup_only_stock_can_be_bought() {
     assert_eq!(staff["variants"][0]["stock"], 0);
     assert_eq!(staff["variants"][0]["available_stock"], 0);
     assert_eq!(staff["variants"][0]["in_stock"], false);
+    assert_eq!(staff["variants"][0]["purchasable"], false);
+    assert_eq!(staff["purchasable"], false);
 
     let (_, created) = shop.store("POST", "/carts", "", Some(json!({}))).await;
     let path = format!("/carts/{}", created["id"].as_str().unwrap());

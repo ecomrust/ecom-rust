@@ -60,6 +60,55 @@ pub struct AddressInput {
     pub is_default_shipping: Option<bool>,
 }
 
+/// The default address of each customer, preferring the default shipping address.
+pub async fn default_values(tx: &Tx, customers: &[Uuid]) -> Res<std::collections::HashMap<Uuid, AddressValue>> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in customers.chunks(500) {
+        let list = (2..chunk.len() + 2).map(|n| format!("${n}")).collect::<Vec<_>>().join(", ");
+        let rows = all(
+            tx,
+            &format!(
+                "SELECT a.customer_id, c.default_shipping_address_id, c.default_billing_address_id, a.id, a.label, a.first_name, a.last_name, a.company, a.address1, a.address2, a.city, a.postal_code, a.country_code, a.state_code, a.state_name, a.phone FROM addresses a \
+                 JOIN customers c ON c.store_id = a.store_id AND c.id = a.customer_id \
+                 WHERE a.store_id = $1 AND a.owner_type = 'customer' AND a.deleted_at IS NULL AND a.customer_id IN ({list}) \
+                 ORDER BY a.id DESC"
+            ),
+            chunk.iter().map(|id| Arg::from(*id)).collect(),
+        )
+        .await?;
+        let mut rank = std::collections::HashMap::new();
+        for row in &rows {
+            let customer = sql::id(tx, row, "customer_id")?;
+            let id = sql::id(tx, row, "id")?;
+            let wanted = sql::opt_id(tx, row, "default_shipping_address_id")?.or(sql::opt_id(tx, row, "default_billing_address_id")?);
+            // Rows come newest first, so the first row kept is the newest address.
+            let score = if Some(id) == wanted { 0 } else { 1 };
+            if rank.get(&customer).is_none_or(|kept| score < *kept) {
+                rank.insert(customer, score);
+                out.insert(customer, value(row)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn value(row: &QueryResult) -> Res<AddressValue> {
+    Ok(AddressValue {
+        label: get(row, "label")?,
+        first_name: get(row, "first_name")?,
+        last_name: get(row, "last_name")?,
+        company: get(row, "company")?,
+        address1: get(row, "address1")?,
+        address2: get(row, "address2")?,
+        city: get(row, "city")?,
+        postal_code: get(row, "postal_code")?,
+        country_code: get(row, "country_code")?,
+        state_code: get(row, "state_code")?,
+        state_name: get(row, "state_name")?,
+        phone: get(row, "phone")?,
+    })
+}
+
 fn missing() -> WorkflowError {
     WorkflowError::new("not_found", "address was not found")
 }

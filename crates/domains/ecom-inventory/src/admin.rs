@@ -203,6 +203,26 @@ pub async fn location_names(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, Strin
     Ok(out)
 }
 
+pub(crate) async fn store_location_named(tx: &Tx, name: &str) -> Result<Option<LocationInfo>> {
+    let row = one(
+        tx,
+        "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id IS NULL AND deleted_at IS NULL AND lower(name) = lower($2) ORDER BY id LIMIT 1",
+        args![name],
+    )
+    .await?;
+    match row {
+        Some(row) => Ok(locations_of(tx, &[uid(tx, &row, "id")?]).await?.into_values().next()),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn store_locations(tx: &Tx) -> Result<Vec<LocationInfo>> {
+    let rows = all(tx, "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id IS NULL AND deleted_at IS NULL ORDER BY id", vec![]).await?;
+    let ids = rows.iter().map(|row| uid(tx, row, "id")).collect::<Result<Vec<_>>>()?;
+    let mut found = locations_of(tx, &ids).await?;
+    Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+}
+
 pub(crate) async fn locations_of(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, LocationInfo>> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(500) {
@@ -350,6 +370,10 @@ fn patch_location(current: &Location, patch: &Map<String, Value>) -> Result<Loca
         return Err(WorkflowError::invalid("kind", "is not a location kind"));
     }
     next.pickup_stock_policy = next.pickup_stock_policy.trim().to_ascii_lowercase();
+    // Locations saved before the policy narrowed to local stay editable.
+    if next.pickup_stock_policy == "any" && !patch.contains_key("pickup_stock_policy") {
+        next.pickup_stock_policy = "local".into();
+    }
     if next.pickup_stock_policy != "local" {
         return Err(WorkflowError::invalid(
             "pickup_stock_policy",

@@ -787,7 +787,8 @@ pub async fn fulfill(
         _ => return Err(refused("cannot_fulfill", "fulfillment cannot be fulfilled")),
     }
     let digital = f.fulfillment_type == "digital";
-    if state.unpaid || (digital && !state.funds_held) {
+    // A gateway capture under way still holds the funds digital delivery waits for.
+    if if digital { !state.funds_held } else { state.unpaid } {
         return Err(refused("order_not_paid", "order is not paid"));
     }
     let ship = requested(&f, input.items.as_deref())?;

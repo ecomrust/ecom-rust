@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 axum = { workspace = true }
+futures-util = { workspace = true }
 ecom-catalog = { path = "../domains/ecom-catalog" }
 ecom-checkout = { path = "../domains/ecom-checkout" }
 ecom-customers = { path = "../domains/ecom-customers" }

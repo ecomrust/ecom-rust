@@ -765,6 +765,32 @@ async fn gateway_webhooks_pay_for_digital_delivery() {
 }
 
 #[tokio::test]
+async fn digital_delivery_proceeds_during_a_capture() {
+    let shop = Shop::new().await;
+    let hook = endpoint(&shop).await;
+    let ports = &shop.state.kernel.ports;
+    let (cart, _) = digital_cart(&shop).await;
+    let session = shop.session(&cart).await;
+    let settlement = shop.gateway.pay(&session);
+    assert_eq!(deliver(&shop, hook, &event("evt_1", "authorized", &session, settlement)).await.0, 200);
+    let shown = shop.ok(&cart, "GET", &cart.session(&session), Value::Null).await;
+    let order = uuid(&shown["order_id"]);
+    let payment = uuid(&shown["payment"]["id"]);
+    *shop.gateway.modify.lock().unwrap() = Some(json!({"outcome": "requested", "operation_reference": "ch_1"}));
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    let claim = ecom_payments::lifecycle::claim_capture(&mut tx, payment, None).await.unwrap();
+    tx.commit().await.unwrap();
+    let payments = ecom_payments::Payments::new(shop.state.db.clone(), shop.state.kernel.plugins.clone());
+    payments.run(&shop.ctx(), ports, claim).await.unwrap();
+    let tx = shop.state.db.begin_read(&shop.ctx()).await.unwrap();
+    let state = ports.order.state(&tx, order).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(state.unpaid && state.funds_held);
+    ports.fulfillment.auto_fulfill(&shop.ctx(), ports, order).await.unwrap();
+    assert_eq!(shop.count("fulfillments", "fulfillment_type = 'digital' AND status = 'fulfilled'").await, 1);
+}
+
+#[tokio::test]
 async fn paid_carts_keep_their_quoted_delivery() {
     let shop = Shop::new().await;
     let hook = endpoint(&shop).await;

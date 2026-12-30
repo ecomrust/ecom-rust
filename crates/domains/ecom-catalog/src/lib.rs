@@ -1,6 +1,7 @@
 //! First-slice catalog workflows: products, variants, options, categories, and media.
 
 mod browse;
+mod csv;
 mod media;
 mod sql;
 
@@ -1480,31 +1481,25 @@ pub async fn create_option_type(
     values: &[String],
 ) -> Result<OptionTypeView, WorkflowError> {
     let label = require_text("label", label)?;
-    let name = slugify(&label);
+    let base = slugify(&label);
     let id = Uuid::now_v7();
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "INSERT INTO option_types (id, store_id, name, label, metadata, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, $3, $4, '{}'::jsonb, now(), now())"
-        }
-        Dialect::Sqlite => {
-            "INSERT INTO option_types (id, store_id, name, label, metadata, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, '{}', datetime('now'), datetime('now'))"
-        }
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(
-            backend(tx.dialect()),
-            sql,
-            [
-                uuid_val(tx.dialect(), id),
-                uuid_val(tx.dialect(), tx.store_id()),
-                name.into(),
-                label.into(),
-            ],
-        ))
-        .await
-        .map_err(|_| WorkflowError::invalid("label", "option type name is already used"))?;
+    let mut name = base.clone();
+    let mut n = 2;
+    // The unique index settles concurrent creates, and the loser takes the next suffix.
+    while exec(
+        tx,
+        "INSERT INTO option_types (id, store_id, name, label, created_at, updated_at) \
+         VALUES ($2, $1, $3, $4, now(), now()) ON CONFLICT (store_id, name) DO NOTHING",
+        args![id, name, label.as_str()],
+    )
+    .await?
+        == 0
+    {
+        let suffix = format!("-{n}");
+        let stem: String = base.chars().take(255 - suffix.len()).collect();
+        name = format!("{stem}{suffix}");
+        n += 1;
+    }
     for (position, value_label) in values.iter().enumerate() {
         create_option_value(tx, id, value_label, None, position as i32).await?;
     }
@@ -1914,6 +1909,14 @@ async fn load_category(tx: &Tx, id: Uuid) -> Result<CategoryView, WorkflowError>
 
 #[async_trait::async_trait]
 impl CatalogDomainPort for Catalog {
+    async fn import_product(&self, tx: &mut Tx, ports: &Ports, row: ecom_kernel::ports::dto::ProductImportRow) -> Result<Uuid, WorkflowError> {
+        csv::import(tx, ports, row).await
+    }
+
+    async fn export_products(&self, tx: &Tx, ports: &Ports, search: &str, after: Option<Uuid>) -> Result<ecom_kernel::ports::dto::ExportPage, WorkflowError> {
+        csv::export(tx, ports, search, after).await
+    }
+
     async fn variants(
         &self,
         tx: &Tx,

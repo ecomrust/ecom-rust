@@ -1,6 +1,7 @@
 //! Customer profiles and addresses.
 
 pub mod addresses;
+mod csv;
 mod sql;
 
 use std::sync::Arc;
@@ -105,6 +106,14 @@ async fn create(tx: &mut Tx, stores: &dyn StorePort, input: NewCustomer) -> Res<
 
 #[async_trait::async_trait]
 impl CustomerPort for Customers {
+    async fn import_customer(&self, tx: &mut Tx, row: ecom_kernel::ports::dto::CustomerImportRow) -> Res<Uuid> {
+        csv::import(self, tx, row).await
+    }
+
+    async fn export_customers(&self, tx: &Tx, search: &str, after: Option<Uuid>) -> Res<ecom_kernel::ports::dto::ExportPage> {
+        csv::export(tx, search, after).await
+    }
+
     async fn customer(&self, tx: &Tx, id: Uuid) -> Res<CustomerInfo> {
         info(tx, id).await
     }
