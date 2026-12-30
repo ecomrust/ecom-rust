@@ -74,7 +74,19 @@ async fn private_file(
     let Path(token) = token.map_err(|_| refused())?;
     let (store, file) = open_token(&state.settings.signing_key, &token, unix_now()).ok_or_else(refused)?;
     let ctx = ecom_kernel::TenantContext::new(store, "private:files");
-    let (info, bytes) = state.kernel.ports.file.open_private(&ctx, file).await.map_err(ApiError::from_workflow)?;
+    let files = &state.kernel.ports.file;
+    let (info, bytes) = match files.open_private(&ctx, file).await {
+        Ok((info, bytes)) => (info, axum::body::Body::from(bytes)),
+        Err(err) if err.code == "not_found" => {
+            let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+            let found = files.csv_file(&tx, file).await;
+            tx.commit().await.map_err(|_| ApiError::internal())?;
+            let (info, path) = found.map_err(ApiError::from_workflow)?;
+            let handle = std::fs::File::open(path).map_err(|_| ApiError::not_found())?;
+            (info, csv_body(handle))
+        }
+        Err(err) => return Err(ApiError::from_workflow(err)),
+    };
     let content_type = HeaderValue::from_str(&info.content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     // Stored filenames hold only letters, digits, dots, dashes, and underscores.
@@ -92,4 +104,26 @@ async fn private_file(
         bytes,
     )
         .into_response())
+}
+
+/// Stream a CSV from disk in chunks.
+fn csv_body(handle: std::fs::File) -> axum::body::Body {
+    use std::io::Read;
+    let chunks = futures_util::stream::unfold(Some(handle), |handle| async move {
+        let mut handle = handle?;
+        let read = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0; 64 * 1024];
+            let n = handle.read(&mut buf)?;
+            buf.truncate(n);
+            Ok::<_, std::io::Error>((handle, buf))
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        match read {
+            Ok((_, buf)) if buf.is_empty() => None,
+            Ok((handle, buf)) => Some((Ok(buf), Some(handle))),
+            Err(err) => Some((Err(err), None)),
+        }
+    });
+    axum::body::Body::from_stream(chunks)
 }

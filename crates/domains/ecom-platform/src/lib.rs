@@ -1,5 +1,6 @@
 //! Database search, transactional email, and outbound webhooks.
 
+pub mod csv;
 pub mod email;
 pub mod retry;
 mod sql;

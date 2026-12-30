@@ -203,6 +203,13 @@ pub async fn location_names(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, Strin
     Ok(out)
 }
 
+pub(crate) async fn store_locations(tx: &Tx) -> Result<Vec<LocationInfo>> {
+    let rows = all(tx, "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id IS NULL AND deleted_at IS NULL ORDER BY id", vec![]).await?;
+    let ids = rows.iter().map(|row| uid(tx, row, "id")).collect::<Result<Vec<_>>>()?;
+    let mut found = locations_of(tx, &ids).await?;
+    Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+}
+
 pub(crate) async fn locations_of(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, LocationInfo>> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(500) {

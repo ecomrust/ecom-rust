@@ -111,6 +111,7 @@ pub async fn recover(db: &Db, runtime: &ecom_kernel::network::WebhookRuntime, te
         sql::commit(tx).await?;
     }
     crate::webhooks::wake_parked(db, runtime, tenant).await?;
+    crate::csv::recover(db, tenant).await?;
     crate::email::recover(db, tenant, sql::unix_now() - GRACE).await
 }
 

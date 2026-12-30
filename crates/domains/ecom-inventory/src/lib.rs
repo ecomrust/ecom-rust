@@ -1156,6 +1156,10 @@ impl InventoryPort for Inventory {
         admin::levels_of(tx, variants).await
     }
 
+    async fn store_locations(&self, tx: &Tx) -> Result<Vec<LocationInfo>, WorkflowError> {
+        admin::store_locations(tx).await
+    }
+
     async fn locations(
         &self,
         tx: &Tx,

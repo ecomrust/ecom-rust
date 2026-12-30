@@ -1,6 +1,7 @@
 //! First-slice catalog workflows: products, variants, options, categories, and media.
 
 mod browse;
+mod csv;
 mod media;
 mod sql;
 
@@ -1908,6 +1909,14 @@ async fn load_category(tx: &Tx, id: Uuid) -> Result<CategoryView, WorkflowError>
 
 #[async_trait::async_trait]
 impl CatalogDomainPort for Catalog {
+    async fn import_product(&self, tx: &mut Tx, ports: &Ports, row: ecom_kernel::ports::dto::ProductImportRow) -> Result<Uuid, WorkflowError> {
+        csv::import(tx, ports, row).await
+    }
+
+    async fn export_products(&self, tx: &Tx, ports: &Ports, search: &str, after: Option<Uuid>) -> Result<ecom_kernel::ports::dto::ExportPage, WorkflowError> {
+        csv::export(tx, ports, search, after).await
+    }
+
     async fn variants(
         &self,
         tx: &Tx,

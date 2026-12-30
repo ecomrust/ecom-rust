@@ -309,6 +309,18 @@ pub async fn destroy_tax_category(tx: &mut Tx, ports: &Ports, category: Uuid) ->
     ports.catalog_domain.clear_tax_category(tx, category).await
 }
 
+pub(crate) async fn tax_category_names(tx: &Tx) -> Result<HashMap<Uuid, String>> {
+    // A writer may name the default category before anyone listed tax categories.
+    if !tx.is_read_only() {
+        default_tax_category(tx).await?;
+    }
+    all(tx, "SELECT id, name FROM tax_categories WHERE store_id = $1 AND deleted_at IS NULL", vec![])
+        .await?
+        .iter()
+        .map(|row| Ok((id(row, "id")?, get(row, "name")?)))
+        .collect()
+}
+
 pub(crate) async fn require_tax_category(tx: &Tx, category: Uuid) -> Result<()> {
     one(
         tx,

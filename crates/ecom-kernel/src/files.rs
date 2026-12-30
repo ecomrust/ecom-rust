@@ -67,6 +67,32 @@ fn io_err(err: std::io::Error) -> WorkflowError {
     WorkflowError::new("internal_error", err.to_string())
 }
 
+/// What a stored CSV file is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsvUse {
+    Import,
+    Export,
+    Template,
+}
+
+impl CsvUse {
+    fn tag(self) -> &'static str {
+        match self {
+            CsvUse::Import => "import",
+            CsvUse::Export => "export",
+            CsvUse::Template => "template",
+        }
+    }
+
+    pub fn of(storage_key: &str) -> Option<Self> {
+        if !is_csv(storage_key) {
+            return None;
+        }
+        let tag = storage_key.rsplit('/').next()?.split('-').next()?;
+        [CsvUse::Import, CsvUse::Export, CsvUse::Template].into_iter().find(|u| u.tag() == tag)
+    }
+}
+
 /// CSV files live under their own key segment, apart from downloadable media.
 fn is_csv(storage_key: &str) -> bool {
     storage_key.split('/').nth(1) == Some("csv")
@@ -361,12 +387,12 @@ impl FilePort for LocalFiles {
         CsvDraft::create(self.path_for(&key), limit)
     }
 
-    async fn put_csv(&self, tx: &mut Tx, mut draft: CsvDraft, filename: &str) -> Result<FileInfo, WorkflowError> {
+    async fn put_csv(&self, tx: &mut Tx, mut draft: CsvDraft, filename: &str, purpose: CsvUse) -> Result<FileInfo, WorkflowError> {
         if draft.size == 0 {
             return Err(WorkflowError::new("invalid_csv", "file is empty"));
         }
         let id = Uuid::now_v7();
-        let storage_key = format!("{}/csv/{id}", tx.store_id());
+        let storage_key = format!("{}/csv/{}-{id}", tx.store_id(), purpose.tag());
         let filename = sanitize_filename(filename);
         let dialect = tx.dialect();
         let sql = match dialect {
@@ -406,6 +432,31 @@ impl FilePort for LocalFiles {
             return Err(WorkflowError::new("not_found", "file was not found"));
         }
         Ok((info, self.path_for(&stored)))
+    }
+
+    async fn csv_template(&self, tx: &Tx, filename: &str) -> Result<Option<FileInfo>, WorkflowError> {
+        let dialect = tx.dialect();
+        let sql = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "SELECT id, filename, content_type, byte_size, storage_key, status FROM files \
+                 WHERE store_id = $1::uuid AND filename = $2 AND storage_key LIKE $3 AND deleted_at IS NULL LIMIT 1"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "SELECT id, filename, content_type, byte_size, storage_key, status FROM files \
+                 WHERE store_id = ? AND filename = ? AND storage_key LIKE ? AND deleted_at IS NULL LIMIT 1"
+            }
+        };
+        let prefix = format!("{}/csv/template-%", tx.store_id());
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [uuid_val(dialect, tx.store_id()), sanitize_filename(filename).into(), prefix.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        row.map(|row| file_from_row(dialect, &row).map(|(info, _, _)| info)).transpose()
     }
 
     async fn claim_csv(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError> {

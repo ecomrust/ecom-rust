@@ -1,0 +1,374 @@
+use axum::body::{Body, Bytes};
+use ecom_api::{AppState, build_router};
+use ecom_db::Dialect;
+use ecom_identity::{AuthKeys, SetupInput, consume_setup, issue_setup_token};
+use ecom_kernel::files::CSV_IMPORT_MAX_BYTES;
+use ecom_kernel::{Db, TenantContext, Tx};
+use ecom_test_support::TestDb;
+use http_body_util::BodyExt;
+use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PRODUCTS: &str = "slug,sku,name,price,status,description,inventory_count,stock_location,tax_category,category1,option1_name,option1_value";
+const CUSTOMERS: &str = "email,first_name,last_name,phone,address1,address2,city,state_code,postal_code,country_code";
+
+struct Shop {
+    _db: TestDb,
+    state: AppState,
+    ctx: TenantContext,
+    staff: String,
+    files: std::path::PathBuf,
+    app: axum::Router,
+}
+
+impl Drop for Shop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.files);
+    }
+}
+
+fn stmt(tx: &Tx, sql: &str) -> Statement {
+    let store = tx.store_id();
+    match tx.dialect() {
+        Dialect::Postgres => Statement::from_sql_and_values(DatabaseBackend::Postgres, sql.replace("$1", "$1::uuid"), [sea_orm::Value::from(store.to_string())]),
+        Dialect::Sqlite => Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            sql.replace("$1", "?1").replace("now()", "datetime('now')").replace("::text", ""),
+            [sea_orm::Value::from(store.as_bytes().to_vec())],
+        ),
+    }
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+fn head(name: &str) -> Vec<u8> {
+    format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/csv\r\n\r\n").into_bytes()
+}
+
+const TAIL: &[u8] = b"\r\n--b--\r\n";
+
+/// A multipart body holding a CSV of exactly `size` bytes, streamed in chunks.
+fn sized(size: u64) -> Body {
+    let header = b"email\n".to_vec();
+    let chunk = Bytes::from(b"a@example.com\n".repeat(4096));
+    let left = size - header.len() as u64;
+    let body = futures_util::stream::unfold((0u8, left), move |(step, left)| {
+        let (header, chunk) = (header.clone(), chunk.clone());
+        async move {
+            let (bytes, next) = match step {
+                0 => (Bytes::from(head("big.csv")), (1, left)),
+                1 => (Bytes::from(header), (2, left)),
+                2 if left > 0 => {
+                    let n = left.min(chunk.len() as u64) as usize;
+                    (chunk.slice(..n), (2, left - n as u64))
+                }
+                2 => (Bytes::from_static(TAIL), (3, 0)),
+                _ => return None,
+            };
+            Some((Ok::<_, std::io::Error>(bytes), next))
+        }
+    });
+    Body::from_stream(body)
+}
+
+impl Shop {
+    async fn new(country: &str) -> Self {
+        let test = TestDb::new().await;
+        let db = Db::new(test.db().clone());
+        let keys = AuthKeys::generate().unwrap();
+        let setup = consume_setup(
+            &db,
+            &keys,
+            SetupInput {
+                setup_token: issue_setup_token(&db, &keys).await.unwrap(),
+                email: "owner@example.com".into(),
+                password: "correct-horse".into(),
+                first_name: "Csv".into(),
+                last_name: "Owner".into(),
+                store_name: "Csv Shop".into(),
+                country_code: country.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let files = std::env::temp_dir().join(format!("ecom-csv-{}", setup.store_id));
+        let state = AppState::commerce(db, keys, files.clone());
+        Self {
+            _db: test,
+            app: build_router(state.clone()),
+            state,
+            ctx: TenantContext::new(setup.store_id, "test"),
+            staff: setup.access_token,
+            files,
+        }
+    }
+
+    fn request(&self, method: &str, path: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/admin{path}"))
+            .header("authorization", format!("Bearer {}", self.staff))
+            .header("x-ecom-store-id", self.ctx.store_id().to_string())
+    }
+
+    async fn send(&self, req: axum::http::Request<Body>) -> (u16, Value) {
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let bytes = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
+        self.send(self.request(method, path).header("content-type", "application/json").body(Body::from(bytes)).unwrap()).await
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, out) = self.call(method, path, body).await;
+        assert!(status < 300, "{method} {path}: {status} {out}");
+        out
+    }
+
+    async fn post_body(&self, path: &str, body: Body) -> (u16, Value) {
+        self.send(self.request("POST", path).header("content-type", "multipart/form-data; boundary=b").body(body).unwrap()).await
+    }
+
+    async fn upload(&self, csv: &str) -> String {
+        let body = [head("data.csv"), csv.as_bytes().to_vec(), TAIL.to_vec()].concat();
+        let (status, out) = self.post_body("/imports/upload", Body::from(body)).await;
+        assert_eq!(status, 201, "{out}");
+        id(&out)
+    }
+
+    async fn import(&self, kind: &str, csv: &str) -> Value {
+        let file = self.upload(csv).await;
+        let import = self.ok("POST", "/imports", json!({"kind": kind, "file_id": file})).await;
+        assert_eq!(import["status"], "mapping");
+        import
+    }
+
+    async fn run(&self, import: &Value) -> Value {
+        let path = format!("/imports/{}", id(import));
+        self.ok("POST", &format!("{path}/complete_mapping"), json!({"mappings": import["mappings"]})).await;
+        self.jobs().await;
+        self.ok("GET", &path, Value::Null).await
+    }
+
+    async fn jobs(&self) {
+        ecom_app::job_handlers(&self.state.kernel, &ecom_app::JobsConfig::default()).run_once().await.unwrap();
+    }
+
+    async fn rows(&self, sql: &str) -> Vec<QueryResult> {
+        let tx = self.state.db.begin_read(&self.ctx).await.unwrap();
+        let rows = tx.conn().query_all_raw(stmt(&tx, sql)).await.unwrap();
+        tx.commit().await.unwrap();
+        rows
+    }
+
+    async fn exec(&self, sql: &str) {
+        let tx = self.state.db.begin(&self.ctx).await.unwrap();
+        tx.conn().execute_raw(stmt(&tx, sql)).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn count(&self, table: &str, filter: &str) -> usize {
+        self.rows(&format!("SELECT id FROM {table} WHERE store_id = $1 AND {filter}")).await.len()
+    }
+
+    fn stored(&self) -> Vec<std::path::PathBuf> {
+        let dir = self.files.join(self.ctx.store_id().to_string()).join("csv");
+        std::fs::read_dir(dir).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn csv_upload_100mb() {
+    let shop = Shop::new("US").await;
+    let (status, out) = shop.post_body("/imports/upload", sized(CSV_IMPORT_MAX_BYTES)).await;
+    assert_eq!(status, 201, "{out}");
+    assert_eq!(out["byte_size"], CSV_IMPORT_MAX_BYTES);
+    let stored = shop.stored();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(std::fs::metadata(&stored[0]).unwrap().len(), CSV_IMPORT_MAX_BYTES);
+    let import = shop.ok("POST", "/imports", json!({"kind": "customers", "file_id": out["id"]})).await;
+    assert_eq!(import["sample_row"]["email"], "a@example.com");
+}
+
+#[tokio::test]
+async fn csv_upload_over_limit() {
+    let shop = Shop::new("US").await;
+    let (status, out) = shop.post_body("/imports/upload", sized(CSV_IMPORT_MAX_BYTES + 1)).await;
+    assert_eq!(status, 413, "{out}");
+    assert!(shop.stored().is_empty());
+    assert_eq!(shop.count("files", "id IS NOT NULL").await, 0);
+    let (status, _) = shop.post_body("/files", sized(6 * 1024 * 1024 + 1)).await;
+    assert_eq!(status, 413);
+}
+
+#[tokio::test]
+async fn quoted_csv_rows() {
+    let shop = Shop::new("US").await;
+    let csv = format!("\u{feff}{PRODUCTS}\r\ntee,TEE-1,\"Tee, classic\",12.50,active,\"Line one\nLine \"\"two\"\"\",7,,Default,Shirts,Size,M\r\ntee,TEE-2,\"Tee, classic\",13.00,,,3,,,,Size,L\r\n");
+    let import = shop.import("products", &csv).await;
+    assert_eq!(import["csv_headers"][0], "slug");
+    assert_eq!(import["sample_row"]["name"], "Tee, classic");
+    let done = shop.run(&import).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!((done["rows_count"].as_i64(), done["completed_rows_count"].as_i64()), (Some(2), Some(2)), "{done}");
+
+    let products = shop.ok("GET", "/products", Value::Null).await;
+    let product = &products["data"][0];
+    assert_eq!(product["name"], "Tee, classic");
+    assert_eq!(product["description"], "Line one\nLine \"two\"");
+    assert_eq!(product["status"], "active");
+    assert!(product["tax_category_id"].is_string());
+    assert_eq!(product["category_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(product["variants"].as_array().unwrap().len(), 2);
+    assert_eq!(product["variants"][0]["stock"], 7);
+    assert_eq!(product["variants"][0]["price"]["amount"], "12.50");
+    assert_eq!(product["variants"][1]["option_value_ids"].as_array().unwrap().len(), 1);
+
+    let again = shop.import("products", "slug,sku,name,price\ntee,tee-1,Renamed,15\n").await;
+    assert_eq!(shop.run(&again).await["completed_rows_count"], 1);
+    let product = shop.ok("GET", &format!("/products/{}", id(product)), Value::Null).await;
+    assert_eq!(product["name"], "Renamed");
+    assert_eq!(product["description"], "Line one\nLine \"two\"");
+    assert_eq!(product["variants"][0]["price"]["amount"], "15.00");
+    assert_eq!(product["variants"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn customers_import_and_failed_rows_retry() {
+    let shop = Shop::new("US").await;
+    let csv = format!("{CUSTOMERS}\nAnn@Example.com,Ann,Lee,+15550100,1 Main St,,Austin,TX,78701,us\nnot-an-email,Bad,,,,,,,,\nbob@example.com,Bob,,,,,,,,\n");
+    let import = shop.import("customers", &csv).await;
+    let done = shop.run(&import).await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!((done["completed_rows_count"].as_i64(), done["failed_rows_count"].as_i64()), (Some(2), Some(1)));
+    let path = format!("/imports/{}", id(&import));
+    let failed = shop.ok("GET", &format!("{path}/rows?filter[status][eq]=failed"), Value::Null).await;
+    assert_eq!(failed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["data"][0]["row_number"], 2);
+    assert_eq!(failed["data"][0]["errors"]["field"], "email");
+
+    let customers = shop.ok("GET", "/customers?filter[search][contains]=ann", Value::Null).await;
+    let ann = &customers["data"][0];
+    assert_eq!(ann["email"], "ann@example.com");
+    assert!(ann["default_shipping_address_id"].is_string());
+
+    let updates = shop.count("outbox_events", "name = 'customer.updated'").await;
+    shop.exec("UPDATE import_rows SET data = '{\"email\":\"cy@example.com\"}' WHERE store_id = $1 AND status = 'failed'").await;
+    let retry = format!("{path}/retry_failed_rows");
+    let ((a, _), (b, _)) = tokio::join!(shop.call("POST", &retry, Value::Null), shop.call("POST", &retry, Value::Null));
+    let mut codes = [a, b];
+    codes.sort();
+    assert_eq!(codes, [200, 422]);
+    shop.jobs().await;
+    let done = shop.ok("GET", &path, Value::Null).await;
+    assert_eq!((done["completed_rows_count"].as_i64(), done["failed_rows_count"].as_i64()), (Some(3), Some(0)), "{done}");
+    assert_eq!(shop.count("customers", "id IS NOT NULL").await, 3);
+    assert_eq!(shop.count("outbox_events", "name = 'customer.updated'").await, updates);
+    let (status, out) = shop.call("POST", &retry, Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (409, &json!("no_failed_rows")));
+}
+
+#[tokio::test]
+async fn import_start_replay() {
+    let shop = Shop::new("JP").await;
+    let import = shop.import("products", "slug,sku,name,price,inventory_count\nmug,MUG,Mug,1200,4\ncup,CUP,Cup,800,2\n").await;
+    let path = format!("/imports/{}/complete_mapping", id(&import));
+    let keyed = || {
+        shop.send(shop.request("POST", &path).header("idempotency-key", "start-once").header("content-type", "application/json").body(Body::from("{}")).unwrap())
+    };
+    let (status, first) = keyed().await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["status"], "completed_mapping");
+    assert_eq!(keyed().await, (200, first));
+    let (status, out) = shop.call("POST", &path, json!({})).await;
+    assert_eq!((status, &out["error"]["code"]), (409, &json!("import_not_mapping")));
+    assert_eq!(shop.count("outbox_events", "name = 'imports.process'").await, 1);
+
+    let import_id: Uuid = id(&import).parse().unwrap();
+    let ports = &shop.state.kernel.ports;
+    let job = || ecom_platform::csv::process(&shop.state.db, ports, &shop.ctx, import_id, 1);
+    let (a, b) = tokio::join!(job(), job());
+    a.unwrap();
+    b.unwrap();
+    shop.jobs().await;
+    job().await.unwrap();
+    let done = shop.ok("GET", &format!("/imports/{import_id}"), Value::Null).await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["completed_rows_count"], 2);
+    assert_eq!(shop.count("products", "id IS NOT NULL").await, 2);
+    assert_eq!(shop.count("outbox_events", "name = 'product.created'").await, 2);
+    assert_eq!(shop.count("outbox_events", "name = 'product.updated'").await, 0);
+    let products = shop.ok("GET", "/products?filter[search][contains]=Mug", Value::Null).await;
+    assert_eq!(products["data"][0]["price"]["amount"], "1200");
+}
+
+#[tokio::test]
+async fn mapping_rules_and_broken_files() {
+    let shop = Shop::new("US").await;
+    let import = shop.import("customers", "Mail,Given Name\nann@example.com,Ann\n").await;
+    let path = format!("/imports/{}", id(&import));
+    let start = format!("{path}/complete_mapping");
+    let (status, out) = shop.call("POST", &start, json!({})).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("missing_required_fields")));
+    assert_eq!(out["error"]["details"]["fields"], json!(["email"]));
+    let twice = json!({"mappings": [{"schema_field": "email", "file_column": "Mail"}, {"schema_field": "first_name", "file_column": "Mail"}]});
+    assert_eq!(shop.call("POST", &start, twice).await.1["error"]["code"], "duplicate_column");
+    let mapped = json!({"mappings": [{"schema_field": "email", "file_column": "Mail"}, {"schema_field": "first_name", "file_column": "Given Name"}]});
+    shop.ok("POST", &start, mapped).await;
+    let (status, out) = shop.call("DELETE", &path, Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("import_in_progress")));
+    shop.jobs().await;
+    assert_eq!(shop.count("customers", "first_name = 'Ann'").await, 1);
+    assert_eq!(shop.call("DELETE", &path, Value::Null).await.0, 204);
+    assert!(shop.stored().is_empty());
+    assert_eq!(shop.count("import_rows", "id IS NOT NULL").await, 0);
+
+    let broken = shop.import("customers", "email,phone\na@example.com,1\nb@example.com\n").await;
+    let failed = shop.run(&broken).await;
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["error_message"].is_string());
+    assert_eq!(shop.count("customers", "id IS NOT NULL").await, 1);
+
+    let body = [head("bad.csv"), b"email,email\n".to_vec(), TAIL.to_vec()].concat();
+    let (status, out) = shop.post_body("/imports/upload", Body::from(body)).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("invalid_csv")));
+}
+
+#[tokio::test]
+async fn stalled_jobs_resume_and_uploads_replay() {
+    let shop = Shop::new("US").await;
+    let body = [head("data.csv"), b"email\nann@example.com\n".to_vec(), TAIL.to_vec()].concat();
+    let send = || {
+        shop.send(
+            shop.request("POST", "/imports/upload")
+                .header("idempotency-key", "upload-once")
+                .header("content-type", "multipart/form-data; boundary=b")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+    };
+    let first = send().await;
+    assert_eq!(first.0, 201, "{}", first.1);
+    assert_eq!(send().await, first);
+    assert_eq!(shop.stored().len(), 1);
+
+    let import = shop.ok("POST", "/imports", json!({"kind": "customers", "file_id": first.1["id"]})).await;
+    shop.ok("POST", &format!("/imports/{}/complete_mapping", id(&import)), json!({})).await;
+    let export = shop.ok("POST", "/exports", json!({"kind": "customers"})).await;
+    shop.exec("DELETE FROM outbox_events WHERE store_id = $1 AND name IN ('imports.process', 'exports.generate')").await;
+    for table in ["imports", "exports"] {
+        shop.exec(&format!("UPDATE {table} SET updated_at = '2000-01-01 00:00:00' WHERE store_id = $1")).await;
+    }
+    ecom_platform::csv::recover(&shop.state.db, &shop.ctx).await.unwrap();
+    shop.jobs().await;
+    assert_eq!(shop.ok("GET", &format!("/imports/{}", id(&import)), Value::Null).await["status"], "completed");
+    assert_eq!(shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await["status"], "completed");
+}

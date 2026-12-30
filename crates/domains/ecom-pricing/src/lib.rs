@@ -384,6 +384,10 @@ impl PricingPort for Pricing {
         tax::store_taxes(tx, owner, currency, quotes).await
     }
 
+    async fn tax_category_names(&self, tx: &Tx) -> Result<HashMap<Uuid, String>> {
+        tax::tax_category_names(tx).await
+    }
+
     async fn require_tax_category(&self, tx: &Tx, id: Uuid) -> Result<()> {
         tax::require_tax_category(tx, id).await
     }

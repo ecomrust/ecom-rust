@@ -285,6 +285,33 @@ pub mod dto {
         pub product_ids: Vec<Uuid>,
     }
 
+    /// One CSV row keyed by schema field. Blank cells are absent.
+    #[derive(Clone, Debug, Default)]
+    pub struct CsvRow {
+        pub fields: std::collections::BTreeMap<String, String>,
+    }
+
+    impl CsvRow {
+        /// The trimmed value of `field`, or `None` when blank.
+        pub fn get(&self, field: &str) -> Option<&str> {
+            self.fields.get(field).map(|v| v.trim()).filter(|v| !v.is_empty())
+        }
+
+        pub fn require(&self, field: &'static str) -> Result<&str, WorkflowError> {
+            self.get(field).ok_or_else(|| WorkflowError::invalid(field, "is required"))
+        }
+    }
+
+    pub type ProductImportRow = CsvRow;
+    pub type CustomerImportRow = CsvRow;
+
+    /// A page of export rows and the cursor of the next page.
+    #[derive(Clone, Debug, Default)]
+    pub struct ExportPage {
+        pub rows: Vec<CsvRow>,
+        pub next: Option<Uuid>,
+    }
+
     #[derive(Clone, Debug)]
     pub struct FileMeta {
         pub filename: String,
@@ -668,6 +695,16 @@ pub trait CatalogDomainPort: Send + Sync {
         let _ = (tx, category);
         Ok(())
     }
+    /// Create or update the product and variant one CSV row names, on the caller's transaction.
+    async fn import_product(&self, tx: &mut Tx, ports: &Ports, row: ProductImportRow) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, ports, row);
+        Err(missing("CatalogDomainPort"))
+    }
+    /// One export row per variant of the products matching `search`.
+    async fn export_products(&self, tx: &Tx, ports: &Ports, search: &str, after: Option<Uuid>) -> Result<ExportPage, WorkflowError> {
+        let _ = (tx, ports, search, after);
+        Err(missing("CatalogDomainPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -716,6 +753,10 @@ pub trait InventoryPort: Send + Sync {
         _tx: &Tx,
         _variants: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<dto::LevelInfo>>, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
+    /// The store's own live stock locations.
+    async fn store_locations(&self, _tx: &Tx) -> Result<Vec<dto::LocationInfo>, WorkflowError> {
         Err(missing("InventoryPort"))
     }
     /// Live stock locations by id.
@@ -785,6 +826,11 @@ pub trait PricingPort: Send + Sync {
     /// Replace the owner's sale tax lines. The caller has locked the purchase.
     async fn store_taxes(&self, tx: &mut Tx, owner: PurchaseRef, currency: &str, quotes: &[TaxQuote]) -> Result<(), WorkflowError> {
         let _ = (tx, owner, currency, quotes);
+        Err(missing("PricingPort"))
+    }
+    /// Names of the live tax categories by id.
+    async fn tax_category_names(&self, tx: &Tx) -> Result<HashMap<Uuid, String>, WorkflowError> {
+        let _ = tx;
         Err(missing("PricingPort"))
     }
     /// Refuse an id that names no live tax category and hold the category until commit.
@@ -1262,6 +1308,16 @@ pub trait CustomerPort: Send + Sync {
         let _ = (tx, orders, order);
         Ok(())
     }
+    /// Create or update the customer one CSV row names, on the caller's transaction.
+    async fn import_customer(&self, tx: &mut Tx, row: CustomerImportRow) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, row);
+        Err(missing("CustomerPort"))
+    }
+    /// One export row per customer matching `search`.
+    async fn export_customers(&self, tx: &Tx, search: &str, after: Option<Uuid>) -> Result<ExportPage, WorkflowError> {
+        let _ = (tx, search, after);
+        Err(missing("CustomerPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1316,13 +1372,18 @@ pub trait FilePort: Send + Sync {
         Err(missing("FilePort"))
     }
     /// Store a finished CSV apart from media files.
-    async fn put_csv(&self, tx: &mut Tx, draft: crate::files::CsvDraft, filename: &str) -> Result<FileInfo, WorkflowError> {
-        let _ = (tx, draft, filename);
+    async fn put_csv(&self, tx: &mut Tx, draft: crate::files::CsvDraft, filename: &str, purpose: crate::files::CsvUse) -> Result<FileInfo, WorkflowError> {
+        let _ = (tx, draft, filename, purpose);
         Err(missing("FilePort"))
     }
     /// A live CSV file and where its bytes are on disk.
     async fn csv_file(&self, tx: &Tx, id: Uuid) -> Result<(FileInfo, std::path::PathBuf), WorkflowError> {
         let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
+    /// A CSV template stored earlier under `filename`.
+    async fn csv_template(&self, tx: &Tx, filename: &str) -> Result<Option<FileInfo>, WorkflowError> {
+        let _ = (tx, filename);
         Err(missing("FilePort"))
     }
     /// Mark a live CSV file attached.
