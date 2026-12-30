@@ -542,3 +542,36 @@ async fn short_rows_fail_alone_and_later_rows_import() {
     assert_eq!(failed["data"][0]["row_number"], 1);
     assert_eq!(shop.count("customers", "email = 'ann@example.com'").await, 1);
 }
+
+#[tokio::test]
+async fn unclosed_quotes_are_refused_and_closed_quotes_import() {
+    let shop = Shop::new("US").await;
+    let body = [head("open.csv"), b"email,first_name\n\"unclosed,Ann\nok@example.com,Ok\n".to_vec(), TAIL.to_vec()].concat();
+    let (status, out) = shop.post_body("/imports/upload", Body::from(body)).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("invalid_csv")), "{out}");
+    assert!(shop.stored().is_empty());
+    let import = shop.import("customers", "email,first_name\n\"ann@example.com\",\"Ann, \"\"Q\"\" Lee\"\nbob@example.com,Bob\n").await;
+    let done = shop.run(&import).await;
+    assert_eq!(done["completed_rows_count"], 2, "{done}");
+    // A file changed after upload is refused again while its rows load.
+    let late = shop.import("customers", "email\ncy@example.com\n").await;
+    shop.ok("POST", &format!("/imports/{}/complete_mapping", id(&late)), json!({})).await;
+    let key: String = shop.rows("SELECT storage_key FROM files WHERE store_id = $1 AND storage_key LIKE '%csv/import-%' ORDER BY id DESC LIMIT 1").await[0]
+        .try_get("", "storage_key")
+        .unwrap();
+    std::fs::write(shop.files.join(key), "email\n\"open\n").unwrap();
+    shop.jobs().await;
+    let failed = shop.ok("GET", &format!("/imports/{}", id(&late)), Value::Null).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+}
+
+#[tokio::test]
+async fn short_row_marker_stays_internal() {
+    let shop = Shop::new("US").await;
+    let import = shop.import("customers", "email,first_name\nbad@example.com\n").await;
+    assert_eq!(import["sample_row"], json!({"email": "bad@example.com"}));
+    let done = shop.run(&import).await;
+    assert_eq!(done["failed_rows_count"], 1, "{done}");
+    let rows = shop.ok("GET", &format!("/imports/{}/rows", id(&import)), Value::Null).await;
+    assert_eq!(rows["data"][0]["data"], json!({"email": "bad@example.com"}));
+}

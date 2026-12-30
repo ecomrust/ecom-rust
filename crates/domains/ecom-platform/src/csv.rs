@@ -181,6 +181,9 @@ impl Parser {
     }
 
     fn build(path: &Path, flexible: bool) -> Res<Self> {
+        if unclosed_quote(path)? {
+            return Err(invalid("a quoted field is not closed"));
+        }
         let file = std::fs::File::open(path).map_err(|_| missing("file"))?;
         let source = Bounded { inner: BufReader::new(file), read: 0, limit: MAX_HEADER + 64 * 1024 };
         let mut reader = ::csv::ReaderBuilder::new().flexible(flexible).buffer_capacity(8 * 1024).from_reader(source);
@@ -231,6 +234,38 @@ impl Parser {
     }
 }
 
+/// Whether the file ends while a quoted field is still open, which would swallow later rows.
+fn unclosed_quote(path: &Path) -> Res<bool> {
+    let mut file = BufReader::new(std::fs::File::open(path).map_err(|_| missing("file"))?);
+    let (mut quoted, mut field_start, mut after_quote) = (false, true, false);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(internal)?;
+        if n == 0 {
+            return Ok(quoted);
+        }
+        for &b in &buf[..n] {
+            if quoted {
+                if after_quote && b != b'"' {
+                    quoted = false;
+                    after_quote = false;
+                } else {
+                    after_quote = b == b'"' && !after_quote;
+                    continue;
+                }
+            }
+            match b {
+                b'"' if field_start => {
+                    quoted = true;
+                    field_start = false;
+                }
+                b',' | b'\n' | b'\r' => field_start = true,
+                _ => field_start = false,
+            }
+        }
+    }
+}
+
 /// Rows an import processes at most.
 pub const MAX_IMPORT_ROWS: i32 = MAX_ROWS;
 
@@ -264,7 +299,8 @@ pub async fn preview(db: &Db, ports: &Ports, tenant: &TenantContext, file_id: Uu
         return Err(upload_missing());
     }
     let mut parser = Parser::open(&path)?;
-    let sample = parser.next()?.unwrap_or_default();
+    let mut sample = parser.next()?.unwrap_or_default();
+    sample.remove(SHORT_ROW);
     Ok(Preview { file_id, headers: parser.headers, sample })
 }
 
@@ -576,7 +612,13 @@ pub async fn list_rows(tx: &Tx, perms: &PermissionSet, id: Uuid, status: Option<
                 id: sql::id(tx, r, "id")?,
                 row_number: get(r, "row_number")?,
                 status: get(r, "status")?,
-                data: sql::json(r, "data")?,
+                data: {
+                    let mut data = sql::json(r, "data")?;
+                    if let Some(map) = data.as_object_mut() {
+                        map.remove(SHORT_ROW);
+                    }
+                    data
+                },
                 item_type: get(r, "item_type")?,
                 item_id: sql::opt_id(tx, r, "item_id")?,
                 errors: get::<Option<String>>(r, "errors")?.map(|e| serde_json::from_str(&e).map_err(internal)).transpose()?,
