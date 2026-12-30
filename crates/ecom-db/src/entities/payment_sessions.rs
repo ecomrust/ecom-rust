@@ -28,6 +28,7 @@ pub struct Model {
     pub deleted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub stored_value_owner_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

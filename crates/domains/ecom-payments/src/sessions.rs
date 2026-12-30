@@ -301,6 +301,27 @@ pub(crate) async fn close_unused(tx: &mut Tx, order: Uuid) -> Res<()> {
     Ok(())
 }
 
+/// Close the cart's open sessions. The caller holds the cart lock.
+pub(crate) async fn close_cart(tx: &mut Tx, cart: Uuid) -> Res<()> {
+    let rows = sql::all(
+        tx,
+        &format!("{} AND s.cart_id = $2 AND s.status IN ('pending', 'processing') ORDER BY s.id", session_sql(tx)),
+        args![cart],
+    )
+    .await?;
+    for row in &rows {
+        let s = session_of(tx, row)?;
+        close(tx, &s, "canceled").await?;
+    }
+    Ok(())
+}
+
+/// Record the customer who opened a session that spends their stored value.
+pub async fn authorize_stored_value(tx: &Tx, opened: &Opened, owner: Uuid) -> Res<()> {
+    sql::exec(tx, "UPDATE payment_sessions SET stored_value_owner_id = $3 WHERE store_id = $1 AND id = $2", args![opened.id, owner]).await?;
+    Ok(())
+}
+
 /// Reuse the cart's matching open session or replace its open sessions with a new one.
 /// `provider` is what `Payments::provider` found for `method` before this transaction.
 pub async fn open(
@@ -666,7 +687,7 @@ pub(crate) async fn release(tx: &mut Tx, cart: Uuid) -> Res<bool> {
 }
 
 /// Completion refusals after which a session payment was returned.
-pub(crate) const REFUSED: [&str; 4] = ["promotion_limit_reached", "coupon_code_unavailable", "validation_error", "insufficient_store_credit"];
+pub(crate) const REFUSED: [&str; 5] = ["promotion_limit_reached", "coupon_code_unavailable", "validation_error", "insufficient_store_credit", "authentication_required"];
 
 /// Settlement waits for the cart's owed totals.
 pub(crate) const TOTALS_OWED: &str = "totals_owed";

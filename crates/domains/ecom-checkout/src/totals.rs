@@ -730,8 +730,9 @@ pub async fn apply_code(tx: &mut Tx, ports: &Ports, cart_id: Uuid, code: &str) -
 
 /// Attach a coupon code or gift card for `shopper`, the signed-in customer if any.
 pub async fn apply_code_as(tx: &mut Tx, ports: &Ports, cart_id: Uuid, code: &str, shopper: Option<Uuid>) -> Result<CartBody> {
+    let holder = crate::stored_value::lock_with_holder(tx, ports, cart_id, code).await?;
     crate::guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart_id).await?;
-    if crate::stored_value::apply_gift_card(tx, ports, cart_id, code, shopper).await? {
+    if crate::stored_value::apply_gift_card(tx, ports, cart_id, code, shopper, holder).await? {
         return load_body(tx, ports, cart_id, false).await;
     }
     let owner = PurchaseRef::Cart(cart_id);

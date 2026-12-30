@@ -114,7 +114,7 @@ pub async fn gift_cards_cancel(State(state): State<AppState>, Path(id): Path<Uui
 #[utoipa::path(delete, path = "/api/v1/admin/gift_cards/{id}", responses((status = 204, description = "Gift card deleted")), tag = "admin")]
 pub async fn gift_cards_destroy(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Result<StatusCode, ApiError> {
     let mut tx = write(&state, req).await?;
-    ecom_pricing::destroy_gift_card(&mut tx, id).await.map_err(fail)?;
+    ecom_pricing::destroy_gift_card(&mut tx, &state.kernel.ports, id).await.map_err(fail)?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

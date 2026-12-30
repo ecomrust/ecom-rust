@@ -3993,6 +3993,108 @@ mod stripe {
         assert_eq!((&placed["order"]["gift_card_total"], &placed["order"]["payment_status"]), (&json!("8.00"), &json!("paid")));
     }
 
+    impl Stripe {
+        async fn open_as(&self, m: &stored_value::Member, cart: &str, token: &str) -> (u16, Value) {
+            let body = json!({"payment_method_id": self.method, "return_url": RETURN});
+            m.send(&self.shop, "POST", &format!("/carts/{cart}/payment_sessions"), token, Some(body)).await
+        }
+
+        async fn open_guest(&self, cart: &str, token: &str) -> (u16, Value) {
+            let body = json!({"payment_method_id": self.method, "return_url": RETURN});
+            as_store(&self.shop, "POST", &format!("/carts/{cart}/payment_sessions"), token, Some(body)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn stripe_sessions_need_the_store_credit_owner() {
+        let s = stripe_shop("US").await;
+        let variant = live_variant(&s.shop, "Owner Tote", 5).await;
+        let m = stored_value::member(&s.shop).await;
+        m.credit(&s.shop, "17").await;
+        let (cart, token) = m.cart(&s.shop, variant).await;
+        let before = s.open(&cart, &token).await;
+        m.spend(&s.shop, &cart, &token).await;
+        let path = format!("/carts/{cart}/payment_sessions/{}", before["id"].as_str().unwrap());
+        assert_eq!(as_store(&s.shop, "GET", &path, &token, None).await.1["status"], "canceled");
+
+        let (status, out) = s.open_guest(&cart, &token).await;
+        assert_eq!((status, &out["error"]["code"]), (401, &json!("authentication_required")), "{out}");
+        assert_eq!(count(&s.shop, "payment_sessions", "status = 'pending'").await, 0);
+
+        // A session the owner did not open cannot spend the credit through the webhook.
+        let (status, session) = s.open_as(&m, &cart, &token).await;
+        assert_eq!((status, &session["amount"]), (201, &json!("1.00")), "{session}");
+        update_payments(
+            &s.shop,
+            "UPDATE payment_sessions SET stored_value_owner_id = NULL WHERE store_id = $1::uuid",
+            "UPDATE payment_sessions SET stored_value_owner_id = NULL WHERE store_id = ?",
+        )
+        .await;
+        s.press(&session, "pay").await;
+        assert_eq!(count(&s.shop, "payments", "payment_session_id IS NOT NULL AND unapplied_at IS NOT NULL").await, 1);
+        assert_eq!(count(&s.shop, "orders", "id IS NOT NULL").await, 0);
+        assert_eq!(stored_value::credits(&s.shop).await[0]["amount_remaining"], "17.00");
+
+        let (status, session) = s.open_as(&m, &cart, &token).await;
+        assert_eq!(status, 201, "{session}");
+        s.press(&session, "pay").await;
+        assert_eq!(count(&s.shop, "orders", "status = 'placed'").await, 1);
+        assert_eq!(stored_value::credits(&s.shop).await[0]["amount_remaining"], "0.00");
+    }
+
+    #[tokio::test]
+    async fn stripe_sessions_return_money_when_store_credit_runs_out() {
+        let s = stripe_shop("US").await;
+        s.mock.set_webhook_url(None);
+        let variant = live_variant(&s.shop, "Short Tote", 5).await;
+        let m = stored_value::member(&s.shop).await;
+        m.credit(&s.shop, "18").await;
+        let (a, ta) = m.cart(&s.shop, variant).await;
+        let (b, tb) = m.cart(&s.shop, variant).await;
+        assert_eq!(add_item(&s.shop, &b, &tb, variant, 1).await.0, 200);
+        m.spend(&s.shop, &a, &ta).await;
+        m.spend(&s.shop, &b, &tb).await;
+        let (status, session) = s.open_as(&m, &b, &tb).await;
+        assert_eq!((status, &session["amount"]), (201, &json!("18.00")), "{session}");
+        s.press(&session, "pay").await;
+        assert_eq!(s.confirm(&b, &tb, &session).await["status"], "completed");
+        let (status, placed) = m.complete(&s.shop, &a, &ta).await;
+        assert_eq!(status, 200, "{placed}");
+
+        let (status, out) = m.send(&s.shop, "POST", &format!("/carts/{b}/complete"), &tb, Some(json!({}))).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("insufficient_store_credit")), "{out}");
+        assert_eq!(count(&s.shop, "payments", "payment_session_id IS NOT NULL AND unapplied_at IS NOT NULL").await, 1);
+        jobs_of(&s.shop).run_once().await.unwrap();
+        assert_eq!(s.mock.refunds()[0]["amount"], 1800);
+        let refitted = cart_of(&s.shop, &b, &tb).await;
+        assert_eq!((&refitted["store_credit_total"], &refitted["amount_due"]), (&json!("0.00"), &json!("36.00")));
+        let (status, again) = s.open_as(&m, &b, &tb).await;
+        assert_eq!((status, &again["amount"]), (201, &json!("36.00")), "{again}");
+
+        // Opening a session reports credit lost since the shopper saw the cart.
+        m.credit(&s.shop, "18").await;
+        let (c, tc) = m.cart(&s.shop, variant).await;
+        m.spend(&s.shop, &b, &tb).await;
+        m.spend(&s.shop, &c, &tc).await;
+        assert_eq!(m.complete(&s.shop, &c, &tc).await.0, 200);
+        let (status, out) = s.open_as(&m, &b, &tb).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("insufficient_store_credit")), "{out}");
+
+        // The webhook returns the money of a session whose credit ran out.
+        m.credit(&s.shop, "18").await;
+        let (d, td) = m.cart(&s.shop, variant).await;
+        m.spend(&s.shop, &b, &tb).await;
+        m.spend(&s.shop, &d, &td).await;
+        let (status, session) = s.open_as(&m, &b, &tb).await;
+        assert_eq!(status, 201, "{session}");
+        assert_eq!(m.complete(&s.shop, &d, &td).await.0, 200);
+        s.press(&session, "pay").await;
+        let (header, body) = s.mock.signed(s.mock.events().last().unwrap());
+        assert_eq!(s.deliver(&header, body).await.0, 200);
+        assert_eq!(count(&s.shop, "payments", "payment_session_id IS NOT NULL AND unapplied_at IS NOT NULL").await, 2);
+        assert_eq!(count(&s.shop, "orders", "status = 'draft'").await, 0);
+    }
+
     #[tokio::test]
     async fn stripe_duplicate_webhook_settles_once() {
         let s = stripe_shop("US").await;
@@ -4170,12 +4272,12 @@ mod stored_value {
         as_store(shop, "POST", &format!("/carts/{cart}/discount_codes"), token, Some(json!({"code": card["code"]}))).await
     }
 
-    struct Member {
+    pub(super) struct Member {
         id: String,
         bearer: String,
     }
 
-    async fn member(shop: &Shop) -> Member {
+    pub(super) async fn member(shop: &Shop) -> Member {
         let bearer = format!("Bearer {}", customer(shop).await);
         let mut headers = store(shop);
         headers.push(("authorization", bearer.clone()));
@@ -4184,31 +4286,45 @@ mod stored_value {
     }
 
     impl Member {
+        pub(super) async fn spend(&self, shop: &Shop, cart: &str, token: &str) -> Value {
+            let (status, out) = self.send(shop, "POST", &format!("/carts/{cart}/store_credits"), token, None).await;
+            assert_eq!(status, 200, "{out}");
+            out
+        }
+
+        async fn pay(&self, shop: &Shop, cart: &str, token: &str) -> (u16, Value) {
+            self.send(shop, "POST", &format!("/carts/{cart}/payments"), token, Some(json!({}))).await
+        }
+
+        pub(super) async fn complete(&self, shop: &Shop, cart: &str, token: &str) -> (u16, Value) {
+            self.send(shop, "POST", &format!("/carts/{cart}/complete"), token, Some(json!({"expected_total": "18.00"}))).await
+        }
+
         fn headers(&self, shop: &Shop, token: &str) -> Vec<(&'static str, String)> {
             let mut headers = guest(shop, token);
             headers.push(("authorization", self.bearer.clone()));
             headers
         }
 
-        async fn send(&self, shop: &Shop, method: &str, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+        pub(super) async fn send(&self, shop: &Shop, method: &str, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
             call(shop.app.clone(), method, &format!("/api/v1/store{path}"), &self.headers(shop, token), body).await
         }
 
-        async fn cart(&self, shop: &Shop, variant: Uuid) -> (String, String) {
+        pub(super) async fn cart(&self, shop: &Shop, variant: Uuid) -> (String, String) {
             let (cart, token) = fill_cart(shop, variant, 1).await;
             let (status, out) = self.send(shop, "POST", &format!("/carts/{cart}/associate"), &token, Some(json!({}))).await;
             assert_eq!(status, 200, "{out}");
             (cart, token)
         }
 
-        async fn credit(&self, shop: &Shop, amount: &str) -> Value {
+        pub(super) async fn credit(&self, shop: &Shop, amount: &str) -> Value {
             let (status, out) = as_admin(shop, "POST", &format!("/customers/{}/store_credits", self.id), Some(json!({"amount": amount}))).await;
             assert_eq!(status, 201, "{out}");
             out
         }
     }
 
-    async fn credits(shop: &Shop) -> Vec<Value> {
+    pub(super) async fn credits(shop: &Shop) -> Vec<Value> {
         as_admin(shop, "GET", "/store_credits", None).await.1["data"].as_array().unwrap().clone()
     }
 
@@ -4232,10 +4348,10 @@ mod stored_value {
                 assert_eq!(out["gift_card_total"], "10.00");
                 won.push(i);
             } else {
-                assert_eq!((status, &out["error"]["code"]), (422, &json!("gift_card_held_by_another_order")), "{out}");
+                assert_eq!((status, &out["error"]["code"]), (409, &json!("concurrent_update")), "{out}");
             }
         }
-        assert_eq!(won.len(), 1);
+        assert!(!won.is_empty());
         assert_eq!(count(&shop, "gift_card_holds", "status = 'held'").await, 1);
         assert_eq!(count(&shop, "payments", "store_credit_id IS NOT NULL AND status = 'checkout'").await, 1);
         assert_eq!(card_now(&shop, &card).await["amount_remaining"], "0.00");
@@ -4257,6 +4373,8 @@ mod stored_value {
         let (x, y) = (spawn(&a, &ta), spawn(&b, &tb));
         let (x, y) = (x.await.unwrap(), y.await.unwrap());
         assert_eq!([x.0, y.0].iter().filter(|s| **s == 200).count(), 1, "{x:?} {y:?}");
+        let lost = if x.0 == 200 { &y } else { &x };
+        assert_eq!((lost.0, &lost.1["error"]["code"]), (422, &json!("insufficient_store_credit")), "{lost:?}");
         assert_eq!(count(&shop, "store_credit_events", "action = 'capture'").await, 1);
         assert_eq!(credits(&shop).await[0]["amount_remaining"], "0.00");
         assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
@@ -4381,7 +4499,7 @@ mod stored_value {
         m.credit(&shop, "6").await;
         let (cart, token) = m.cart(&shop, variant).await;
         m.send(&shop, "POST", &format!("/carts/{cart}/store_credits"), &token, None).await;
-        pay(&shop, &cart, &token, false).await;
+        assert_eq!(m.pay(&shop, &cart, &token).await.0, 201);
 
         provider.decline.store(true, Ordering::SeqCst);
         provider.blocked.store(true, Ordering::SeqCst);
@@ -4418,6 +4536,10 @@ mod stored_value {
         let path = format!("/customers/{}/store_credits/{}", m.id, credit["id"].as_str().unwrap());
         assert_eq!(as_admin(&shop, "DELETE", &path, None).await.0, 204);
         assert_eq!(cart_of(&shop, &cart, &token).await["store_credit_total"], "0.00");
+        let (status, out) = m.pay(&shop, &cart, &token).await;
+        assert_eq!((status, &out["error"]["code"]), (422, &json!("insufficient_store_credit")));
+        let (status, paid) = m.pay(&shop, &cart, &token).await;
+        assert_eq!((status, &paid["amount"]), (201, &json!("18.00")));
 
         let (status, own) = as_admin(&shop, "POST", "/gift_cards", Some(json!({"amount": "5", "customer_id": m.id}))).await;
         assert_eq!(status, 201, "{own}");
@@ -4431,5 +4553,221 @@ mod stored_value {
         assert_eq!(as_admin(&shop, "DELETE", &format!("/customers/{}", m.id), None).await.0, 204);
         assert_eq!(cart_of(&shop, &cart, &token).await["gift_card_total"], "0.00");
         assert_eq!(card_now(&shop, &own).await["amount_remaining"], "5.00");
+    }
+
+    async fn expire(shop: &Shop) {
+        update_payments(
+            shop,
+            "UPDATE gift_cards SET expires_at = now() - interval '1 day' WHERE store_id = $1::uuid",
+            "UPDATE gift_cards SET expires_at = '2000-01-01T00:00:00.000Z' WHERE store_id = ?",
+        )
+        .await;
+    }
+
+    fn refused(out: &(u16, Value), status: u16, code: &str) {
+        assert_eq!((out.0, &out.1["error"]["code"]), (status, &json!(code)), "{}", out.1);
+    }
+
+    #[tokio::test]
+    async fn lost_store_credit_is_refused_once() {
+        let shop = shop("lost@example.com", "Lost Shop").await;
+        let variant = live_variant(&shop, "Lost Tote", 10).await;
+        let m = member(&shop).await;
+        m.credit(&shop, "17").await;
+        let (a, ta) = m.cart(&shop, variant).await;
+        let (b, tb) = m.cart(&shop, variant).await;
+        for (cart, token) in [(&a, &ta), (&b, &tb)] {
+            m.spend(&shop, cart, token).await;
+            assert_eq!(m.pay(&shop, cart, token).await.1["amount"], "1.00");
+        }
+        assert_eq!(m.complete(&shop, &a, &ta).await.0, 200);
+        refused(&m.complete(&shop, &b, &tb).await, 422, "insufficient_store_credit");
+        assert_eq!(count(&shop, "orders", "id IS NOT NULL").await, 1);
+        let refitted = cart_of(&shop, &b, &tb).await;
+        assert_eq!((&refitted["store_credit_total"], &refitted["amount_due"]), (&json!("0.00"), &json!("18.00")));
+        let (status, placed) = m.complete(&shop, &b, &tb).await;
+        assert_eq!(status, 200, "{placed}");
+        assert_eq!(placed["order"]["store_credit_total"], "0.00");
+        let paid = &placed["order"]["payments"];
+        assert_eq!((paid.as_array().unwrap().len(), &paid[0]["amount"]), (1, &json!("18.00")), "{paid}");
+    }
+
+    #[tokio::test]
+    async fn expired_gift_cards_are_refused() {
+        let shop = shop("expired@example.com", "Expired Shop").await;
+        let variant = live_variant(&shop, "Expired Tote", 10).await;
+        let card = gift_card(&shop, "8").await;
+        let (cart, token) = fill_cart(&shop, variant, 1).await;
+        assert_eq!(enter(&shop, &cart, &token, &card).await.0, 200);
+        pay(&shop, &cart, &token, false).await;
+        expire(&shop).await;
+        let (other, ot) = fill_cart(&shop, variant, 1).await;
+        refused(&enter(&shop, &other, &ot, &card).await, 422, "gift_card_expired");
+        assert_eq!(cart_of(&shop, &cart, &token).await["gift_card_total"], "8.00");
+        refused(&complete(&shop, &cart, &token).await, 422, "insufficient_store_credit");
+        let refitted = cart_of(&shop, &cart, &token).await;
+        assert_eq!((&refitted["gift_card_total"], &refitted["amount_due"]), (&json!("0.00"), &json!("18.00")));
+        assert_eq!(card_now(&shop, &card).await["amount_remaining"], "8.00");
+        let (status, placed) = complete(&shop, &cart, &token).await;
+        assert_eq!(status, 200, "{placed}");
+    }
+
+    #[tokio::test]
+    async fn gift_cards_in_another_currency_are_refused() {
+        let shop = shop("currency@example.com", "Currency Shop").await;
+        let variant = live_variant(&shop, "Currency Tote", 10).await;
+        let card = gift_card(&shop, "8").await;
+        update_payments(
+            &shop,
+            "UPDATE gift_cards SET currency = 'EUR' WHERE store_id = $1::uuid",
+            "UPDATE gift_cards SET currency = 'EUR' WHERE store_id = ?",
+        )
+        .await;
+        let (cart, token) = fill_cart(&shop, variant, 1).await;
+        refused(&enter(&shop, &cart, &token, &card).await, 422, "gift_card_mismatched_currency");
+        assert_eq!(count(&shop, "gift_card_holds", "id IS NOT NULL").await, 0);
+    }
+
+    #[tokio::test]
+    async fn gift_card_holds_move_between_open_carts() {
+        let shop = shop("move@example.com", "Move Shop").await;
+        let variant = live_variant(&shop, "Move Tote", 10).await;
+        let card = gift_card(&shop, "10").await;
+        let (a, ta) = fill_cart(&shop, variant, 1).await;
+        let (b, tb) = fill_cart(&shop, variant, 1).await;
+        assert_eq!(enter(&shop, &a, &ta, &card).await.0, 200);
+        pay(&shop, &a, &ta, false).await;
+        let (status, moved) = enter(&shop, &b, &tb, &card).await;
+        assert_eq!((status, &moved["gift_card_total"]), (200, &json!("10.00")), "{moved}");
+        assert_eq!(cart_of(&shop, &a, &ta).await["gift_card_total"], "0.00");
+        refused(&complete(&shop, &a, &ta).await, 422, "insufficient_store_credit");
+        // Moving back takes the locks in the same order.
+        assert_eq!(enter(&shop, &a, &ta, &card).await.0, 200);
+        assert_eq!(count(&shop, "gift_card_holds", "status = 'held'").await, 1);
+        assert_eq!(count(&shop, "payments", "store_credit_id IS NOT NULL AND status = 'checkout'").await, 1);
+
+        // A cart that holds money keeps its gift card.
+        update_payments(
+            &shop,
+            "UPDATE payments SET status = 'pending' WHERE store_id = $1::uuid AND store_credit_id IS NULL AND status = 'checkout'",
+            "UPDATE payments SET status = 'pending' WHERE store_id = ? AND store_credit_id IS NULL AND status = 'checkout'",
+        )
+        .await;
+        refused(&enter(&shop, &b, &tb, &card).await, 422, "gift_card_held_by_another_order");
+        let path = format!("/gift_cards/{}", card["id"].as_str().unwrap());
+        refused(&as_admin(&shop, "DELETE", &path, None).await, 422, "gift_card_held_by_another_order");
+        update_payments(
+            &shop,
+            "UPDATE payments SET status = 'checkout' WHERE store_id = $1::uuid AND status = 'pending'",
+            "UPDATE payments SET status = 'checkout' WHERE store_id = ? AND status = 'pending'",
+        )
+        .await;
+
+        assert_eq!(card_now(&shop, &card).await["can_be_deleted"], true);
+        assert_eq!(as_admin(&shop, "DELETE", &path, None).await.0, 204);
+        assert_eq!(count(&shop, "gift_card_holds", "id IS NOT NULL").await, 0);
+        assert_eq!(cart_of(&shop, &a, &ta).await["gift_card_total"], "0.00");
+        refused(&complete(&shop, &a, &ta).await, 422, "insufficient_store_credit");
+    }
+
+    /// Leave a live draft of `cart` whose payments have not started.
+    async fn leave_draft(shop: &Shop, m: &Member, cart: &str, token: &str) {
+        assert_eq!(m.pay(shop, cart, token).await.0, 201);
+        update_payments(
+            shop,
+            "UPDATE payments SET status = 'processing', operation = 'authorize', operation_id = id, \
+             operation_started_at = now(), operation_sent_at = now(), previous_status = status, attempt = attempt + 1 \
+             WHERE store_id = $1::uuid AND status = 'checkout' AND store_credit_id IS NULL",
+            "UPDATE payments SET status = 'processing', operation = 'authorize', operation_id = id, \
+             operation_started_at = datetime('now'), operation_sent_at = datetime('now'), previous_status = status, \
+             attempt = attempt + 1 WHERE store_id = ? AND status = 'checkout' AND store_credit_id IS NULL",
+        )
+        .await;
+        let ctx = TenantContext::new(shop.store_id, "test");
+        let running = ecom_checkout::complete(
+            &shop.kernel_db,
+            &shop.ports,
+            &ctx,
+            Uuid::parse_str(cart).unwrap(),
+            Some(token),
+            Some(Uuid::parse_str(&m.id).unwrap()),
+            None,
+        );
+        tokio::select! {
+            done = running => panic!("complete returned while the claim was in flight: {done:?}"),
+            () = await_draft(shop, &[]) => {}
+        }
+        update_payments(
+            shop,
+            "UPDATE payments SET status = 'checkout' WHERE store_id = $1::uuid AND status = 'processing'",
+            "UPDATE payments SET status = 'checkout' WHERE store_id = ? AND status = 'processing'",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_the_owner_spends_store_credit() {
+        let shop = shop("owner@example.com", "Owner Shop").await;
+        let variant = live_variant(&shop, "Owner Tote", 10).await;
+        let m = member(&shop).await;
+        m.credit(&shop, "6").await;
+        let (cart, token) = m.cart(&shop, variant).await;
+        m.spend(&shop, &cart, &token).await;
+        refused(&as_store(&shop, "POST", &format!("/carts/{cart}/payments"), &token, Some(json!({}))).await, 401, "authentication_required");
+        assert_eq!(m.pay(&shop, &cart, &token).await.0, 201);
+        let ctx = TenantContext::new(shop.store_id, "system:payments");
+        let id = Uuid::parse_str(&cart).unwrap();
+        let trusted = shop.ports.cart.complete_after_payment(&shop.kernel_db, &shop.ports, &ctx, id).await;
+        assert_eq!(trusted.unwrap_err().code, "authentication_required");
+
+        leave_draft(&shop, &m, &cart, &token).await;
+        refused(&complete(&shop, &cart, &token).await, 401, "authentication_required");
+        assert_eq!(count(&shop, "store_credit_events", "action = 'capture'").await, 0);
+        let (status, placed) = m.complete(&shop, &cart, &token).await;
+        assert_eq!(status, 200, "{placed}");
+        assert_eq!(placed["order"]["store_credit_total"], "6.00");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn abandoned_drafts_return_captured_store_credit() {
+        let (shop, provider) = fake_shop("abandoned@example.com", "Abandoned Shop").await;
+        let variant = live_variant(&shop, "Abandoned Tote", 10).await;
+        let m = member(&shop).await;
+        m.credit(&shop, "6").await;
+        let (cart, token) = m.cart(&shop, variant).await;
+        m.spend(&shop, &cart, &token).await;
+        leave_draft(&shop, &m, &cart, &token).await;
+        let tx = begin(&shop).await;
+        let draft = shop.ports.order.for_cart(&tx, Uuid::parse_str(&cart).unwrap()).await.unwrap().unwrap().order_id;
+        tx.commit().await.unwrap();
+
+        // A crash after the credit was captured and before the provider was asked.
+        provider.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ctx = TenantContext::new(shop.store_id, "test");
+        let running = shop.ports.payment.process(&ctx, draft);
+        tokio::select! {
+            done = running => panic!("payment returned while blocked: {done:?}"),
+            () = eventually(&shop, "payments", "status = 'processing' AND order_id IS NOT NULL", 1) => {}
+        }
+        provider.blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        update_payments(
+            &shop,
+            "UPDATE payments SET status = 'checkout' WHERE store_id = $1::uuid AND status = 'processing'",
+            "UPDATE payments SET status = 'checkout' WHERE store_id = ? AND status = 'processing'",
+        )
+        .await;
+        assert_eq!(credits(&shop).await[0]["amount_remaining"], "0.00");
+        update_payments(
+            &shop,
+            "UPDATE carts SET completing_at = now() - interval '6 minutes' WHERE store_id = $1::uuid AND completing_at IS NOT NULL",
+            "UPDATE carts SET completing_at = datetime('now', '-6 minutes') WHERE store_id = ? AND completing_at IS NOT NULL",
+        )
+        .await;
+        let (status, edited) = add_item(&shop, &cart, &token, variant, 1).await;
+        assert_eq!(status, 200, "{edited}");
+        assert_eq!(count(&shop, "orders", "status = 'draft'").await, 0);
+        assert_eq!(count(&shop, "store_credit_events", "action = 'void'").await, 1);
+        assert_eq!(credits(&shop).await[0]["amount_remaining"], "6.00");
+        assert_eq!(edited["store_credit_total"], "6.00");
     }
 }

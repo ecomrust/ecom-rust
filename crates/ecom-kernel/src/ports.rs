@@ -915,6 +915,11 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, cart, code);
         Ok(false)
     }
+    /// The cart holding the gift card behind `code`, if any.
+    async fn gift_card_holder(&self, tx: &Tx, code: &str) -> Result<Option<Uuid>, WorkflowError> {
+        let _ = (tx, code);
+        Ok(None)
+    }
     /// The gift card held by a cart, its draft, or an order.
     async fn held_gift_card(&self, tx: &Tx, owner: PurchaseRef) -> Result<Option<dto::HeldGiftCard>, WorkflowError> {
         let _ = (tx, owner);
@@ -995,6 +1000,17 @@ pub trait CartPort: Send + Sync {
     ) -> Result<(), WorkflowError> {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
+    }
+    /// Release the gift card held by `cart` so another purchase or staff can use it.
+    /// Fails with `gift_card_held_by_another_order` while the cart is completing or holds a payment.
+    async fn release_gift_card(&self, tx: &mut Tx, cart: Uuid, gift_card: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, cart, gift_card);
+        Err(missing("CartPort"))
+    }
+    /// Record that the cart's applied stored value shrank without the shopper asking.
+    async fn lose_stored_value(&self, tx: &mut Tx, cart: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, cart);
+        Ok(())
     }
     /// Detach a customer's carts, locking them in id order and discarding abandoned drafts.
     /// Fails with `customer_has_orders` while a checkout is live.

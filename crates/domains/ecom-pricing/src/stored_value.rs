@@ -88,6 +88,7 @@ struct Card {
     expires_at: Option<String>,
     redeemed_at: Option<String>,
     holds: i64,
+    spent: i64,
     created_at: String,
     updated_at: String,
 }
@@ -103,6 +104,11 @@ impl Card {
 
     fn unused(&self) -> bool {
         self.used.amount.is_zero() && self.holds == 0
+    }
+
+    /// Deleting a card releases an open hold, so only redeemed use keeps it.
+    fn deletable(&self) -> bool {
+        self.spent == 0 && (self.holds > 0 || self.used.amount.is_zero())
     }
 
     fn body(&self, now: &str) -> GiftCard {
@@ -121,7 +127,7 @@ impl Card {
             expires_at: self.expires_at.clone(),
             expired,
             redeemed_at: self.redeemed_at.clone(),
-            can_be_deleted: self.unused(),
+            can_be_deleted: self.deletable(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             usage: None,
@@ -163,7 +169,9 @@ pub struct GiftCardUsage {
 fn card_columns(tx: &Tx) -> String {
     format!(
         "id, code, status, currency, amount, amount_used, customer_id, {}, {}, {}, {}, \
-         (SELECT COUNT(*) FROM gift_card_holds h WHERE h.store_id = gift_cards.store_id AND h.gift_card_id = gift_cards.id) AS holds",
+         (SELECT COUNT(*) FROM gift_card_holds h WHERE h.store_id = gift_cards.store_id AND h.gift_card_id = gift_cards.id) AS holds, \
+         (SELECT COUNT(*) FROM gift_card_holds h WHERE h.store_id = gift_cards.store_id AND h.gift_card_id = gift_cards.id \
+          AND h.status = 'redeemed') AS spent",
         ts(tx, "expires_at"),
         ts(tx, "redeemed_at"),
         ts(tx, "created_at"),
@@ -183,6 +191,7 @@ fn read_card(tx: &Tx, r: &QueryResult) -> Result<Card> {
         expires_at: get(r, "expires_at")?,
         redeemed_at: get(r, "redeemed_at")?,
         holds: count(r, "holds")?,
+        spent: count(r, "spent")?,
         created_at: get(r, "created_at")?,
         updated_at: get(r, "updated_at")?,
     })
@@ -390,9 +399,51 @@ pub async fn cancel_gift_card(tx: &mut Tx, card_id: Uuid) -> Result<GiftCard> {
     get_gift_card(tx, card_id).await
 }
 
-pub async fn destroy_gift_card(tx: &mut Tx, card_id: Uuid) -> Result<()> {
+/// The cart whose open hold, on the cart or its draft, holds `card_id`.
+async fn holder(tx: &Tx, card_id: Uuid) -> Result<Option<Uuid>> {
+    let row = one(
+        tx,
+        "SELECT COALESCE(h.cart_id, o.cart_id) AS holder FROM gift_card_holds h \
+         LEFT JOIN orders o ON o.store_id = h.store_id AND o.id = h.order_id \
+         WHERE h.store_id = $1 AND h.gift_card_id = $2 AND h.status = 'held'",
+        args![card_id],
+    )
+    .await?;
+    match row {
+        Some(r) => opt_id(&r, "holder"),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn gift_card_holder(tx: &Tx, code: &str) -> Result<Option<Uuid>> {
+    let code = normalize_code(code);
+    if code.is_empty() || code.contains('\0') {
+        return Ok(None);
+    }
+    match one(tx, "SELECT id FROM gift_cards WHERE store_id = $1 AND code = $2", args![code]).await? {
+        Some(row) => holder(tx, id(&row, "id")?).await,
+        None => Ok(None),
+    }
+}
+
+fn moved() -> WorkflowError {
+    err("concurrent_update", "the gift card was applied to another cart meanwhile")
+}
+
+pub async fn destroy_gift_card(tx: &mut Tx, ports: &Ports, card_id: Uuid) -> Result<()> {
     begin_write(tx).await?;
+    let found = card(tx, card_id).await?;
+    if !found.deletable() {
+        return Err(err("cannot_destroy_used_gift_card", "gift card has been used"));
+    }
+    // The holding cart is locked before the card.
+    if let Some(cart) = holder(tx, card_id).await? {
+        ports.cart.release_gift_card(tx, cart, card_id).await?;
+    }
     let c = lock_card(tx, card_id).await?;
+    if holder(tx, card_id).await?.is_some() {
+        return Err(moved());
+    }
     if !c.unused() {
         return Err(err("cannot_destroy_used_gift_card", "gift card has been used"));
     }
@@ -729,7 +780,8 @@ pub(crate) async fn apply_gift_card(tx: &mut Tx, p: &StoredValuePurchase, code: 
         _ => {}
     }
     if one(tx, "SELECT id FROM gift_card_holds WHERE store_id = $1 AND gift_card_id = $2 AND status = 'held'", args![c.id]).await?.is_some() {
-        return Err(err("gift_card_held_by_another_order", "gift card is applied to another order"));
+        // The caller releases another cart's hold before this lock.
+        return Err(moved());
     }
     let left = c.remaining();
     if left.amount <= Decimal::ZERO {

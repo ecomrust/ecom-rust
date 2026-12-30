@@ -469,6 +469,9 @@ impl PricingPort for Pricing {
         stored_value::remove_gift_card(tx, cart, code).await
     }
 
+    async fn gift_card_holder(&self, tx: &Tx, code: &str) -> Result<Option<Uuid>> {
+        stored_value::gift_card_holder(tx, code).await
+    }
     async fn held_gift_card(&self, tx: &Tx, owner: PurchaseRef) -> Result<Option<HeldGiftCard>> {
         stored_value::held_gift_card(tx, owner).await
     }

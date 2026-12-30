@@ -641,21 +641,30 @@ async fn change_code(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(auth));
-    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
-    if let Some(claim) = &claim {
-        idempotency::mark_committed(&tx, claim.id).await?;
-    }
-    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
-        .await
-        .map_err(ApiError::from_workflow)?;
     let ports = &state.kernel.ports;
-    let cart = if apply {
-        ecom_checkout::apply_code_as(&mut tx, ports, cart_id, code, auth.customer_id).await
-    } else {
-        ecom_checkout::remove_code(&mut tx, ports, cart_id, code).await
+    let mut retried = false;
+    loop {
+        let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+        if let Some(claim) = &claim {
+            idempotency::mark_committed(&tx, claim.id).await?;
+        }
+        ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        let cart = if apply {
+            ecom_checkout::apply_code_as(&mut tx, ports, cart_id, code, auth.customer_id).await
+        } else {
+            ecom_checkout::remove_code(&mut tx, ports, cart_id, code).await
+        };
+        match cart {
+            // A gift card that moved between carts is locked again in order.
+            Err(err) if apply && !retried && err.code == "concurrent_update" => {
+                tx.rollback().await.map_err(|_| ApiError::internal())?;
+                retried = true;
+            }
+            cart => return edited_cart(state, &ctx, tx, cart.map_err(ApiError::from_workflow)?, false).await,
+        }
     }
-    .map_err(ApiError::from_workflow)?;
-    edited_cart(state, &ctx, tx, cart, false).await
 }
 
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/store_credits", responses((status = 200, description = "Store credit applied")), tag = "store")]
@@ -975,6 +984,13 @@ pub async fn cart_payment(
             method_id
         }
     };
+    if let ecom_checkout::Prepared::Lost(err) = ecom_checkout::prepare_payment(&mut tx, &state.kernel.ports, cart_id, auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?
+    {
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+        return Err(ApiError::from_workflow(err));
+    }
     let payment = ecom_payments::create_for_cart(
         &mut tx,
         &state.kernel.ports,

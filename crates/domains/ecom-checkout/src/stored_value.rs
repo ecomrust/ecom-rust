@@ -10,7 +10,7 @@ use sea_orm::ConnectionTrait;
 use uuid::Uuid;
 
 use crate::sql::{opt_uuid, query};
-use crate::{CartBody, db_err, guard_edit, load_access, load_body, money_text, parse_err};
+use crate::{CartBody, db_err, guard_edit, load_access, load_body, lock_cart, money_text, parse_err};
 
 type Result<T> = std::result::Result<T, WorkflowError>;
 
@@ -46,17 +46,97 @@ async fn set(tx: &mut Tx, payment: &dyn PaymentPort, cart: Uuid, draws: &[StoreC
     Ok(())
 }
 
-/// Apply `code` when it names a gift card. The caller holds the cart lock.
-pub(crate) async fn apply_gift_card(tx: &mut Tx, ports: &Ports, cart: Uuid, code: &str, shopper: Option<Uuid>) -> Result<bool> {
+async fn mark_lost(tx: &Tx, cart: Uuid, lost: bool) -> Result<()> {
+    let sql = if lost {
+        "UPDATE carts SET stored_value_lost = TRUE, updated_at = now() WHERE store_id = $1 AND id = $2"
+    } else {
+        "UPDATE carts SET stored_value_lost = FALSE, updated_at = now() WHERE store_id = $1 AND id = $2 AND stored_value_lost"
+    };
+    tx.conn().execute_raw(query(tx, sql, vec![cart.into()])).await.map_err(db_err)?;
+    Ok(())
+}
+
+pub(crate) async fn lose(tx: &Tx, cart: Uuid) -> Result<()> {
+    mark_lost(tx, cart, true).await
+}
+
+pub(crate) async fn lost(tx: &Tx, cart: Uuid) -> Result<bool> {
+    Ok(!rows(tx, "SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND stored_value_lost", cart).await?.is_empty())
+}
+
+pub(crate) fn insufficient() -> WorkflowError {
+    WorkflowError::new("insufficient_store_credit", "applied stored value is no longer available")
+}
+
+/// Clear a recorded loss of stored value. Returns whether there was one.
+pub(crate) async fn acknowledge(tx: &Tx, cart: Uuid) -> Result<bool> {
+    let done = tx
+        .conn()
+        .execute_raw(query(tx, "UPDATE carts SET stored_value_lost = FALSE, updated_at = now() WHERE store_id = $1 AND id = $2 AND stored_value_lost", vec![cart.into()]))
+        .await
+        .map_err(db_err)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Lock `cart` and the cart holding the gift card behind `code`, in id order.
+pub(crate) async fn lock_with_holder(tx: &mut Tx, ports: &Ports, cart: Uuid, code: &str) -> Result<Option<Uuid>> {
+    let holder = ports.pricing.gift_card_holder(tx, code).await?.filter(|h| *h != cart);
+    if let Some(other) = holder {
+        let (first, second) = if other < cart { (other, cart) } else { (cart, other) };
+        lock_cart(tx, first).await?;
+        lock_cart(tx, second).await?;
+    }
+    Ok(holder)
+}
+
+/// Take the gift card off `cart` for another purchase or for staff.
+pub(crate) async fn take_gift_card(
+    tx: &mut Tx,
+    fulfillment: &dyn ecom_kernel::ports::FulfillmentPort,
+    pricing: &dyn PricingPort,
+    payment: &dyn PaymentPort,
+    cart: Uuid,
+    card: Option<Uuid>,
+) -> Result<()> {
+    match guard_edit(tx, fulfillment, pricing, payment, cart).await {
+        Ok(()) => {}
+        Err(e) if matches!(e.code, "cart_completed" | "completion_in_progress" | "cart_locked_by_payment") => {
+            return Err(WorkflowError::new("gift_card_held_by_another_order", "gift card is applied to another order"));
+        }
+        Err(e) => return Err(e),
+    }
+    let Some(held) = pricing.held_gift_card(tx, PurchaseRef::Cart(cart)).await? else { return Ok(()) };
+    if card.is_some_and(|card| card != held.id) {
+        return Ok(());
+    }
+    pricing.remove_gift_card(tx, cart, None).await?;
+    set(tx, payment, cart, &[]).await?;
+    lose(tx, cart).await
+}
+
+/// Apply `code` when it names a gift card. The caller holds the cart lock and `holder`'s.
+pub(crate) async fn apply_gift_card(tx: &mut Tx, ports: &Ports, cart: Uuid, code: &str, shopper: Option<Uuid>, holder: Option<Uuid>) -> Result<bool> {
     let held = ports.pricing.held_gift_card(tx, PurchaseRef::Cart(cart)).await?;
     let credited = held.is_none() && !draws(tx, &*ports.payment, cart).await?.is_empty();
     let p = purchase(tx, cart).await?;
+    let now = ports.pricing.gift_card_holder(tx, code).await?.filter(|h| *h != cart);
+    if let Some(other) = now
+        && held.is_none()
+        && !credited
+    {
+        if holder != Some(other) {
+            return Err(WorkflowError::new("concurrent_update", "the gift card was applied to another cart meanwhile"));
+        }
+        // A refusal below rolls back this release with the caller's transaction.
+        take_gift_card(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, other, None).await?;
+    }
     let applied = ports.pricing.apply_gift_card(tx, &p, code, shopper).await;
     match applied {
         Ok(None) => Ok(false),
         _ if credited => Err(WorkflowError::new("gift_card_using_store_credit", "store credit is applied")),
         Ok(Some(draw)) => {
             set(tx, &*ports.payment, cart, &[draw]).await?;
+            mark_lost(tx, cart, false).await?;
             Ok(true)
         }
         Err(e) => Err(e),
@@ -69,6 +149,7 @@ pub(crate) async fn remove_gift_card(tx: &mut Tx, ports: &Ports, cart: Uuid, cod
         return Ok(false);
     }
     set(tx, &*ports.payment, cart, &[]).await?;
+    mark_lost(tx, cart, false).await?;
     Ok(true)
 }
 
@@ -92,6 +173,7 @@ pub async fn apply_store_credit(tx: &mut Tx, ports: &Ports, cart: Uuid, customer
         return Err(WorkflowError::new("no_store_credit", "no store credit is available"));
     }
     set(tx, &*ports.payment, cart, &planned).await?;
+    mark_lost(tx, cart, false).await?;
     load_body(tx, ports, cart, false).await
 }
 
@@ -99,6 +181,7 @@ pub async fn remove_store_credit(tx: &mut Tx, ports: &Ports, cart: Uuid, custome
     owned(tx, ports, cart, customer).await?;
     if ports.pricing.held_gift_card(tx, PurchaseRef::Cart(cart)).await?.is_none() {
         set(tx, &*ports.payment, cart, &[]).await?;
+        mark_lost(tx, cart, false).await?;
     }
     load_body(tx, ports, cart, false).await
 }
@@ -114,14 +197,24 @@ pub(crate) async fn resize(tx: &mut Tx, ports: &Ports, cart: Uuid) -> Result<()>
     };
     if next != current {
         ports.payment.set_store_credit(tx, PurchaseRef::Cart(cart), &next).await?;
+        let total = Decimal::from_str(&p.total).map_err(|e| parse_err(e.to_string()))?;
+        // A lower total may shrink stored value; anything beyond that was lost.
+        if sum(&next)? < sum(&current)?.min(total) {
+            lose(tx, cart).await?;
+        }
     }
     Ok(())
+}
+
+fn sum(draws: &[StoreCreditDraw]) -> Result<Decimal> {
+    draws.iter().try_fold(Decimal::ZERO, |sum, d| Ok(sum + Decimal::from_str(&d.amount).map_err(|e| parse_err(e.to_string()))?))
 }
 
 pub(crate) async fn release(tx: &mut Tx, pricing: &dyn PricingPort, payment: &dyn PaymentPort, cart: Uuid) -> Result<()> {
     let held = pricing.remove_gift_card(tx, cart, None).await?;
     if held || !draws(tx, payment, cart).await?.is_empty() {
         set(tx, payment, cart, &[]).await?;
+        lose(tx, cart).await?;
     }
     Ok(())
 }
@@ -149,6 +242,7 @@ pub(crate) async fn reopen(tx: &mut Tx, pricing: &dyn PricingPort, payment: &dyn
             payment.set_store_credit(tx, PurchaseRef::Order(order), &[]).await?;
         }
         crate::totals::mark_stale(tx, cart).await?;
+        lose(tx, cart).await?;
     }
     Ok(())
 }
@@ -214,22 +308,66 @@ pub(crate) async fn only_credit(tx: &Tx, order: Uuid) -> Result<bool> {
     Ok(t.credited && t.any && !t.regular)
 }
 
-/// A customer's own stored value is spent only by that signed-in customer.
-pub(crate) async fn require_owner(tx: &Tx, ports: &Ports, cart: Uuid, shopper: Option<Uuid>) -> Result<()> {
-    if draws(tx, &*ports.payment, cart).await?.is_empty() {
-        return Ok(());
+/// The customer whose own stored value the cart or its draft would spend.
+async fn owner(tx: &Tx, ports: &Ports, cart: Uuid) -> Result<Option<Uuid>> {
+    let open = rows(
+        tx,
+        "SELECT p.id FROM payments p WHERE p.store_id = $1 AND p.store_credit_id IS NOT NULL AND p.status = 'checkout' \
+         AND (p.cart_id = $2 OR p.order_id IN (SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2))",
+        cart,
+    )
+    .await?;
+    if open.is_empty() {
+        return Ok(None);
     }
-    // A hosted payment already taken was started by the shopper who applied the balance.
-    let paid = rows(tx, "SELECT id FROM payments WHERE store_id = $1 AND cart_id = $2 AND payment_session_id IS NOT NULL AND status IN ('pending', 'completed')", cart).await?;
-    if !paid.is_empty() {
-        return Ok(());
-    }
-    let owner = match ports.pricing.held_gift_card(tx, PurchaseRef::Cart(cart)).await? {
+    Ok(match ports.pricing.held_gift_card(tx, PurchaseRef::Cart(cart)).await? {
         Some(held) => held.customer,
         None => load_access(tx, cart).await?.and_then(|c| c.customer_id),
-    };
-    match owner {
-        Some(owner) if shopper != Some(owner) => Err(WorkflowError::new("authentication_required", "sign in to spend this balance")),
-        _ => Ok(()),
+    })
+}
+
+fn sign_in() -> WorkflowError {
+    WorkflowError::new("authentication_required", "sign in to spend this balance")
+}
+
+/// A customer's own stored value is spent only by that signed-in customer,
+/// or through a hosted session that customer opened.
+pub(crate) async fn require_owner(tx: &Tx, ports: &Ports, cart: Uuid, shopper: Option<Uuid>) -> Result<()> {
+    let Some(owner) = owner(tx, ports, cart).await? else { return Ok(()) };
+    if shopper == Some(owner) {
+        return Ok(());
     }
+    let paid = tx
+        .conn()
+        .query_all_raw(query(
+            tx,
+            "SELECT p.id FROM payments p JOIN payment_sessions s ON s.store_id = p.store_id AND s.id = p.payment_session_id \
+             WHERE p.store_id = $1 AND p.status IN ('pending', 'completed') AND p.unapplied_at IS NULL \
+             AND s.stored_value_owner_id = $3 AND (p.cart_id = $2 OR p.order_id IN \
+             (SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2))",
+            vec![cart.into(), owner.into()],
+        ))
+        .await
+        .map_err(db_err)?;
+    if paid.is_empty() { Err(sign_in()) } else { Ok(()) }
+}
+
+pub enum Prepared {
+    /// The payment may be created. Holds the customer whose stored value the cart spends.
+    Ready(Option<Uuid>),
+    /// Stored value was lost. Commit, then answer with this refusal.
+    Lost(WorkflowError),
+}
+
+/// Check a cart before a payment or payment session is created on it.
+pub async fn prepare_payment(tx: &mut Tx, ports: &Ports, cart: Uuid, shopper: Option<Uuid>) -> Result<Prepared> {
+    guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart).await?;
+    let owner = owner(tx, ports, cart).await?;
+    if owner.is_some() && owner != shopper {
+        return Err(sign_in());
+    }
+    if acknowledge(tx, cart).await? {
+        return Ok(Prepared::Lost(insufficient()));
+    }
+    Ok(Prepared::Ready(owner))
 }

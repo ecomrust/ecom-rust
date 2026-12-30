@@ -111,6 +111,7 @@ pub(crate) async fn set(tx: &mut Tx, owner: PurchaseRef, draws: &[StoreCreditDra
     if current.iter().any(|r| !matches!(r.status.as_str(), "checkout" | "failed")) {
         return Err(WorkflowError::new("cart_locked_by_payment", "store credit was already spent"));
     }
+    let mut changed = false;
     let mut out = Vec::with_capacity(draws.len());
     let method = if draws.is_empty() { Uuid::nil() } else { method(tx).await? };
     for d in draws {
@@ -119,6 +120,7 @@ pub(crate) async fn set(tx: &mut Tx, owner: PurchaseRef, draws: &[StoreCreditDra
             Some(i) => {
                 let r = current.remove(i);
                 if r.amount != amount {
+                    changed = true;
                     sql::exec(
                         tx,
                         "UPDATE payments SET amount = $3, currency = $4, updated_at = now() WHERE store_id = $1 AND id = $2",
@@ -128,11 +130,19 @@ pub(crate) async fn set(tx: &mut Tx, owner: PurchaseRef, draws: &[StoreCreditDra
                 }
                 out.push(r.id);
             }
-            None => out.push(insert(tx, col, owner, method, d.store_credit, amount).await?),
+            None => {
+                changed = true;
+                out.push(insert(tx, col, owner, method, d.store_credit, amount).await?);
+            }
         }
     }
+    changed |= !current.is_empty();
     for r in current {
         void_row(tx, r.id).await?;
+    }
+    // A session opened before this change was opened for another amount due.
+    if changed && col == "cart_id" {
+        crate::sessions::close_cart(tx, owner).await?;
     }
     Ok(out)
 }
@@ -166,13 +176,17 @@ pub(crate) async fn invalidate(tx: &mut Tx, ports: &Ports, credit: Uuid) -> Res<
     carts.dedup();
     for cart in carts {
         ports.cart.lock_for_edit(tx, cart).await?;
-        sql::exec(
+        let voided = sql::exec(
             tx,
             "UPDATE payments SET previous_status = status, status = 'void', voided_at = now(), updated_at = now() \
              WHERE store_id = $1 AND cart_id = $2 AND store_credit_id = $3 AND status IN ('checkout', 'failed')",
             args![cart, credit],
         )
         .await?;
+        if voided > 0 {
+            crate::sessions::close_cart(tx, cart).await?;
+            ports.cart.lose_stored_value(tx, cart).await?;
+        }
     }
     Ok(())
 }
