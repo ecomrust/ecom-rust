@@ -940,6 +940,18 @@ impl PaymentPort for Payments {
         lifecycle::reserve_refunds(tx, plan).await
     }
 
+    async fn refund_room(
+        &self,
+        tx: &Tx,
+        order: Uuid,
+    ) -> Result<ecom_kernel::ports::dto::MoneyAmount, WorkflowError> {
+        let room = lifecycle::refund_room(tx, order).await?;
+        Ok(ecom_kernel::ports::dto::MoneyAmount {
+            amount: sql::amount(room),
+            currency: room.currency.as_str().to_string(),
+        })
+    }
+
     async fn execute_refunds(
         &self,
         ctx: &TenantContext,

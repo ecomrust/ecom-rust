@@ -37,6 +37,7 @@ mod m20261229_000090_digital_goods;
 mod m20261229_000091_pickup_locations;
 mod m20261229_000092_quoted_delivery_kind;
 mod m20261229_000095_csv_imports_exports;
+mod m20261229_000100_returns;
 
 use sea_orm_migration::prelude::*;
 
@@ -85,6 +86,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000091_pickup_locations::Migration),
             Box::new(m20261229_000092_quoted_delivery_kind::Migration),
             Box::new(m20261229_000095_csv_imports_exports::Migration),
+            Box::new(m20261229_000100_returns::Migration),
         ]
     }
 }

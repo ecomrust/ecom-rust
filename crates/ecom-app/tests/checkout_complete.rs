@@ -4899,3 +4899,618 @@ async fn server_handlers_deliver_paid_digital_orders() {
     assert_eq!(count(&shop, "digital_links", "id IS NOT NULL").await, 2);
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("ecom-complete-{}", shop.store_id)));
 }
+
+async fn shipped_return(shop: &Shop, variant: Uuid) -> (String, String) {
+    let (order, _) = placed_order(shop, variant, 1).await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(shop, &order).await, None).await.unwrap();
+    let (status, shipped) = fulfill(shop, &order).await;
+    assert_eq!(status, 200, "{shipped}");
+    let item = shipped["items"][0]["id"].as_str().unwrap().to_string();
+    let (status, created) = as_admin(
+        shop,
+        "POST",
+        &format!("/orders/{order}/returns"),
+        Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let rid = created["id"].as_str().unwrap().to_string();
+    assert_eq!(as_admin(shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await.0, 200);
+    assert_eq!(as_admin(shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await.0, 200);
+    (order, rid)
+}
+
+#[tokio::test]
+async fn return_refund_once() {
+    let shop = shop("return-refund@example.com", "Return Refund").await;
+    let variant = live_variant(&shop, "Return Tote", 6).await;
+    let (order, rid) = shipped_return(&shop, variant).await;
+    let refunds = |key: &str| {
+        let app = shop.app.clone();
+        let mut headers = admin(&shop);
+        headers.push(("idempotency-key", key.into()));
+        let path = format!("/api/v1/admin/orders/{order}/returns/{rid}/refund");
+        tokio::spawn(async move { call(app, "POST", &path, &headers, Some(serde_json::json!({}))).await })
+    };
+    let (a, b) = tokio::join!(refunds("refund-a"), refunds("refund-b"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a.0 == 200 || b.0 == 200, "{a:?} {b:?}");
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    let completed = listed["data"].as_array().unwrap().iter().filter(|r| r["status"] == "completed").count();
+    assert_eq!(completed, 1, "{listed}");
+}
+
+#[tokio::test]
+async fn return_refund_replay() {
+    let shop = shop("return-replay@example.com", "Return Replay").await;
+    let variant = live_variant(&shop, "Replay Tote", 4).await;
+    let (order, rid) = shipped_return(&shop, variant).await;
+    let path = format!("/orders/{order}/returns/{rid}/refund");
+    let mut headers = admin(&shop);
+    headers.push(("idempotency-key", "refund-once".into()));
+    let first = call(shop.app.clone(), "POST", &format!("/api/v1/admin{path}"), &headers, Some(serde_json::json!({}))).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    let second = call(shop.app.clone(), "POST", &format!("/api/v1/admin{path}"), &headers, Some(serde_json::json!({}))).await;
+    assert_eq!(second.0, 200, "{}", second.1);
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+#[tokio::test]
+async fn discounted_return_refund_amount() {
+    let shop = shop("return-discount@example.com", "Return Discount").await;
+    promotion(&shop, serde_json::json!({"name": "Ten", "kind": "automatic", "actions": percent_off("10")})).await;
+    let variant = live_variant(&shop, "Discount Tote", 4).await;
+    let (order, rid) = shipped_return(&shop, variant).await;
+    let (status, refunded) = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{refunded}");
+    assert_eq!(refunded["settlement_amount"], "16.20");
+}
+
+#[tokio::test]
+async fn customer_return_refunds_to_payment_or_credit() {
+    let shop = shop("return-credit@example.com", "Return Credit").await;
+    let variant = live_variant(&shop, "Credit Tote", 8).await;
+    let member = stored_value::member(&shop).await;
+    member.credit(&shop, "18.00").await;
+    let (cart, token) = member.cart(&shop, variant).await;
+    member.spend(&shop, &cart, &token).await;
+    let (status, done) = member
+        .send(&shop, "POST", &format!("/carts/{cart}/complete"), &token, Some(serde_json::json!({})))
+        .await;
+    assert_eq!(status, 200, "{done}");
+    let order = done["order"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fulfill(&shop, &order).await.0, 200);
+    let item = as_admin(&shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1;
+    let item = item["data"].as_array().and_then(|r| r[0]["items"][0]["id"].as_str()).or_else(|| item[0]["items"][0]["id"].as_str()).unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    let (status, refunded) = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/refund"),
+        Some(serde_json::json!({"refund_method": "store_credit"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{refunded}");
+    assert_eq!(refunded["refund_method"], "store_credit");
+    let credits = stored_value::credits(&shop).await;
+    assert!(credits.iter().any(|c| c["amount"] == "18.00" || c["amount_remaining"] == "18.00"), "{credits:?}");
+}
+
+#[tokio::test]
+async fn jpy_return_refund_keeps_zero_decimals() {
+    let shop = shop("return-jpy@example.com", "Return Jpy").await;
+    update_payments(
+        &shop,
+        "UPDATE markets SET currency = 'JPY' WHERE store_id = $1::uuid",
+        "UPDATE markets SET currency = 'JPY' WHERE store_id = ?",
+    )
+    .await;
+    let (status, product) = as_admin(
+        &shop,
+        "POST",
+        "/products",
+        Some(serde_json::json!({"name": "Yen Return", "price": {"amount": "1500", "currency": "JPY"}, "stock": 4})),
+    )
+    .await;
+    assert_eq!(status, 201, "{product}");
+    let pid = product["id"].as_str().unwrap();
+    as_admin(&shop, "POST", &format!("/products/{pid}/activate"), Some(serde_json::json!({}))).await;
+    let variant = Uuid::parse_str(product["default_variant_id"].as_str().unwrap()).unwrap();
+    let (order, rid) = shipped_return(&shop, variant).await;
+    let (status, refunded) = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{refunded}");
+    assert_eq!(refunded["settlement_amount"], "1500");
+}
+
+#[tokio::test]
+async fn gift_card_customer_return_refunds_to_payment_or_credit() {
+    let shop = shop("return-gift@example.com", "Return Gift").await;
+    let variant = live_variant(&shop, "Gift Tote", 8).await;
+    let member = stored_value::member(&shop).await;
+
+    let card = stored_value::gift_card(&shop, "18").await;
+    let (cart, token) = member.cart(&shop, variant).await;
+    assert_eq!(member.send(&shop, "POST", &format!("/carts/{cart}/discount_codes"), &token, Some(serde_json::json!({"code": card["code"]}))).await.0, 200);
+    let (status, done) = member.send(&shop, "POST", &format!("/carts/{cart}/complete"), &token, Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{done}");
+    let order = done["order"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fulfill(&shop, &order).await.0, 200);
+    let item = as_admin(&shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1;
+    let item = item["data"].as_array().and_then(|r| r[0]["items"][0]["id"].as_str()).or_else(|| item[0]["items"][0]["id"].as_str()).unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    let (status, refunded) = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{refunded}");
+    let restored = as_admin(&shop, "GET", &format!("/gift_cards/{}", card["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(restored["amount_remaining"], "18.00", "{restored}");
+
+    member.credit(&shop, "18.00").await;
+    let (cart, token) = member.cart(&shop, variant).await;
+    member.spend(&shop, &cart, &token).await;
+    let (status, done) = member.send(&shop, "POST", &format!("/carts/{cart}/complete"), &token, Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{done}");
+    let order = done["order"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fulfill(&shop, &order).await.0, 200);
+    let item = as_admin(&shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1;
+    let item = item["data"].as_array().and_then(|r| r[0]["items"][0]["id"].as_str()).or_else(|| item[0]["items"][0]["id"].as_str()).unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    let (status, refunded) = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{refunded}");
+    let credits = stored_value::credits(&shop).await;
+    let remaining: Vec<_> = credits.iter().filter_map(|c| c["amount_remaining"].as_str()).collect();
+    assert!(remaining.iter().any(|amount| *amount == "18.00"), "{credits:?}");
+}
+
+#[tokio::test]
+async fn partial_return_refund_leaves_the_rest_refundable() {
+    let shop = shop("return-partial@example.com", "Return Partial").await;
+    let variant = live_variant(&shop, "Partial Tote", 4).await;
+    let (order, rid) = shipped_return(&shop, variant).await;
+    let (status, first) = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/refund"),
+        Some(serde_json::json!({"amount": "5.00"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["status"], "received");
+    assert_eq!(first["settlement_amount"], "5.00");
+    assert_eq!(first["refundable_total"], "13.00");
+    let (status, second) = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/refund"),
+        Some(serde_json::json!({"amount": "13.00"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["status"], "refunded");
+    assert_eq!(second["settlement_amount"], "18.00");
+    assert_eq!(second["refundable_total"], "0.00");
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    let paid: Vec<_> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["status"] == "completed")
+        .map(|row| row["amount"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(paid.len(), 2, "{listed}");
+}
+
+#[tokio::test]
+async fn store_credit_return_refund_respects_payment_refunds() {
+    let shop = shop("return-room@example.com", "Return Room").await;
+    let variant = live_variant(&shop, "Room Tote", 4).await;
+    let member = stored_value::member(&shop).await;
+    let (cart, token) = member.cart(&shop, variant).await;
+    assert_eq!(
+        member
+            .send(&shop, "POST", &format!("/carts/{cart}/payments"), &token, Some(serde_json::json!({})))
+            .await
+            .0,
+        201
+    );
+    let (status, done) = member
+        .send(&shop, "POST", &format!("/carts/{cart}/complete"), &token, Some(serde_json::json!({})))
+        .await;
+    assert_eq!(status, 200, "{done}");
+    let order = done["order"]["id"].as_str().unwrap().to_string();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &order).await, None).await.unwrap();
+    assert_eq!(fulfill(&shop, &order).await.0, 200);
+    refund(&shop, &order, "18.00", true).await;
+    let item = as_admin(&shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1;
+    let item = item["data"].as_array().and_then(|r| r[0]["items"][0]["id"].as_str()).or_else(|| item[0]["items"][0]["id"].as_str()).unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    let before = stored_value::credits(&shop).await.len();
+    let (status, refused) = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/refund"),
+        Some(serde_json::json!({"refund_method": "store_credit"})),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "refund_amount_exceeds_balance");
+    assert_eq!(stored_value::credits(&shop).await.len(), before);
+}
+
+#[tokio::test]
+async fn return_refund_retry_clears_failed_settlement() {
+    let shop = shop("return-retry@example.com", "Return Retry").await;
+    let variant = live_variant(&shop, "Retry Tote", 4).await;
+    let (order, rid) = shipped_return(&shop, variant).await;
+    let (status, first) = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{first}");
+    update_payments(
+        &shop,
+        "UPDATE refunds SET status = 'failed' WHERE store_id = $1::uuid",
+        "UPDATE refunds SET status = 'failed' WHERE store_id = ?",
+    )
+    .await;
+    let refund_id = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1["data"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let mut tx = shop.kernel_db.begin(&ctx).await.unwrap();
+    shop.ports
+        .fulfillment
+        .refund_settled(&mut tx, Uuid::parse_str(&refund_id).unwrap())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/returns"), None).await;
+    assert_eq!(listed.0, 200, "{}", listed.1);
+    let reopened = listed.1["data"].as_array().unwrap().iter().find(|row| row["id"] == rid).unwrap();
+    assert_eq!(reopened["status"], "received", "{listed:?}");
+    let (status, refunded) = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, 200, "{refunded}");
+    assert_eq!(refunded["status"], "refunded", "{refunded}");
+    assert_eq!(refunded["settlement_status"], "completed");
+}
+
+#[tokio::test]
+async fn partial_receipt_refund_still_allows_later_receive() {
+    let shop = shop("return-partial-receive@example.com", "Partial Receive").await;
+    let variant = live_variant(&shop, "Partial Receive Tote", 6).await;
+    let (order, _) = placed_order(&shop, variant, 2).await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &order).await, None).await.unwrap();
+    let (status, shipped) = fulfill(&shop, &order).await;
+    assert_eq!(status, 200, "{shipped}");
+    let item = shipped["items"][0]["id"].as_str().unwrap().to_string();
+    let line = {
+        let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 2}]}))).await;
+        assert_eq!(created.0, 201, "{}", created.1);
+        created.1["id"].as_str().unwrap().to_string()
+    };
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{line}/approve"), Some(serde_json::json!({}))).await;
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/returns"), None).await.1;
+    let return_line = listed["data"][0]["lines"][0]["id"].as_str().unwrap().to_string();
+    let received = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{line}/receive"),
+        Some(serde_json::json!({"items": [{"line_id": return_line, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(received.0, 200, "{}", received.1);
+    let refunded = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{line}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(refunded.0, 200, "{}", refunded.1);
+    assert_eq!(refunded.1["status"], "received", "{}", refunded.1);
+    let later = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{line}/receive"),
+        Some(serde_json::json!({"items": [{"line_id": return_line, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(later.0, 200, "{}", later.1);
+    assert_eq!(later.1["lines"][0]["received_quantity"], 2);
+}
+
+#[tokio::test]
+async fn requested_return_shows_full_refund_total() {
+    let shop = shop("return-requested@example.com", "Requested Return").await;
+    let variant = live_variant(&shop, "Requested Tote", 4).await;
+    let (order, _) = placed_order(&shop, variant, 1).await;
+    let ctx = TenantContext::new(shop.store_id, "test");
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &order).await, None).await.unwrap();
+    let (status, shipped) = fulfill(&shop, &order).await;
+    assert_eq!(status, 200, "{shipped}");
+    let item = shipped["items"][0]["id"].as_str().unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    assert_eq!(created.1["status"], "requested");
+    assert_eq!(created.1["refund_total"], "18.00", "{}", created.1);
+    assert_eq!(created.1["refundable_total"], "18.00", "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap();
+    let refused = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(refused.0, 422, "{}", refused.1);
+    assert_eq!(refused.1["error"]["code"], "not_received");
+}
+
+#[tokio::test]
+async fn failed_gift_card_refund_can_be_retried() {
+    let shop = shop("return-gift-retry@example.com", "Gift Retry").await;
+    let variant = live_variant(&shop, "Gift Retry Tote", 4).await;
+    let card = stored_value::gift_card(&shop, "8").await;
+    let (cart, token) = fill_cart(&shop, variant, 1).await;
+    assert_eq!(as_store(&shop, "POST", &format!("/carts/{cart}/discount_codes"), &token, Some(serde_json::json!({"code": card["code"]}))).await.0, 200);
+    assert_eq!(as_store(&shop, "POST", &format!("/carts/{cart}/payments"), &token, Some(serde_json::json!({}))).await.0, 201);
+    let (status, placed) = complete(&shop, &cart, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = placed["order"]["id"].as_str().unwrap().to_string();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let payments = as_admin(&shop, "GET", &format!("/orders/{order}/payments"), None).await.1;
+    for payment in payments["data"].as_array().unwrap() {
+        if payment["status"] != "completed" {
+            shop.ports.payment.capture(&ctx, &shop.ports, Uuid::parse_str(payment["id"].as_str().unwrap()).unwrap(), None).await.unwrap();
+        }
+    }
+    assert_eq!(fulfill(&shop, &order).await.0, 200);
+    let item = as_admin(&shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1["data"][0]["items"][0]["id"].as_str().unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    assert_eq!(as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await.0, 200);
+    let refunds = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    let gift = refunds["data"].as_array().unwrap().iter().find(|row| row["amount"] == "8.00").unwrap();
+    update_payments(
+        &shop,
+        &format!("UPDATE refunds SET status = 'failed' WHERE store_id = $1::uuid AND id = '{}'", gift["id"].as_str().unwrap()),
+        &format!("UPDATE refunds SET status = 'failed' WHERE store_id = ? AND id = x'{}'", gift["id"].as_str().unwrap().replace('-', "")),
+    )
+    .await;
+    let mut tx = shop.kernel_db.begin(&ctx).await.unwrap();
+    shop.ports.fulfillment.refund_settled(&mut tx, Uuid::parse_str(gift["id"].as_str().unwrap()).unwrap()).await.unwrap();
+    tx.commit().await.unwrap();
+    let retry = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "8.00"}))).await;
+    assert_eq!(retry.0, 200, "{}", retry.1);
+    let refunds = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    let completed = refunds["data"].as_array().unwrap().iter().filter(|row| row["status"] == "completed" && row["amount"] == "8.00").count();
+    assert_eq!(completed, 1, "{refunds}");
+    assert_eq!(retry.1["status"], "refunded", "{}", retry.1);
+    assert_eq!(retry.1["settlement_amount"], "18.00", "{}", retry.1);
+    let restored = as_admin(&shop, "GET", &format!("/gift_cards/{}", card["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(restored["amount_remaining"], "8.00", "{restored}");
+}
+
+#[tokio::test]
+async fn failed_partial_stored_value_refund_can_be_retried() {
+    let shop = shop("return-partial-credit@example.com", "Partial Credit").await;
+    let variant = live_variant(&shop, "Partial Credit Tote", 4).await;
+    let card = stored_value::gift_card(&shop, "20").await;
+    let (cart, token) = fill_cart(&shop, variant, 1).await;
+    assert_eq!(as_store(&shop, "POST", &format!("/carts/{cart}/discount_codes"), &token, Some(serde_json::json!({"code": card["code"]}))).await.0, 200);
+    let paid = as_store(&shop, "POST", &format!("/carts/{cart}/payments"), &token, Some(serde_json::json!({}))).await;
+    assert!(paid.0 == 200 || paid.0 == 201, "{}", paid.1);
+    let (status, placed) = complete(&shop, &cart, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = placed["order"]["id"].as_str().unwrap().to_string();
+    retry_partial_refund(&shop, &order).await;
+    let restored = as_admin(&shop, "GET", &format!("/gift_cards/{}", card["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(restored["amount_remaining"], "7.00", "{restored}");
+    let returns = as_admin(&shop, "GET", &format!("/orders/{order}/returns"), None).await.1;
+    let rid = returns["data"][0]["id"].as_str().unwrap();
+    let rest = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "13.00"}))).await;
+    assert_eq!(rest.0, 200, "{}", rest.1);
+    let restored = as_admin(&shop, "GET", &format!("/gift_cards/{}", card["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(restored["amount_remaining"], "20.00", "{restored}");
+
+    let member = stored_value::member(&shop).await;
+    member.credit(&shop, "20").await;
+    let (mine, mt) = member.cart(&shop, variant).await;
+    member.spend(&shop, &mine, &mt).await;
+    let paid = member.send(&shop, "POST", &format!("/carts/{mine}/payments"), &mt, Some(serde_json::json!({}))).await;
+    assert!(paid.0 == 200 || paid.0 == 201, "{}", paid.1);
+    let (status, placed) = member.complete(&shop, &mine, &mt).await;
+    assert_eq!(status, 200, "{placed}");
+    let credit_order = placed["order"]["id"].as_str().unwrap().to_string();
+    retry_partial_refund(&shop, &credit_order).await;
+    assert_eq!(stored_value::credits(&shop).await[0]["amount_remaining"], "7.00");
+    let returns = as_admin(&shop, "GET", &format!("/orders/{credit_order}/returns"), None).await.1;
+    let rid = returns["data"][0]["id"].as_str().unwrap();
+    let rest = as_admin(&shop, "POST", &format!("/orders/{credit_order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "13.00"}))).await;
+    assert_eq!(rest.0, 200, "{}", rest.1);
+    assert_eq!(stored_value::credits(&shop).await[0]["amount_remaining"], "20.00");
+}
+
+async fn retry_partial_refund(shop: &Shop, order: &str) {
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let payments = as_admin(shop, "GET", &format!("/orders/{order}/payments"), None).await.1;
+    for payment in payments["data"].as_array().unwrap() {
+        if payment["status"] != "completed" {
+            shop.ports.payment.capture(&ctx, &shop.ports, Uuid::parse_str(payment["id"].as_str().unwrap()).unwrap(), None).await.unwrap();
+        }
+    }
+    assert_eq!(fulfill(shop, order).await.0, 200);
+    let item = as_admin(shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1["data"][0]["items"][0]["id"].as_str().unwrap().to_string();
+    let created = as_admin(shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    let first = as_admin(shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "5.00"}))).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    let refunds = as_admin(shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    let partial = refunds["data"].as_array().unwrap().iter().find(|row| row["amount"] == "5.00" && row["status"] == "completed").unwrap();
+    update_payments(
+        shop,
+        &format!("UPDATE refunds SET status = 'failed' WHERE store_id = $1::uuid AND id = '{}'", partial["id"].as_str().unwrap()),
+        &format!("UPDATE refunds SET status = 'failed' WHERE store_id = ? AND id = x'{}'", partial["id"].as_str().unwrap().replace('-', "")),
+    )
+    .await;
+    let mut tx = shop.kernel_db.begin(&ctx).await.unwrap();
+    shop.ports.fulfillment.refund_settled(&mut tx, Uuid::parse_str(partial["id"].as_str().unwrap()).unwrap()).await.unwrap();
+    tx.commit().await.unwrap();
+    let retry = as_admin(shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "5.00"}))).await;
+    assert_eq!(retry.0, 200, "{}", retry.1);
+}
+
+#[tokio::test]
+async fn two_line_return_refunds_only_received_lines() {
+    let shop = shop("return-two-line@example.com", "Two Line Return").await;
+    let first = live_variant(&shop, "First Tote", 4).await;
+    let second = live_variant(&shop, "Second Tote", 4).await;
+    let (cart, token) = fill_cart(&shop, first, 1).await;
+    assert_eq!(
+        as_store(&shop, "POST", &format!("/carts/{cart}/items"), &token, Some(serde_json::json!({"variant_id": second, "quantity": 1}))).await.0,
+        200
+    );
+    pay(&shop, &cart, &token, false).await;
+    let (status, placed) = complete(&shop, &cart, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = placed["order"]["id"].as_str().unwrap().to_string();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    shop.ports.payment.capture(&ctx, &shop.ports, payment_of(&shop, &order).await, None).await.unwrap();
+    let (status, shipped) = fulfill(&shop, &order).await;
+    assert_eq!(status, 200, "{shipped}");
+    let items = shipped["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{shipped}");
+    let created = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns"),
+        Some(serde_json::json!({"items": [
+            {"fulfillment_item_id": items[0]["id"], "quantity": 1},
+            {"fulfillment_item_id": items[1]["id"], "quantity": 1}
+        ]})),
+    )
+    .await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    let first_line = created.1["lines"][0]["id"].as_str().unwrap().to_string();
+    let second_line = created.1["lines"][1]["id"].as_str().unwrap().to_string();
+    let received = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/receive"),
+        Some(serde_json::json!({"items": [{"line_id": first_line, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(received.0, 200, "{}", received.1);
+    assert_eq!(received.1["refund_total"], "18.00", "{}", received.1);
+    assert_eq!(received.1["refundable_total"], "18.00", "{}", received.1);
+    let refunded = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(refunded.0, 200, "{}", refunded.1);
+    assert_eq!(refunded.1["status"], "received", "{}", refunded.1);
+    assert_eq!(refunded.1["settlement_amount"], "18.00", "{}", refunded.1);
+    let later = as_admin(
+        &shop,
+        "POST",
+        &format!("/orders/{order}/returns/{rid}/receive"),
+        Some(serde_json::json!({"items": [{"line_id": second_line, "quantity": 1}]})),
+    )
+    .await;
+    assert_eq!(later.0, 200, "{}", later.1);
+    assert_eq!(later.1["refundable_total"], "18.00", "{}", later.1);
+    let closed = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(closed.0, 200, "{}", closed.1);
+    assert_eq!(closed.1["status"], "refunded", "{}", closed.1);
+    assert_eq!(closed.1["settlement_amount"], "36.00", "{}", closed.1);
+}
+#[tokio::test]
+async fn split_refund_keeps_failed_sibling_visible() {
+    let shop = shop("return-split@example.com", "Return Split").await;
+    let variant = live_variant(&shop, "Split Tote", 4).await;
+    let card = stored_value::gift_card(&shop, "8").await;
+    let (cart, token) = fill_cart(&shop, variant, 1).await;
+    assert_eq!(as_store(&shop, "POST", &format!("/carts/{cart}/discount_codes"), &token, Some(serde_json::json!({"code": card["code"]}))).await.0, 200);
+    assert_eq!(as_store(&shop, "POST", &format!("/carts/{cart}/payments"), &token, Some(serde_json::json!({}))).await.0, 201);
+    let (status, placed) = complete(&shop, &cart, &token).await;
+    assert_eq!(status, 200, "{placed}");
+    let order = placed["order"]["id"].as_str().unwrap().to_string();
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let payments = as_admin(&shop, "GET", &format!("/orders/{order}/payments"), None).await.1;
+    for payment in payments["data"].as_array().unwrap() {
+        if payment["status"] != "completed" {
+            shop.ports
+                .payment
+                .capture(&ctx, &shop.ports, Uuid::parse_str(payment["id"].as_str().unwrap()).unwrap(), None)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(fulfill(&shop, &order).await.0, 200);
+    let item = as_admin(&shop, "GET", &format!("/orders/{order}/fulfillments"), None).await.1;
+    let item = item["data"][0]["items"][0]["id"].as_str().unwrap().to_string();
+    let created = as_admin(&shop, "POST", &format!("/orders/{order}/returns"), Some(serde_json::json!({"items": [{"fulfillment_item_id": item, "quantity": 1}]}))).await;
+    assert_eq!(created.0, 201, "{}", created.1);
+    let rid = created.1["id"].as_str().unwrap().to_string();
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/approve"), Some(serde_json::json!({}))).await;
+    as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/receive"), Some(serde_json::json!({}))).await;
+    let refunded = as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({}))).await;
+    assert_eq!(refunded.0, 200, "{refunded:?} {payments}");
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/refunds"), None).await.1;
+    let rows = listed["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listed}");
+    let failed = rows.iter().min_by_key(|row| row["id"].as_str().unwrap()).unwrap();
+    let kept = rows.iter().max_by_key(|row| row["id"].as_str().unwrap()).unwrap();
+    update_payments(
+        &shop,
+        &format!("UPDATE refunds SET status = 'failed' WHERE store_id = $1::uuid AND id = '{}'", failed["id"].as_str().unwrap()),
+        &format!("UPDATE refunds SET status = 'failed' WHERE store_id = ? AND id = x'{}'", failed["id"].as_str().unwrap().replace('-', "")),
+    )
+    .await;
+    let mut tx = shop.kernel_db.begin(&ctx).await.unwrap();
+    shop.ports
+        .fulfillment
+        .refund_settled(&mut tx, Uuid::parse_str(kept["id"].as_str().unwrap()).unwrap())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let listed = as_admin(&shop, "GET", &format!("/orders/{order}/returns"), None).await.1;
+    assert_ne!(listed["data"][0]["settlement_status"], "completed", "{listed}");
+}
+
+#[tokio::test]
+async fn later_partial_refund_event_uses_this_amount() {
+    let shop = shop("return-event@example.com", "Return Event").await;
+    let variant = live_variant(&shop, "Event Tote", 4).await;
+    let (order, rid) = shipped_return(&shop, variant).await;
+    assert_eq!(as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "5.00"}))).await.0, 200);
+    assert_eq!(as_admin(&shop, "POST", &format!("/orders/{order}/returns/{rid}/refund"), Some(serde_json::json!({"amount": "13.00"}))).await.0, 200);
+    let ctx = TenantContext::new(shop.store_id, "test");
+    let tx = shop.kernel_db.begin(&ctx).await.unwrap();
+    let rows = tx
+        .conn()
+        .query_all_raw(sql_for(
+            &tx,
+            "SELECT payload::text AS payload FROM outbox_events WHERE store_id = $1::uuid AND name = 'return.refund_completed' ORDER BY id",
+            "SELECT payload FROM outbox_events WHERE store_id = ? AND name = 'return.refund_completed' ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let amounts: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let payload: serde_json::Value = serde_json::from_str(&row.try_get::<String>("", "payload").unwrap()).unwrap();
+            payload["amount"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(amounts, ["5.00", "13.00"]);
+}

@@ -818,3 +818,57 @@ pub(crate) async fn store_taxes(
     )
     .await
 }
+
+/// Write tax credits for a return onto `tax_lines`.
+pub async fn write_post_sale_tax(
+    tx: &mut Tx,
+    order: Uuid,
+    record: Uuid,
+    lines: &[ecom_kernel::ports::dto::PostSaleTax],
+) -> Result<()> {
+    begin_write(tx).await?;
+    exec(
+        tx,
+        "DELETE FROM tax_lines WHERE store_id = $1 AND post_sale_id = $2",
+        args![record],
+    )
+    .await?;
+    for line in lines {
+        let currency = currency_code(&line.currency)?;
+        let money = read_money(&line.amount, currency)?;
+        if money.amount.is_zero() {
+            continue;
+        }
+        let mut values = args![
+            Uuid::now_v7(),
+            order,
+            line.return_line_item_id,
+            record,
+            currency.as_str(),
+            money,
+        ];
+        values.push(Arg::Rate(Decimal::ZERO));
+        values.extend(args!["Return", line.included, true, PROVIDER]);
+        exec(
+            tx,
+            "INSERT INTO tax_lines (id, store_id, order_id, target_type, return_line_item_id, post_sale_id, \
+             currency, amount, rate, label, included, credit, taxability_reason, provider, created_at, updated_at) \
+             VALUES ($2, $1, $3, 'return_line_item', $4, $5, $6, $7, $8, $9, $10, $11, 'standard_rated', $12, now(), now())",
+            values,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Drop tax credits written for a canceled return.
+pub async fn clear_post_sale_tax(tx: &mut Tx, record: Uuid) -> Result<()> {
+    begin_write(tx).await?;
+    exec(
+        tx,
+        "DELETE FROM tax_lines WHERE store_id = $1 AND post_sale_id = $2",
+        args![record],
+    )
+    .await?;
+    Ok(())
+}

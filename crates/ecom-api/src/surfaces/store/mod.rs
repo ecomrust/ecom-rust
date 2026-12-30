@@ -1,6 +1,7 @@
 pub mod account;
 pub mod auth;
 pub mod digital;
+pub mod returns;
 pub mod sessions;
 
 use crate::error::ApiError;
@@ -892,7 +893,7 @@ async fn refresh_for(
         .map_err(ApiError::from_workflow)
 }
 
-fn cart_context(
+pub(super) fn cart_context(
     req: &axum::extract::Request,
 ) -> Result<(RequestAuth, LocaleContext, Option<IdempotencyClaim>), ApiError> {
     let auth = req
@@ -909,7 +910,7 @@ fn cart_context(
     Ok((auth, locale, claim))
 }
 
-fn actor(auth: &RequestAuth) -> String {
+pub(super) fn actor(auth: &RequestAuth) -> String {
     if let Some(customer_id) = auth.customer_id {
         format!("customer:{customer_id}")
     } else if let Some(api_key_id) = auth.api_key_id {

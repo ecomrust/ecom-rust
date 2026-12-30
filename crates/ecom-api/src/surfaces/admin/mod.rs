@@ -8,6 +8,7 @@ pub mod imports;
 mod inventory;
 pub mod loyalty;
 pub mod payments;
+pub mod returns;
 pub mod pricing;
 mod settings;
 pub mod webhooks;

@@ -44,7 +44,20 @@ impl Pool {
 pub async fn connect(url: &str) -> Result<Pool, DbError> {
     let dialect = Dialect::from_url(url)?;
     lock_process_dialect(dialect)?;
-    let conn = Database::connect(url).await?;
+    let conn = if dialect == Dialect::Sqlite {
+        // Pool connections after the first otherwise keep SQLite's default busy timeout of 0,
+        // so a concurrent writer fails immediately with "database is locked".
+        let mut opt = sea_orm::ConnectOptions::new(url.to_owned());
+        opt.map_sqlx_sqlite_opts(|opts| {
+            opts.busy_timeout(std::time::Duration::from_secs(5))
+                .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Normal)
+                .pragma("foreign_keys", "ON")
+        });
+        Database::connect(opt).await?
+    } else {
+        Database::connect(url).await?
+    };
     if dialect == Dialect::Sqlite {
         for pragma in SQLITE_PRAGMAS {
             conn.execute_unprepared(pragma).await?;

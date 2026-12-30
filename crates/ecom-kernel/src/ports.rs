@@ -239,6 +239,33 @@ pub mod dto {
         pub return_id: Option<Uuid>,
     }
 
+    /// Store credit issued to settle a return.
+    #[derive(Clone, Debug)]
+    pub struct RefundCredit {
+        pub customer: Uuid,
+        pub amount: String,
+        pub currency: String,
+        pub order: Uuid,
+        pub record: Uuid,
+    }
+
+    /// An amount in a currency, as a decimal string.
+    #[derive(Clone, Debug, Default)]
+    pub struct MoneyAmount {
+        pub amount: String,
+        pub currency: String,
+    }
+
+    /// One post-sale tax credit.
+    #[derive(Clone, Debug)]
+    pub struct PostSaleTax {
+        pub line_item_id: Uuid,
+        pub return_line_item_id: Uuid,
+        pub amount: String,
+        pub included: bool,
+        pub currency: String,
+    }
+
     #[derive(Clone, Debug, Default)]
     pub struct RefundOutcome {
         pub completed: String,
@@ -820,6 +847,17 @@ pub trait InventoryPort: Send + Sync {
         let _ = (tx, order, fulfillment, items);
         Err(missing("InventoryPort"))
     }
+    /// Put returned resellable units back on hand at their location.
+    async fn restock(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        items: &[StockLine],
+        reason: &str,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, order, items, reason);
+        Err(missing("InventoryPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1020,6 +1058,26 @@ pub trait PricingPort: Send + Sync {
     async fn store_credit_credit(&self, tx: &mut Tx, draw: &dto::StoreCreditDraw, payment: Uuid, refund: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, draw, payment, refund);
         Err(missing("PricingPort"))
+    }
+    /// Issue store credit that settles a return. Safe to repeat for one return.
+    async fn issue_refund_credit(&self, tx: &mut Tx, req: &dto::RefundCredit) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, req);
+        Err(missing("PricingPort"))
+    }
+    /// Store credit already issued to settle this order's returns.
+    async fn refund_credit_issued(&self, tx: &Tx, order: Uuid) -> Result<dto::MoneyAmount, WorkflowError> {
+        let _ = (tx, order);
+        Ok(dto::MoneyAmount { amount: "0".into(), currency: String::new() })
+    }
+    /// Write tax credits for a post-sale record onto `tax_lines`.
+    async fn write_post_sale_tax(&self, tx: &mut Tx, order: Uuid, record: Uuid, lines: &[dto::PostSaleTax]) -> Result<(), WorkflowError> {
+        let _ = (tx, order, record, lines);
+        Ok(())
+    }
+    /// Drop tax credits written for a canceled post-sale record.
+    async fn clear_post_sale_tax(&self, tx: &mut Tx, record: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, record);
+        Ok(())
     }
     /// Remove a customer's store credit before the customer is deleted. The caller holds the customer lock.
     async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
@@ -1230,6 +1288,11 @@ pub trait PaymentPort: Send + Sync {
         let _ = (tx, plan);
         Err(missing("PaymentPort"))
     }
+    /// Amount still refundable on the order after reserved refunds and issued return credit.
+    async fn refund_room(&self, tx: &Tx, order: Uuid) -> Result<dto::MoneyAmount, WorkflowError> {
+        let _ = (tx, order);
+        Err(missing("PaymentPort"))
+    }
     /// Send reserved refunds to their providers. Callers hold no transaction.
     async fn execute_refunds(
         &self,
@@ -1412,6 +1475,11 @@ pub trait FulfillmentPort: Send + Sync {
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<dto::FulfillmentSummary, WorkflowError> {
         let _ = (tx, order);
         Ok(dto::FulfillmentSummary::default())
+    }
+    /// Record a refund outcome against the return that reserved it.
+    async fn refund_settled(&self, tx: &mut Tx, refund: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, refund);
+        Ok(())
     }
 }
 

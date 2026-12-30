@@ -626,6 +626,58 @@ async fn record(tx: &Tx, c: &Credit, e: Event<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Issue store credit that settles a return. Repeating the same return returns the same credit.
+pub async fn issue_refund_credit(tx: &mut Tx, req: &ecom_kernel::ports::dto::RefundCredit) -> Result<Uuid> {
+    begin_write(tx).await?;
+    let currency = currency_code(&req.currency)?;
+    let value = parse_money(&req.amount, currency)
+        .ok()
+        .filter(|m| m.amount > Decimal::ZERO)
+        .ok_or_else(|| WorkflowError::invalid("amount", "must be a positive amount at the currency's decimals"))?;
+    let new = Uuid::now_v7();
+    exec(
+        tx,
+        "INSERT INTO store_credits (id, store_id, customer_id, currency, amount, memo, originator_type, originator_id, refunded_order_id, created_at, updated_at) \
+         VALUES ($2, $1, $3, $4, $5, $6, 'return', $7, $8, now(), now())",
+        args![new, req.customer, value.currency.as_str(), value, Option::<String>::None, req.record, req.order],
+    )
+    .await?;
+    let c = credit(tx, new).await?;
+    record(tx, &c, Event { action: "allocation", amount: value, code: &new.to_string(), payment: None, refund: None }).await?;
+    emit(tx, "store_credit", "created", new).await?;
+    Ok(new)
+}
+
+/// Store credit already issued against this order's returns.
+pub async fn refund_credit_issued(tx: &Tx, order: Uuid) -> Result<ecom_kernel::ports::dto::MoneyAmount> {
+    let row = one(
+        tx,
+        "SELECT currency FROM orders WHERE store_id = $1 AND id = $2",
+        args![order],
+    )
+    .await?
+    .ok_or_else(|| err("not_found", "order was not found"))?;
+    let currency = currency_code(&text_col(&row, "currency")?)?;
+    let rows = all(
+        tx,
+        "SELECT amount FROM store_credits WHERE store_id = $1 AND refunded_order_id = $2 AND deleted_at IS NULL",
+        args![order],
+    )
+    .await?;
+    let mut total = Money::zero(currency);
+    for row in rows {
+        total = total.checked_add(stored(tx, &row, "amount", currency)?).map_err(|e| db_err(e.to_string()))?;
+    }
+    Ok(ecom_kernel::ports::dto::MoneyAmount {
+        amount: crate::sql::amount(total),
+        currency: currency.as_str().to_string(),
+    })
+}
+
+fn text_col(row: &QueryResult, col: &str) -> Result<String> {
+    row.try_get("", col).map_err(db_err)
+}
+
 async fn insert_credit(tx: &Tx, customer: Option<Uuid>, value: Money, memo: Option<String>, gift_card: Option<Uuid>) -> Result<Credit> {
     let new = Uuid::now_v7();
     exec(
@@ -1042,18 +1094,32 @@ pub(crate) async fn refund(tx: &mut Tx, d: &StoreCreditDraw, payment: Uuid, refu
     let value = drawn(d)?;
     let captured = event_of(tx, &c, payment, "capture").await?.ok_or_else(insufficient)?;
     let code = payment.to_string();
-    let mut back = Decimal::ZERO;
-    for r in all(tx, "SELECT amount FROM store_credit_events WHERE store_id = $1 AND authorization_code = $2 AND action = 'credit'", args![code.clone()]).await? {
-        back += stored(tx, &r, "amount", c.amount.currency)?.amount;
+    // The card or credit already holds this much of the capture. A refund marked
+    // completed is settled; amount already put back and no longer covered by
+    // another completed refund belongs to the retry and must not be credited again.
+    let put_back = (captured.amount - c.used.amount).max(Decimal::ZERO);
+    let mut settled = Decimal::ZERO;
+    for r in all(
+        tx,
+        "SELECT amount FROM refunds WHERE store_id = $1 AND payment_id = $2 AND status = 'completed' AND id <> $3",
+        args![payment, refund],
+    )
+    .await?
+    {
+        settled += stored(tx, &r, "amount", c.amount.currency)?.amount;
     }
-    if back + value.amount > captured.amount {
+    let uncovered = (put_back - settled).max(Decimal::ZERO);
+    let restore = (value.amount - uncovered).max(Decimal::ZERO);
+    if restore > c.used.amount {
         return Err(err("refund_amount_exceeds_balance", "refund exceeds the spent store credit"));
     }
-    set_spent(tx, &c, c.used.amount - value.amount).await?;
-    record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
-    if let Some(card) = card {
-        set_used(tx, &card, card.used.amount - value.amount).await?;
-        restate(tx, card.id).await?;
+    if restore > Decimal::ZERO {
+        set_spent(tx, &c, c.used.amount - restore).await?;
+        if let Some(card) = card {
+            set_used(tx, &card, card.used.amount - restore).await?;
+            restate(tx, card.id).await?;
+        }
     }
+    record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
     Ok(())
 }

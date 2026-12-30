@@ -17,6 +17,7 @@ ecom-types = { path = "../../ecom-types" }
 rand = { workspace = true }
 rust_decimal = { workspace = true }
 sea-orm = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tracing = "0.1.45"
@@ -27,3 +28,4 @@ ecom-test-support = { path = "../../ecom-test-support", features = ["plugin-host
 tokio = { workspace = true }
 ecom-inventory = { path = "../ecom-inventory" }
 ecom-orders = { path = "../ecom-orders" }
+ecom-pricing = { path = "../ecom-pricing" }

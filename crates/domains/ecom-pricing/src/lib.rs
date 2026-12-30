@@ -20,7 +20,10 @@ use sea_orm::QueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use ecom_kernel::ports::dto::{Adjustments, AttachedCode, CopyMaps, FeeLine, HeldGiftCard, StoreCreditDraw, StoredValuePurchase};
+use ecom_kernel::ports::dto::{
+    Adjustments, AttachedCode, CopyMaps, FeeLine, HeldGiftCard, MoneyAmount, PostSaleTax, RefundCredit,
+    StoreCreditDraw, StoredValuePurchase,
+};
 pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
@@ -510,6 +513,22 @@ impl PricingPort for Pricing {
 
     async fn store_credit_credit(&self, tx: &mut Tx, draw: &StoreCreditDraw, payment: Uuid, refund: Uuid) -> Result<()> {
         stored_value::refund(tx, draw, payment, refund).await
+    }
+
+    async fn issue_refund_credit(&self, tx: &mut Tx, req: &RefundCredit) -> Result<Uuid> {
+        stored_value::issue_refund_credit(tx, req).await
+    }
+
+    async fn refund_credit_issued(&self, tx: &Tx, order: Uuid) -> Result<MoneyAmount> {
+        stored_value::refund_credit_issued(tx, order).await
+    }
+
+    async fn write_post_sale_tax(&self, tx: &mut Tx, order: Uuid, record: Uuid, lines: &[PostSaleTax]) -> Result<()> {
+        tax::write_post_sale_tax(tx, order, record, lines).await
+    }
+
+    async fn clear_post_sale_tax(&self, tx: &mut Tx, record: Uuid) -> Result<()> {
+        tax::clear_post_sale_tax(tx, record).await
     }
 
     async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<()> {

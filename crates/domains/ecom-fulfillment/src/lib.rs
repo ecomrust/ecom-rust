@@ -6,7 +6,10 @@ mod digital;
 mod fulfill;
 mod pickup;
 mod quoting;
+mod returns;
 mod sql;
+
+pub use returns::*;
 
 use std::sync::Arc;
 
@@ -136,5 +139,9 @@ impl FulfillmentPort for Fulfillment {
 
     async fn status_summary(&self, tx: &Tx, order: Uuid) -> Result<FulfillmentSummary> {
         fulfill::status_summary(tx, order).await
+    }
+
+    async fn refund_settled(&self, tx: &mut Tx, refund: Uuid) -> Result<()> {
+        returns::refund_settled(tx, refund).await
     }
 }

@@ -381,6 +381,38 @@ pub async fn claim_void(tx: &mut Tx, ports: &Ports, payment: Uuid) -> Res<Operat
     claim(tx, &p, "void", Uuid::now_v7()).await
 }
 
+/// Amount still refundable on the order after reserved refunds and issued return credit.
+pub async fn refund_room(tx: &Tx, order_id: Uuid) -> Res<Money> {
+    let order = lock_order(tx, order_id).await?;
+    let payments = of_order(tx, order_id).await?;
+    let refunds = refunded(tx, order_id).await?;
+    let issued = issued_credit(tx, order_id, order.total.currency).await?;
+    let mut room: Decimal = payments
+        .iter()
+        .filter(|p| !p.unapplied)
+        .map(|p| p.refundable(&order.status, taken(&refunds, p.id)).amount)
+        .sum::<Decimal>()
+        - issued;
+    if room < Decimal::ZERO {
+        room = Decimal::ZERO;
+    }
+    Ok(with(order.total, room))
+}
+
+async fn issued_credit(tx: &Tx, order: Uuid, currency: CurrencyCode) -> Res<Decimal> {
+    let issued_rows = sql::all(
+        tx,
+        "SELECT amount FROM store_credits WHERE store_id = $1 AND refunded_order_id = $2 AND deleted_at IS NULL",
+        args![order],
+    )
+    .await?;
+    let mut issued = Decimal::ZERO;
+    for row in issued_rows {
+        issued += sql::money(tx, &row, "amount", currency)?.amount;
+    }
+    Ok(issued)
+}
+
 /// Reserve refunds for `plan` inside the caller's transaction.
 pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
     let order = lock_order(tx, plan.order).await?;
@@ -410,8 +442,20 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
         }
         None => payments.iter().filter(|p| !p.unapplied).collect(),
     };
+    let issued = issued_credit(tx, plan.order, currency).await?;
     let mut left = amount.amount;
     let mut draws = Vec::new();
+    let mut room: Decimal = candidates
+        .iter()
+        .map(|p| p.refundable(&order.status, taken(&refunds, p.id)).amount)
+        .sum::<Decimal>()
+        - issued;
+    if room < Decimal::ZERO {
+        room = Decimal::ZERO;
+    }
+    if amount.amount > room {
+        return Err(err("refund_amount_exceeds_balance", "refund exceeds the remaining balance"));
+    }
     for p in candidates {
         if p.amount.currency != currency {
             return Err(err("currency_mismatch", "payment currency differs from the order"));
@@ -428,14 +472,15 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
     let weights: Vec<Decimal> = draws.iter().map(|(_, take)| *take).collect();
     let taxes = tax.allocate(&weights).map_err(|e| WorkflowError::invalid("tax_amount", e.to_string()))?;
     let refunder = tx.ctx().actor().strip_prefix("user:").and_then(|id| id.parse::<Uuid>().ok());
+    let attempt = json!({ "refund_attempt": Uuid::now_v7() });
     let mut ids = Vec::with_capacity(draws.len());
     for ((payment, take), tax) in draws.into_iter().zip(taxes) {
         let id = Uuid::now_v7();
         sql::exec(
             tx,
             "INSERT INTO refunds (id, store_id, payment_id, order_id, amount, tax_amount, currency, status, \
-             refund_reason_id, originator_type, return_id, refunder_type, refunder_id, created_at, updated_at) \
-             VALUES ($2, $1, $3, $4, $5, $6, $7, 'requested', $8, $9, $10, $11, $12, now(), now())",
+             refund_reason_id, originator_type, return_id, refunder_type, refunder_id, metadata, created_at, updated_at) \
+             VALUES ($2, $1, $3, $4, $5, $6, $7, 'requested', $8, $9, $10, $11, $12, $13, now(), now())",
             args![
                 id,
                 payment,
@@ -448,6 +493,7 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
                 plan.return_id,
                 refunder.map(|_| "user".to_string()),
                 refunder,
+                &attempt,
             ],
         )
         .await?;
@@ -711,6 +757,7 @@ impl Payments {
                 let draw = crate::store_credit::draw_of(sql::id(&tx, &source, "store_credit_id")?, amount);
                 ports.pricing.store_credit_credit(&mut tx, &draw, p.id, id).await?;
                 ports.order.refresh_payment_status(&mut tx, p.order).await?;
+                ports.fulfillment.refund_settled(&mut tx, id).await?;
             }
             let status = sql::get(&sql::one(&tx, read, args![id]).await?.ok_or_else(missing)?, "status")?;
             tx.commit().await.map_err(internal)?;
@@ -794,6 +841,9 @@ impl Payments {
         )
         .await?;
         ports.order.refresh_payment_status(&mut tx, p.order).await?;
+        if status == "completed" || status == "failed" {
+            ports.fulfillment.refund_settled(&mut tx, id).await?;
+        }
         tx.commit().await.map_err(internal)?;
         Ok((amount, status.into(), unknown))
     }
