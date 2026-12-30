@@ -24,7 +24,7 @@ const MAX_COLUMNS: usize = 500;
 const MAX_HEADER: u64 = 64 * 1024;
 const MAX_RECORD: u64 = 1024 * 1024;
 const MAX_ROWS: i32 = 500_000;
-/// Key on a stored row whose cell count differs from the header.
+/// Key on a stored row whose cell count differs from the header. The count is a number; a file column of this name is a string.
 const SHORT_ROW: &str = "_cells";
 const LOAD_BATCH: usize = 200;
 /// How long one job works before handing the rest to a new job, well inside the job timeout.
@@ -314,8 +314,15 @@ pub async fn preview(db: &Db, ports: &Ports, tenant: &TenantContext, file_id: Uu
     }
     let mut parser = Parser::open(&path)?;
     let mut sample = parser.next()?.unwrap_or_default();
-    sample.remove(SHORT_ROW);
+    hide_short_row(&mut sample);
     Ok(Preview { file_id, headers: parser.headers, sample })
+}
+
+/// Drop the short-row marker from a row shown to staff. A real `_cells` column stays.
+fn hide_short_row(row: &mut Map<String, Value>) {
+    if row.get(SHORT_ROW).is_some_and(Value::is_number) {
+        row.remove(SHORT_ROW);
+    }
 }
 
 fn upload_missing() -> WorkflowError {
@@ -629,7 +636,7 @@ pub async fn list_rows(tx: &Tx, perms: &PermissionSet, id: Uuid, status: Option<
                 data: {
                     let mut data = sql::json(r, "data")?;
                     if let Some(map) = data.as_object_mut() {
-                        map.remove(SHORT_ROW);
+                        hide_short_row(map);
                     }
                     data
                 },

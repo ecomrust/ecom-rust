@@ -582,3 +582,17 @@ async fn short_row_marker_stays_internal() {
     let rows = shop.ok("GET", &format!("/imports/{}/rows", id(&import)), Value::Null).await;
     assert_eq!(rows["data"][0]["data"], json!({"email": "bad@example.com"}));
 }
+
+#[tokio::test]
+async fn cells_column_stays_visible() {
+    let shop = Shop::new("US").await;
+    let import = shop.import("customers", "email,_cells\nann@example.com,2\n").await;
+    assert_eq!(import["sample_row"], json!({"email": "ann@example.com", "_cells": "2"}));
+    let shown = shop.ok("GET", &format!("/imports/{}", id(&import)), Value::Null).await;
+    assert_eq!(shown["sample_row"], json!({"email": "ann@example.com", "_cells": "2"}));
+    let done = shop.run(&import).await;
+    assert_eq!(done["completed_rows_count"], 1, "{done}");
+    let rows = shop.ok("GET", &format!("/imports/{}/rows", id(&import)), Value::Null).await;
+    assert_eq!(rows["data"][0]["data"], json!({"email": "ann@example.com", "_cells": "2"}));
+    assert_eq!(shop.count("customers", "email = 'ann@example.com'").await, 1);
+}
