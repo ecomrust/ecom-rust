@@ -350,6 +350,10 @@ fn patch_location(current: &Location, patch: &Map<String, Value>) -> Result<Loca
         return Err(WorkflowError::invalid("kind", "is not a location kind"));
     }
     next.pickup_stock_policy = next.pickup_stock_policy.trim().to_ascii_lowercase();
+    // Locations saved before the policy narrowed to local stay editable.
+    if next.pickup_stock_policy == "any" && !patch.contains_key("pickup_stock_policy") {
+        next.pickup_stock_policy = "local".into();
+    }
     if next.pickup_stock_policy != "local" {
         return Err(WorkflowError::invalid(
             "pickup_stock_policy",
