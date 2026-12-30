@@ -6,7 +6,7 @@ use ecom_kernel::files::CSV_IMPORT_MAX_BYTES;
 use ecom_kernel::{Db, TenantContext, Tx};
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
-use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseBackend, QueryResult, Statement};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -20,6 +20,7 @@ struct Shop {
     ctx: TenantContext,
     staff: String,
     files: std::path::PathBuf,
+    owner: String,
     app: axum::Router,
 }
 
@@ -79,6 +80,7 @@ fn sized(size: u64) -> Body {
 impl Shop {
     async fn new(country: &str) -> Self {
         let test = TestDb::new().await;
+        let owner = test.owner_url().to_string();
         let db = Db::new(test.db().clone());
         let keys = AuthKeys::generate().unwrap();
         let setup = consume_setup(
@@ -105,7 +107,14 @@ impl Shop {
             ctx: TenantContext::new(setup.store_id, "test"),
             staff: setup.access_token,
             files,
+            owner,
         }
+    }
+
+    /// Run DDL the app role may not run, such as a trigger that simulates an outage.
+    async fn owner_exec(&self, sql: &str) {
+        let db = sea_orm::Database::connect(&self.owner).await.unwrap();
+        db.execute_unprepared(sql).await.unwrap();
     }
 
     fn request(&self, method: &str, path: &str) -> axum::http::request::Builder {
@@ -423,7 +432,7 @@ async fn too_many_rows_are_refused_at_upload() {
 }
 
 #[tokio::test]
-async fn searched_export_skips_archived_products() {
+async fn exports_include_archived_products_like_the_list() {
     let shop = Shop::new("US").await;
     for (name, archived) in [("Kept mug", false), ("Old mug", true)] {
         let p = shop.ok("POST", "/products", json!({"name": name, "price": {"amount": "5", "currency": "USD"}})).await;
@@ -431,10 +440,12 @@ async fn searched_export_skips_archived_products() {
             shop.ok("POST", &format!("/products/{}/archive", id(&p)), json!({})).await;
         }
     }
-    let export = shop.ok("POST", "/exports", json!({"kind": "products", "filters": [{"field": "search", "op": "contains", "value": "mug"}]})).await;
-    ecom_platform::csv::generate(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, id(&export).parse().unwrap()).await.unwrap();
-    let done = shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await;
-    assert_eq!(done["rows_count"], 1, "{done}");
+    for filters in [json!([]), json!([{"field": "search", "op": "contains", "value": "mug"}])] {
+        let export = shop.ok("POST", "/exports", json!({"kind": "products", "filters": filters})).await;
+        ecom_platform::csv::generate(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, id(&export).parse().unwrap()).await.unwrap();
+        let done = shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await;
+        assert_eq!(done["rows_count"], 2, "{done}");
+    }
 }
 
 #[tokio::test]
@@ -459,4 +470,65 @@ async fn export_resumes_from_its_saved_draft() {
     assert!(done["byte_size"].as_u64().unwrap() > partial.len() as u64);
     assert!(!dir.join(format!("export-{export_id}.json")).exists());
     assert!(!dir.join(format!("export-{export_id}.part")).exists());
+}
+
+#[tokio::test]
+async fn leftover_export_draft_without_progress_is_rewritten() {
+    let shop = Shop::new("US").await;
+    shop.ok("POST", "/products", json!({"name": "Mug", "sku": "MUG", "price": {"amount": "5", "currency": "USD"}})).await;
+    let export = shop.ok("POST", "/exports", json!({"kind": "products"})).await;
+    let dir = shop.files.join(shop.ctx.store_id().to_string()).join("csv");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("export-{}.part", id(&export))), "torn leftover").unwrap();
+    ecom_platform::csv::generate(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, id(&export).parse().unwrap()).await.unwrap();
+    let done = shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await;
+    assert_eq!(done["status"], "completed");
+    let link = shop.ok("GET", &format!("/imports/template?kind=products"), Value::Null).await;
+    let _ = link;
+    let files = shop.rows("SELECT storage_key FROM files WHERE store_id = $1 AND storage_key LIKE '%csv/export-%'").await;
+    let key: String = files[0].try_get("", "storage_key").unwrap();
+    let text = std::fs::read_to_string(shop.files.join(key)).unwrap();
+    assert!(text.starts_with("slug,sku,name,price"), "{text}");
+}
+
+#[tokio::test]
+async fn create_rows_without_slug_get_a_free_slug() {
+    let shop = Shop::new("US").await;
+    shop.ok("POST", "/products", json!({"name": "Taken", "price": {"amount": "5", "currency": "USD"}})).await;
+    let import = shop.import("products", "sku,name,price\nNEW,Taken,6\n").await;
+    let done = shop.run(&import).await;
+    assert_eq!(done["completed_rows_count"], 1, "{done}");
+    let list = shop.ok("GET", "/products?filter[search][contains]=Taken", Value::Null).await;
+    let mut slugs: Vec<String> = list["data"].as_array().unwrap().iter().map(|p| p["slug"].as_str().unwrap().to_string()).collect();
+    slugs.sort();
+    assert_eq!(slugs, ["taken", "taken-2"]);
+}
+
+#[tokio::test]
+async fn internal_save_error_keeps_the_row_pending() {
+    let shop = Shop::new("US").await;
+    let import = shop.import("customers", "email\nann@example.com\n").await;
+    shop.ok("POST", &format!("/imports/{}/complete_mapping", id(&import)), json!({})).await;
+    let dialect = shop.state.db.begin_read(&shop.ctx).await.unwrap().dialect();
+    let (create, drop) = match dialect {
+        ecom_db::Dialect::Sqlite => (
+            "CREATE TRIGGER csv_fail BEFORE INSERT ON customers BEGIN SELECT RAISE(ABORT, 'outage'); END",
+            "DROP TRIGGER csv_fail",
+        ),
+        ecom_db::Dialect::Postgres => (
+            "CREATE FUNCTION csv_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'outage'; END $$; \
+             CREATE TRIGGER csv_fail BEFORE INSERT ON customers FOR EACH ROW EXECUTE FUNCTION csv_fail()",
+            "DROP TRIGGER csv_fail ON customers; DROP FUNCTION csv_fail()",
+        ),
+    };
+    shop.owner_exec(create).await;
+    let import_id: Uuid = id(&import).parse().unwrap();
+    let failed = ecom_platform::csv::process(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, import_id, 1).await;
+    assert_eq!(failed.unwrap_err().code, "internal_error");
+    let rows = shop.ok("GET", &format!("/imports/{import_id}/rows"), Value::Null).await;
+    assert_eq!(rows["data"][0]["status"], "pending", "{rows}");
+    shop.owner_exec(drop).await;
+    ecom_platform::csv::process(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, import_id, 1).await.unwrap();
+    let done = shop.ok("GET", &format!("/imports/{import_id}"), Value::Null).await;
+    assert_eq!(done["completed_rows_count"], 1, "{done}");
 }

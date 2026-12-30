@@ -70,22 +70,18 @@ pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid>
     }
     let tax_category = match tax {
         Some(tax) => {
-            let names = ports.pricing.tax_category_names(tx).await?;
-            let found = names.iter().find(|(_, n)| n.to_lowercase() == tax.to_lowercase()).map(|(id, _)| *id);
-            Some(found.ok_or_else(|| WorkflowError::invalid("tax_category", "was not found"))?)
+            Some(ports.pricing.tax_category_named(tx, tax).await?.ok_or_else(|| WorkflowError::invalid("tax_category", "was not found"))?)
         }
         None => None,
     };
     hold_tax_category(tx, ports, tax_category).await?;
     let location_id = match location {
         Some(location) => {
-            let wanted = location.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            let wanted = location.split_whitespace().collect::<Vec<_>>().join(" ");
             let found = ports
                 .inventory
-                .store_locations(tx)
+                .store_location_named(tx, &wanted)
                 .await?
-                .into_iter()
-                .find(|l| l.name.to_lowercase() == wanted)
                 .ok_or_else(|| WorkflowError::invalid("stock_location", "was not found"))?;
             if !found.active {
                 return Err(WorkflowError::invalid("stock_location", "is inactive"));
@@ -124,13 +120,13 @@ pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid>
     let (product, variant) = match existing {
         None => {
             let name = name.ok_or_else(|| WorkflowError::invalid("name", "is required to create a product"))?;
-            let slug = slug.clone().unwrap_or_else(|| slugify(name));
+            // Without a slug, create_product picks a free one, as an admin create does.
             let created = create_product(
                 tx,
                 ports,
                 CreateProduct {
                     name: name.into(),
-                    slug: Some(slug),
+                    slug,
                     description: description.map(str::to_string),
                     sku: Some(sku.into()),
                     price: Some(price.into()),
@@ -277,7 +273,7 @@ async fn option_ids(tx: &mut Tx, kind: &str, value: &str) -> Res<(Uuid, Uuid)> {
 
 pub(crate) async fn export(tx: &Tx, ports: &Ports, search: &str, after: Option<Uuid>) -> Res<ExportPage> {
     let search = search.trim();
-    let mut sql = String::from("SELECT p.id FROM products p WHERE p.store_id = $1 AND p.deleted_at IS NULL AND p.status <> 'archived'");
+    let mut sql = String::from("SELECT p.id FROM products p WHERE p.store_id = $1 AND p.deleted_at IS NULL");
     let mut binds = Vec::new();
     if !search.is_empty() {
         let escaped = search.replace('!', "!!").replace('%', "!%").replace('_', "!_");

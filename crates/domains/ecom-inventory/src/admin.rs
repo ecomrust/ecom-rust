@@ -203,6 +203,19 @@ pub async fn location_names(tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, Strin
     Ok(out)
 }
 
+pub(crate) async fn store_location_named(tx: &Tx, name: &str) -> Result<Option<LocationInfo>> {
+    let row = one(
+        tx,
+        "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id IS NULL AND deleted_at IS NULL AND lower(name) = lower($2) ORDER BY id LIMIT 1",
+        args![name],
+    )
+    .await?;
+    match row {
+        Some(row) => Ok(locations_of(tx, &[uid(tx, &row, "id")?]).await?.into_values().next()),
+        None => Ok(None),
+    }
+}
+
 pub(crate) async fn store_locations(tx: &Tx) -> Result<Vec<LocationInfo>> {
     let rows = all(tx, "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id IS NULL AND deleted_at IS NULL ORDER BY id", vec![]).await?;
     let ids = rows.iter().map(|row| uid(tx, row, "id")).collect::<Result<Vec<_>>>()?;

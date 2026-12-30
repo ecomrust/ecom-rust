@@ -1124,6 +1124,7 @@ async fn write_export(
             (after, rows)
         }
         _ => {
+            draft.truncate(0)?;
             let mut out = writer();
             out.write_record(kind.columns()).map_err(internal)?;
             drain(&mut out, &mut draft)?;

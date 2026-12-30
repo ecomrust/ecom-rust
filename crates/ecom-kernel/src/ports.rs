@@ -781,6 +781,11 @@ pub trait InventoryPort: Send + Sync {
     ) -> Result<HashMap<Uuid, Vec<dto::LevelInfo>>, WorkflowError> {
         Err(missing("InventoryPort"))
     }
+    /// The store's live stock location with this name, ignoring case.
+    async fn store_location_named(&self, tx: &Tx, name: &str) -> Result<Option<dto::LocationInfo>, WorkflowError> {
+        let _ = (tx, name);
+        Err(missing("InventoryPort"))
+    }
     /// The store's own live stock locations.
     async fn store_locations(&self, _tx: &Tx) -> Result<Vec<dto::LocationInfo>, WorkflowError> {
         Err(missing("InventoryPort"))
@@ -852,6 +857,11 @@ pub trait PricingPort: Send + Sync {
     /// Replace the owner's sale tax lines. The caller has locked the purchase.
     async fn store_taxes(&self, tx: &mut Tx, owner: PurchaseRef, currency: &str, quotes: &[TaxQuote]) -> Result<(), WorkflowError> {
         let _ = (tx, owner, currency, quotes);
+        Err(missing("PricingPort"))
+    }
+    /// The live tax category with this name, ignoring case.
+    async fn tax_category_named(&self, tx: &Tx, name: &str) -> Result<Option<Uuid>, WorkflowError> {
+        let _ = (tx, name);
         Err(missing("PricingPort"))
     }
     /// Names of the live tax categories by id.

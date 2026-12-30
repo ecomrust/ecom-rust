@@ -118,12 +118,6 @@ async fn dispatch(
     if spec.surface == Surface::Admin && spec.path == "/imports/upload" {
         // CSV uploads go straight to disk; idempotency fingerprints their digest.
         let store = auth.store_id.ok_or_else(ApiError::store_required)?;
-        if let Some(key) = idem_key.as_deref().filter(|k| crate::idempotency::key_is_valid(k)) {
-            let identity = crate::idempotency::caller_identity(&spec, &auth, req.headers())?;
-            if let Some(response) = crate::idempotency::finished(&state, &spec, &auth, key, &identity).await? {
-                return Ok(response);
-            }
-        }
         let (mut parts, body) = req.into_parts();
         let (staged, digest) = crate::surfaces::admin::imports::stage(&state, store, &parts.headers, body, spec.body_limit).await?;
         body_bytes = digest;

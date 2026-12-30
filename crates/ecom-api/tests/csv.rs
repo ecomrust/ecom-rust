@@ -237,22 +237,36 @@ async fn templates_and_kind_permissions() {
 }
 
 #[tokio::test]
-async fn finished_upload_key_replays_before_staging() {
+async fn upload_key_replays_only_the_same_upload() {
     let shop = Shop::new("US").await;
-    let send = |len: String, body: Vec<u8>| {
+    let send = |key: &str, body: Vec<u8>| {
         axum::http::Request::post("/api/v1/admin/imports/upload")
             .header("authorization", format!("Bearer {}", shop.staff))
             .header("x-ecom-store-id", shop.store.to_string())
-            .header("idempotency-key", "upload-replay")
+            .header("idempotency-key", key)
             .header("content-type", "multipart/form-data; boundary=b")
-            .header("content-length", len)
             .body(Body::from(body))
             .unwrap()
     };
-    let (status, _, first) = shop.raw(send(multipart(b"email\nann@example.com\n").len().to_string(), multipart(b"email\nann@example.com\n"))).await;
+    let a = multipart(b"email\nann@example.com\n");
+    let (status, _, first) = shop.raw(send("upload-a", a.clone())).await;
     assert_eq!(status, 201);
-    // A retry is answered from the stored response before its body is read or staged.
-    let (status, headers, again) = shop.raw(send("999999999".into(), Vec::new())).await;
+    let (status, headers, again) = shop.raw(send("upload-a", a)).await;
     assert_eq!((status, again), (201, first));
     assert_eq!(headers["idempotent-replayed"], "true");
+    // A different file, or a key another admin write used, is refused and stores nothing.
+    let (status, _, out) = shop.raw(send("upload-a", multipart(b"email\nbob@example.com\n"))).await;
+    let out: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("idempotency_key_reused")));
+    let create = axum::http::Request::post("/api/v1/admin/customers")
+        .header("authorization", format!("Bearer {}", shop.staff))
+        .header("x-ecom-store-id", shop.store.to_string())
+        .header("idempotency-key", "customer-key")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"email": "cy@example.com"}).to_string()))
+        .unwrap();
+    assert_eq!(shop.raw(create).await.0, 201);
+    let (status, _, out) = shop.raw(send("customer-key", multipart(b"email\nann@example.com\n"))).await;
+    let out: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("idempotency_key_reused")));
 }
