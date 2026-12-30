@@ -24,6 +24,8 @@ const MAX_COLUMNS: usize = 500;
 const MAX_HEADER: u64 = 64 * 1024;
 const MAX_RECORD: u64 = 1024 * 1024;
 const MAX_ROWS: i32 = 500_000;
+/// Key on a stored row whose cell count differs from the header.
+const SHORT_ROW: &str = "_cells";
 const LOAD_BATCH: usize = 200;
 /// How long one job works before handing the rest to a new job, well inside the job timeout.
 const SLICE: Duration = Duration::from_secs(60);
@@ -174,7 +176,8 @@ fn cell(raw: &str) -> Res<String> {
 
 impl Parser {
     fn open(path: &Path) -> Res<Self> {
-        Self::build(path, false)
+        // Rows with the wrong cell count are read and fail on their own.
+        Self::build(path, true)
     }
 
     fn build(path: &Path, flexible: bool) -> Res<Self> {
@@ -219,6 +222,10 @@ impl Parser {
         let mut out = Map::new();
         for (header, value) in self.headers.iter().zip(&record) {
             out.insert(header.clone(), Value::String(cell(value)?));
+        }
+        if record.len() != self.headers.len() {
+            // A row with the wrong number of cells is kept, and processing fails only that row.
+            out.insert(SHORT_ROW.into(), Value::from(record.len()));
         }
         Ok(Some(out))
     }
@@ -767,10 +774,14 @@ async fn apply(db: &Db, ports: &Ports, tenant: &TenantContext, kind: Kind, colum
         sql::commit(tx).await?;
         return Ok(true);
     };
-    let input = mapped(columns, &sql::json(&found, "data")?);
-    let written = match kind {
+    let data = sql::json(&found, "data")?;
+    let input = mapped(columns, &data);
+    let written = match data[SHORT_ROW].as_u64() {
+        Some(cells) => Err(WorkflowError::new("invalid_row", format!("row has {cells} cells"))),
+        None => match kind {
         Kind::Products => ports.catalog_domain.import_product(&mut tx, ports, input).await,
         Kind::Customers => ports.customer.import_customer(&mut tx, input).await,
+        },
     };
     let counter = match written {
         Ok(item) => {

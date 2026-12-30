@@ -342,10 +342,10 @@ async fn mapping_rules_and_broken_files() {
     assert_eq!(shop.count("import_rows", "id IS NOT NULL").await, 0);
 
     let broken = shop.import("customers", "email,phone\na@example.com,1\nb@example.com\n").await;
-    let failed = shop.run(&broken).await;
-    assert_eq!(failed["status"], "failed");
-    assert!(failed["error_message"].is_string());
-    assert_eq!(shop.count("customers", "id IS NOT NULL").await, 1);
+    let done = shop.run(&broken).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!((done["completed_rows_count"].as_i64(), done["failed_rows_count"].as_i64()), (Some(1), Some(1)));
+    assert_eq!(shop.count("customers", "email = 'a@example.com'").await, 1);
 
     let body = [head("bad.csv"), b"email,email\n".to_vec(), TAIL.to_vec()].concat();
     let (status, out) = shop.post_body("/imports/upload", Body::from(body)).await;
@@ -529,4 +529,16 @@ async fn internal_save_error_keeps_the_row_pending() {
     ecom_platform::csv::process(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, import_id, 1).await.unwrap();
     let done = shop.ok("GET", &format!("/imports/{import_id}"), Value::Null).await;
     assert_eq!(done["completed_rows_count"], 1, "{done}");
+}
+
+#[tokio::test]
+async fn short_rows_fail_alone_and_later_rows_import() {
+    let shop = Shop::new("US").await;
+    let import = shop.import("customers", "email,first_name\nbad@example.com\nann@example.com,Ann\n").await;
+    let done = shop.run(&import).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!((done["completed_rows_count"].as_i64(), done["failed_rows_count"].as_i64()), (Some(1), Some(1)), "{done}");
+    let failed = shop.ok("GET", &format!("/imports/{}/rows?filter[status][eq]=failed", id(&import)), Value::Null).await;
+    assert_eq!(failed["data"][0]["row_number"], 1);
+    assert_eq!(shop.count("customers", "email = 'ann@example.com'").await, 1);
 }
