@@ -238,13 +238,21 @@ impl Parser {
 fn unclosed_quote(path: &Path) -> Res<bool> {
     let mut file = BufReader::new(std::fs::File::open(path).map_err(|_| missing("file"))?);
     let (mut quoted, mut field_start, mut after_quote) = (false, true, false);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(internal)?;
+    let mut head = [0u8; 3];
+    let mut filled = 0;
+    while filled < head.len() {
+        let n = file.read(&mut head[filled..]).map_err(internal)?;
         if n == 0 {
-            return Ok(quoted);
+            break;
         }
-        for &b in &buf[..n] {
+        filled += n;
+    }
+    // The CSV reader drops a leading UTF-8 BOM, so a quote right after it still opens a field.
+    let start = if filled == 3 && head == [0xEF, 0xBB, 0xBF] { &[][..] } else { &head[..filled] };
+    let mut buf = [0u8; 64 * 1024];
+    let mut pending = start;
+    loop {
+        for &b in pending {
             if quoted {
                 if after_quote && b != b'"' {
                     quoted = false;
@@ -263,6 +271,12 @@ fn unclosed_quote(path: &Path) -> Res<bool> {
                 _ => field_start = false,
             }
         }
+        let n = file.read(&mut buf).map_err(internal)?;
+        if n == 0 {
+            // A closing quote with no following delimiter still ends the field.
+            return Ok(quoted && !after_quote);
+        }
+        pending = &buf[..n];
     }
 }
 

@@ -553,6 +553,13 @@ async fn unclosed_quotes_are_refused_and_closed_quotes_import() {
     let import = shop.import("customers", "email,first_name\n\"ann@example.com\",\"Ann, \"\"Q\"\" Lee\"\nbob@example.com,Bob\n").await;
     let done = shop.run(&import).await;
     assert_eq!(done["completed_rows_count"], 2, "{done}");
+    let closed = shop.import("customers", "email,first_name\n\"dee@example.com\",\"Dee\"").await;
+    assert_eq!(shop.run(&closed).await["completed_rows_count"], 1);
+    let quoted = shop.import("products", "slug,sku,name,price,description\nquote-nl,QNL,Quoted,10,\"Line one\nLine two\"\n").await;
+    assert_eq!(shop.run(&quoted).await["completed_rows_count"], 1);
+    let bom = [head("bom.csv"), b"\xef\xbb\xbf\"unclosed,Ann\nok@example.com,Ok\n".to_vec(), TAIL.to_vec()].concat();
+    let (status, out) = shop.post_body("/imports/upload", Body::from(bom)).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("invalid_csv")), "{out}");
     // A file changed after upload is refused again while its rows load.
     let late = shop.import("customers", "email\ncy@example.com\n").await;
     shop.ok("POST", &format!("/imports/{}/complete_mapping", id(&late)), json!({})).await;
