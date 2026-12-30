@@ -73,7 +73,7 @@ pub async fn returns_create(
     Path(id): Path<Uuid>,
     mut req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let input: ReturnInput = body(&mut req).await.unwrap_or_default();
+    let input: ReturnInput = body(&mut req).await?;
     let mut tx = begin(&state, req, id).await?;
     let created = ecom_fulfillment::create(&mut tx, &state.kernel.ports, id, input, true)
         .await

@@ -205,11 +205,14 @@ fn line_from(tx: &Tx, row: &sea_orm::QueryResult, currency: CurrencyCode) -> Res
 }
 
 fn line_value(line: &ReturnLine, currency: CurrencyCode) -> Result<Decimal> {
-    let qty = if line.received_quantity > 0 {
-        line.received_quantity
-    } else {
-        line.quantity
-    };
+    line_share(line, currency, if line.received_quantity > 0 { line.received_quantity } else { line.quantity })
+}
+
+fn line_full(line: &ReturnLine, currency: CurrencyCode) -> Result<Decimal> {
+    line_share(line, currency, line.quantity)
+}
+
+fn line_share(line: &ReturnLine, currency: CurrencyCode, qty: i32) -> Result<Decimal> {
     let parse = |raw: &str| {
         ecom_types::parse_canonical_amount(raw)
             .map_err(|e| err("validation_error", &e.to_string()))
@@ -285,6 +288,35 @@ async fn pending_refunds(tx: &Tx, id: Uuid) -> Result<Decimal> {
         total += sql::money(tx, &row, "amount")?;
     }
     Ok(total)
+}
+
+fn all_received(record: &ReturnRecord) -> bool {
+    record.lines.iter().all(|line| line.received_quantity >= line.quantity)
+}
+
+fn full_total(record: &ReturnRecord) -> Result<Decimal> {
+    let currency = currency_of(&record.currency)?;
+    let mut total = Decimal::ZERO;
+    for line in &record.lines {
+        total += line_full(line, currency)?;
+    }
+    Ok(total)
+}
+
+async fn refund_attempt(tx: &Tx, refund: Uuid) -> Result<Option<String>> {
+    let row = one(
+        tx,
+        "SELECT metadata::text AS metadata FROM refunds WHERE store_id = $1 AND id = $2",
+        vec![refund.into()],
+    )
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(sql::json(&row, "metadata")?
+        .get("refund_attempt")
+        .and_then(|value| value.as_str())
+        .map(str::to_string))
 }
 
 async fn completed_refunds(tx: &Tx, id: Uuid) -> Result<Decimal> {
@@ -789,8 +821,6 @@ pub async fn prepare_refund(
     }
     let amount_text = money_text(amount, currency);
     let settled = settled_amount(&current).await? + amount;
-    let total = ecom_types::parse_canonical_amount(&current.refund_total)
-        .map_err(|e| err("validation_error", &e.to_string()))?;
     if method == "store_credit" {
         let room = ports.payment.refund_room(tx, order).await?;
         let room = ecom_types::parse_canonical_amount(&room.amount)
@@ -819,7 +849,7 @@ pub async fn prepare_refund(
                 },
             )
             .await?;
-        let done = settled >= total;
+        let done = all_received(&current) && settled >= full_total(&current)?;
         exec(
             tx,
             "UPDATE returns SET status = $3, refunded_at = CASE WHEN $3 = 'refunded' THEN now() ELSE refunded_at END, \
@@ -890,13 +920,27 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
     if !pending_rows.is_empty() {
         return Ok(());
     }
-    let refunds = all(
+    let attempt = refund_attempt(tx, refund).await?;
+    let rows = all(
         tx,
-        "SELECT status, amount, currency FROM refunds WHERE store_id = $1 AND return_id = $2 \
-         AND (status <> 'failed' OR id >= $3)",
-        vec![return_id.into(), refund.into()],
+        "SELECT id, status, amount, currency, metadata::text AS metadata FROM refunds \
+         WHERE store_id = $1 AND return_id = $2",
+        vec![return_id.into()],
     )
     .await?;
+    let mut refunds = Vec::new();
+    for row in rows {
+        let same = match &attempt {
+            Some(attempt) => sql::json(&row, "metadata")?
+                .get("refund_attempt")
+                .and_then(|value| value.as_str())
+                == Some(attempt.as_str()),
+            None => sql::id(&row, "id")? == refund,
+        };
+        if same {
+            refunds.push(row);
+        }
+    }
     if refunds.is_empty() {
         return Ok(());
     }
@@ -917,13 +961,12 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
         }
     }
     let current = load(tx, order, return_id).await?;
-    let return_total = ecom_types::parse_canonical_amount(&current.refund_total)
-        .map_err(|e| err("validation_error", &e.to_string()))?;
+    let return_total = full_total(&current)?;
     let credited = credited_for_return(tx, return_id).await?;
     let completed_all = completed_refunds(tx, return_id).await?;
     if failed == 0 {
         let settled = credited + completed_all;
-        let done = settled >= return_total;
+        let done = all_received(&current) && settled >= return_total;
         exec(
             tx,
             "UPDATE returns SET status = $3, refunded_at = CASE WHEN $3 = 'refunded' THEN now() ELSE NULL END, \

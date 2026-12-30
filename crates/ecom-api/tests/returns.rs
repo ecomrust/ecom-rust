@@ -258,3 +258,27 @@ async fn return_create_refuses_unknown_location() {
         .await;
     assert_eq!(status, 422, "{out}");
 }
+
+#[tokio::test]
+async fn admin_return_create_rejects_invalid_json() {
+    let shop = Shop::new().await;
+    let (order, _, _) = checkout(&shop, &[]).await;
+    let mut builder = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/admin/orders/{order}/returns"))
+        .header("content-type", "application/json");
+    for (name, value) in shop.admin() {
+        builder = builder.header(name, value);
+    }
+    let response = shop
+        .app
+        .clone()
+        .oneshot(builder.body(axum::body::Body::from("{")).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let out: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, 422, "{out}");
+    assert_eq!(out["error"]["code"], "validation_error");
+}

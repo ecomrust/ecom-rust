@@ -472,14 +472,15 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
     let weights: Vec<Decimal> = draws.iter().map(|(_, take)| *take).collect();
     let taxes = tax.allocate(&weights).map_err(|e| WorkflowError::invalid("tax_amount", e.to_string()))?;
     let refunder = tx.ctx().actor().strip_prefix("user:").and_then(|id| id.parse::<Uuid>().ok());
+    let attempt = json!({ "refund_attempt": Uuid::now_v7() });
     let mut ids = Vec::with_capacity(draws.len());
     for ((payment, take), tax) in draws.into_iter().zip(taxes) {
         let id = Uuid::now_v7();
         sql::exec(
             tx,
             "INSERT INTO refunds (id, store_id, payment_id, order_id, amount, tax_amount, currency, status, \
-             refund_reason_id, originator_type, return_id, refunder_type, refunder_id, created_at, updated_at) \
-             VALUES ($2, $1, $3, $4, $5, $6, $7, 'requested', $8, $9, $10, $11, $12, now(), now())",
+             refund_reason_id, originator_type, return_id, refunder_type, refunder_id, metadata, created_at, updated_at) \
+             VALUES ($2, $1, $3, $4, $5, $6, $7, 'requested', $8, $9, $10, $11, $12, $13, now(), now())",
             args![
                 id,
                 payment,
@@ -492,6 +493,7 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
                 plan.return_id,
                 refunder.map(|_| "user".to_string()),
                 refunder,
+                &attempt,
             ],
         )
         .await?;
