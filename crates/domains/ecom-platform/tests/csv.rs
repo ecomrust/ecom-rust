@@ -6,7 +6,7 @@ use ecom_kernel::files::CSV_IMPORT_MAX_BYTES;
 use ecom_kernel::{Db, TenantContext, Tx};
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
-use sea_orm::{ConnectionTrait, Database, DatabaseBackend, QueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -406,7 +406,7 @@ async fn price_only_rows_update_and_create_rows_need_identity() {
 async fn abandoned_uploads_are_purged_after_two_days() {
     let shop = Shop::new("US").await;
     let kept = shop.upload("email\nann@example.com\n").await;
-    let stale = shop.upload("email\nbob@example.com\n").await;
+    let _stale = shop.upload("email\nbob@example.com\n").await;
     shop.ok("POST", "/imports", json!({"kind": "customers", "file_id": kept})).await;
     shop.exec("UPDATE files SET created_at = '2000-01-01 00:00:00' WHERE store_id = $1").await;
     assert_eq!(shop.stored().len(), 2);
@@ -483,8 +483,6 @@ async fn leftover_export_draft_without_progress_is_rewritten() {
     ecom_platform::csv::generate(&shop.state.db, &shop.state.kernel.ports, &shop.ctx, id(&export).parse().unwrap()).await.unwrap();
     let done = shop.ok("GET", &format!("/exports/{}", id(&export)), Value::Null).await;
     assert_eq!(done["status"], "completed");
-    let link = shop.ok("GET", &format!("/imports/template?kind=products"), Value::Null).await;
-    let _ = link;
     let files = shop.rows("SELECT storage_key FROM files WHERE store_id = $1 AND storage_key LIKE '%csv/export-%'").await;
     let key: String = files[0].try_get("", "storage_key").unwrap();
     let text = std::fs::read_to_string(shop.files.join(key)).unwrap();
