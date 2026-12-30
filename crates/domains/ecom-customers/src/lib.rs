@@ -312,6 +312,7 @@ pub async fn delete(tx: &mut Tx, ports: &ecom_kernel::Ports, id: Uuid) -> Res<()
     if ports.order.has_customer_orders(tx, id).await? {
         return Err(WorkflowError::new("customer_has_orders", "customer has orders"));
     }
+    ports.pricing.remove_customer_records(tx, id).await?;
     exec(tx, "DELETE FROM addresses WHERE store_id = $1 AND customer_id = $2", args![id]).await?;
     exec(tx, "DELETE FROM customers WHERE store_id = $1 AND id = $2", args![id]).await?;
     emit(tx, "deleted", id).await

@@ -6,6 +6,7 @@ pub mod digital;
 pub mod fulfillments;
 pub mod imports;
 mod inventory;
+pub mod loyalty;
 pub mod payments;
 pub mod pricing;
 mod settings;

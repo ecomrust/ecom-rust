@@ -253,3 +253,53 @@ pub async fn customer_me_orders_show(State(state): State<AppState>, Path(raw): P
     let found = ecom_orders::load_order(&tx, order).await.map_err(ApiError::from_workflow)?;
     crate::purchase::store_order_detail(&state, tx, &found).await.map(Json)
 }
+
+fn balance_paging(req: &Request) -> Result<ecom_pricing::Paging, ApiError> {
+    let pairs = query_pairs(req);
+    let param = |key| query_value(&pairs, key).map(str::trim).filter(|v| !v.is_empty());
+    let cursor = param("cursor")
+        .map(|raw| Uuid::parse_str(raw).map_err(|_| ApiError::validation().with_field("cursor", "is not an id")))
+        .transpose()?;
+    let limit = match param("limit") {
+        Some(raw) => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or_else(|| ApiError::validation().with_field("limit", "must be 1 to 100"))?,
+        None => 20,
+    };
+    Ok(ecom_pricing::Paging { cursor, limit })
+}
+
+#[utoipa::path(get, path = "/api/v1/store/customers/me/gift_cards", params(("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "The customer's gift cards")), tag = "store")]
+pub async fn customer_me_gift_cards_index(State(state): State<AppState>, req: Request) -> Reply {
+    let paging = balance_paging(&req)?;
+    let (tx, customer) = read(&state, req).await?;
+    let page = ecom_pricing::list_gift_cards(&tx, "", Some(customer), paging).await;
+    let page = done(tx, page).await?;
+    let data = page
+        .data
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.id, "code": g.code, "status": g.display_status, "currency": g.currency, "amount": g.amount,
+                "amount_used": g.amount_used, "amount_remaining": g.amount_remaining, "expires_at": g.expires_at, "expired": g.expired,
+            })
+        })
+        .collect();
+    Ok(crate::surfaces::admin::loyalty::list(data, page.next_cursor))
+}
+
+#[utoipa::path(get, path = "/api/v1/store/customers/me/store_credits", params(("cursor" = Option<String>, Query), ("limit" = Option<i32>, Query)), responses((status = 200, description = "The customer's store credit")), tag = "store")]
+pub async fn customer_me_store_credits_index(State(state): State<AppState>, req: Request) -> Reply {
+    let paging = balance_paging(&req)?;
+    let (tx, customer) = read(&state, req).await?;
+    let page = ecom_pricing::list_store_credits(&tx, Some(customer), paging).await;
+    let page = done(tx, page).await?;
+    let data = page
+        .data
+        .iter()
+        .map(|c| json!({ "id": c.id, "currency": c.currency, "amount": c.amount, "amount_used": c.amount_used, "amount_remaining": c.amount_remaining, "created_at": c.created_at }))
+        .collect();
+    Ok(crate::surfaces::admin::loyalty::list(data, page.next_cursor))
+}

@@ -13,11 +13,12 @@ pub fn commerce_ports(db: Db, plugins: Arc<Plugins>) -> Ports {
     ports.pricing = Arc::new(ecom_pricing::Pricing::new(db.clone(), plugins.clone()));
     ports.order = Arc::new(ecom_orders::Orders);
     ports.fulfillment = Arc::new(ecom_fulfillment::Fulfillment::new(db.clone(), plugins.clone()));
+    ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins.clone()).with_pricing(ports.pricing.clone()));
     ports.cart = Arc::new(ecom_checkout::Checkout {
         fulfillment: ports.fulfillment.clone(),
         pricing: ports.pricing.clone(),
+        payment: ports.payment.clone(),
     });
-    ports.payment = Arc::new(ecom_payments::Payments::new(db.clone(), plugins.clone()));
     ports.customer = Arc::new(ecom_customers::Customers { stores: ports.store.clone() });
     ports.email = Arc::new(ecom_platform::email::Email::new(
         db.clone(),

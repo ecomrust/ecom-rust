@@ -104,6 +104,16 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::account::customer_me_orders_show,
         )
         .get(
+            "/customers/me/gift_cards",
+            Access::Customer,
+            surfaces::store::account::customer_me_gift_cards_index,
+        )
+        .get(
+            "/customers/me/store_credits",
+            Access::Customer,
+            surfaces::store::account::customer_me_store_credits_index,
+        )
+        .get(
             "/customers/me/digital_links",
             Access::Customer,
             surfaces::store::digital::customer_me_digital_links,
@@ -160,6 +170,16 @@ pub fn build_router(state: AppState) -> Router {
             "/carts/{id}/discount_codes/{code}",
             Access::Purchase,
             surfaces::store::cart_remove_code,
+        )
+        .post(
+            "/carts/{id}/store_credits",
+            Access::Customer,
+            surfaces::store::cart_apply_store_credit,
+        )
+        .delete(
+            "/carts/{id}/store_credits",
+            Access::Customer,
+            surfaces::store::cart_remove_store_credit,
         )
         .post(
             "/carts/{id}/associate",
@@ -613,6 +633,56 @@ pub fn build_router(state: AppState) -> Router {
             "/exports/{id}",
             Access::AnyPermission(&["read_products", "read_customers"]),
             surfaces::admin::imports::exports_destroy,
+        )
+        .get(
+            "/gift_cards",
+            Access::Permission(PermissionKey::from_static("read_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_index,
+        )
+        .post(
+            "/gift_cards",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_create,
+        )
+        .get(
+            "/gift_cards/{id}",
+            Access::Permission(PermissionKey::from_static("read_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_show,
+        )
+        .patch(
+            "/gift_cards/{id}",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_update,
+        )
+        .post(
+            "/gift_cards/{id}/cancel",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_cancel,
+        )
+        .delete(
+            "/gift_cards/{id}",
+            Access::Permission(PermissionKey::from_static("write_gift_cards")),
+            surfaces::admin::loyalty::gift_cards_destroy,
+        )
+        .get(
+            "/store_credits",
+            Access::Permission(PermissionKey::from_static("read_store_credits")),
+            surfaces::admin::loyalty::store_credits_index,
+        )
+        .get(
+            "/customers/{id}/store_credits",
+            Access::Permission(PermissionKey::from_static("read_store_credits")),
+            surfaces::admin::customers::customer_store_credits_index,
+        )
+        .post(
+            "/customers/{id}/store_credits",
+            Access::Permission(PermissionKey::from_static("write_store_credits")),
+            surfaces::admin::loyalty::store_credits_create,
+        )
+        .delete(
+            "/customers/{id}/store_credits/{credit_id}",
+            Access::Permission(PermissionKey::from_static("write_store_credits")),
+            surfaces::admin::loyalty::store_credits_destroy,
         )
         .get(
             "/webhook_endpoints",

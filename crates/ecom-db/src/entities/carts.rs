@@ -48,6 +48,7 @@ pub struct Model {
     pub created_at: String,
     pub updated_at: String,
     pub metadata: Json,
+    pub stored_value_lost: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

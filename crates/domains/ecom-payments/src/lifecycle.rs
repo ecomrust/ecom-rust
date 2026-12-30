@@ -692,10 +692,30 @@ impl Payments {
         let read = "SELECT payment_id, amount, currency, status, outcome_unknown, attempts, provider_reference, \
                     CASE WHEN submitted_at IS NULL THEN 0 ELSE 1 END AS submitted FROM refunds WHERE store_id = $1 AND id = $2";
         let missing = || err("not_found", "refund was not found");
-        let tx = self.db.begin(ctx).await.map_err(internal)?;
+        let mut tx = self.db.begin(ctx).await.map_err(internal)?;
         let row = sql::one(&tx, read, args![id]).await?.ok_or_else(missing)?;
         let (_, p) = locked(&tx, sql::id(&tx, &row, "payment_id")?).await?;
         let amount = sql::money(&tx, &row, "amount", sql::currency(&row)?)?;
+        if p.provider == crate::store_credit::PROVIDER {
+            let settled = sql::exec(
+                &tx,
+                "UPDATE refunds SET status = 'completed', submitted_at = now(), attempts = attempts + 1, provider_reference = $3, \
+                 updated_at = now() WHERE store_id = $1 AND id = $2 AND status = 'requested'",
+                args![id, id.to_string()],
+            )
+            .await?;
+            if settled == 1 {
+                let source = sql::one(&tx, "SELECT store_credit_id FROM payments WHERE store_id = $1 AND id = $2", args![p.id])
+                    .await?
+                    .ok_or_else(not_found)?;
+                let draw = crate::store_credit::draw_of(sql::id(&tx, &source, "store_credit_id")?, amount);
+                ports.pricing.store_credit_credit(&mut tx, &draw, p.id, id).await?;
+                ports.order.refresh_payment_status(&mut tx, p.order).await?;
+            }
+            let status = sql::get(&sql::one(&tx, read, args![id]).await?.ok_or_else(missing)?, "status")?;
+            tx.commit().await.map_err(internal)?;
+            return Ok((amount, status, false));
+        }
         // Each retry waits as many minutes as attempts were made, whichever queued job runs first.
         let due = match tx.dialect() {
             Dialect::Postgres => "updated_at <= now() - attempts * interval '1 minute' + interval '5 seconds'",

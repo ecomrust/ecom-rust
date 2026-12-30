@@ -101,7 +101,7 @@ fn secrets(info: &ProviderInfo, given: BTreeMap<String, String>, stored: &BTreeM
     Ok(out)
 }
 
-const COLUMNS: &str = "SELECT id, name, description, provider, active FROM payment_methods WHERE store_id = $1 AND deleted_at IS NULL";
+const COLUMNS: &str = "SELECT id, name, description, provider, active FROM payment_methods WHERE store_id = $1 AND deleted_at IS NULL AND provider <> 'store_credit'";
 
 fn method_of(tx: &Tx, row: &QueryResult) -> Res<Method> {
     Ok(Method {

@@ -200,7 +200,18 @@ fn add_totals(
     }
     let zero = ecom_types::Money::zero(c);
     let mut due = if settled { zero } else { money(total, c)? };
-    for p in payments.iter().filter(|p| matches!(p.status.as_str(), "pending" | "completed")) {
+    let (mut gift, mut credit) = (zero, zero);
+    let held = totals.gift_card.as_ref().map(|g| g.store_credit);
+    for p in payments {
+        let taken = matches!(p.status.as_str(), "pending" | "completed");
+        if let Some(source) = p.store_credit_id
+            && (taken || p.status == "checkout")
+        {
+            let sum = if Some(source) == held { &mut gift } else { &mut credit };
+            *sum = sum.checked_add(money(&p.amount, c)?).map_err(|_| ApiError::internal())?;
+        } else if !taken {
+            continue;
+        }
         due = due.checked_sub(money(&p.amount, c)?).map_err(|_| ApiError::internal())?;
     }
     if due.amount < zero.amount {
@@ -214,6 +225,8 @@ fn add_totals(
     body["fee_total"] = json!(totals.fee_total);
     body["included_tax_total"] = json!(totals.included_tax_total);
     body["additional_tax_total"] = json!(totals.additional_tax_total);
+    body["gift_card_total"] = json!(amount(gift));
+    body["store_credit_total"] = json!(amount(credit));
     body["amount_due"] = json!(amount(due));
     body["discounts"] = discounts.iter().map(|(d, v)| json!({ "id": d.id, "label": d.label, "amount": amount(*v) })).collect();
     body["fees"] = rows.fees.iter().map(|f| json!({ "id": f.id, "label": f.label, "amount": f.amount })).collect();
@@ -263,7 +276,9 @@ pub async fn cart_response(
         "items": cart.items.iter().map(line_json).collect::<Vec<_>>(),
         "payments": payments.iter().map(payment_json).collect::<Vec<_>>(),
         "fulfillments": fulfillments.collect::<Vec<_>>(),
-        "discount_codes": cart.totals.codes.iter().map(|c| json!({ "code": c.code, "status": c.status })).collect::<Vec<_>>(),
+        "discount_codes": cart.totals.codes.iter().map(|c| json!({ "code": c.code, "status": c.status }))
+            .chain(cart.totals.gift_card.iter().map(|g| json!({ "code": g.code, "status": "applied", "kind": "gift_card" })))
+            .collect::<Vec<_>>(),
     });
     add_totals(&mut body, &cart.totals, &cart.currency, &cart.total, &payments, false)?;
     Ok(axum::Json(body))

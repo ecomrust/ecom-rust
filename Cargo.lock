@@ -1921,6 +1921,7 @@ dependencies = [
  "ecom-kernel",
  "ecom-test-support",
  "ecom-types",
+ "rand 0.8.8",
  "rust_decimal",
  "sea-orm",
  "serde",

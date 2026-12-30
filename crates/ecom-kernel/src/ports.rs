@@ -544,6 +544,32 @@ pub mod dto {
         pub status: String,
     }
 
+    /// An amount drawn from one store credit to pay a purchase.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StoreCreditDraw {
+        pub store_credit: Uuid,
+        pub amount: String,
+        pub currency: String,
+    }
+
+    /// The cart stored value is applied to.
+    #[derive(Clone, Debug)]
+    pub struct StoredValuePurchase {
+        pub cart: Uuid,
+        pub total: String,
+        pub currency: String,
+        pub customer: Option<Uuid>,
+    }
+
+    /// The gift card held by a purchase.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HeldGiftCard {
+        pub id: Uuid,
+        pub code: String,
+        pub store_credit: Uuid,
+        pub customer: Option<Uuid>,
+    }
+
     /// What copying a purchase needs from its caller.
     #[derive(Clone, Debug, Default)]
     pub struct CopyMaps {
@@ -928,6 +954,68 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, owner);
         Ok(())
     }
+    /// Hold the gift card behind `code` for the cart. `None` when no gift card has that code.
+    /// Applying the held card again returns the same draw. The caller has locked the cart.
+    async fn apply_gift_card(&self, tx: &mut Tx, purchase: &dto::StoredValuePurchase, code: &str, shopper: Option<Uuid>) -> Result<Option<dto::StoreCreditDraw>, WorkflowError> {
+        let _ = (tx, purchase, code, shopper);
+        Ok(None)
+    }
+    /// Release the cart's gift card hold when it matches `code`, or any hold when `code` is `None`.
+    async fn remove_gift_card(&self, tx: &mut Tx, cart: Uuid, code: Option<&str>) -> Result<bool, WorkflowError> {
+        let _ = (tx, cart, code);
+        Ok(false)
+    }
+    /// The cart holding the gift card behind `code`, if any.
+    async fn gift_card_holder(&self, tx: &Tx, code: &str) -> Result<Option<Uuid>, WorkflowError> {
+        let _ = (tx, code);
+        Ok(None)
+    }
+    /// The gift card held by a cart, its draft, or an order.
+    async fn held_gift_card(&self, tx: &Tx, owner: PurchaseRef) -> Result<Option<dto::HeldGiftCard>, WorkflowError> {
+        let _ = (tx, owner);
+        Ok(None)
+    }
+    /// Fit the cart's gift card hold to its total. `None` when the cart holds no gift card;
+    /// otherwise the draws that now pay for it.
+    async fn resize_gift_card(&self, tx: &mut Tx, purchase: &dto::StoredValuePurchase) -> Result<Option<Vec<dto::StoreCreditDraw>>, WorkflowError> {
+        let _ = (tx, purchase);
+        Ok(None)
+    }
+    /// The customer's store credit that can pay the cart's total, oldest first.
+    async fn plan_store_credit(&self, tx: &mut Tx, purchase: &dto::StoredValuePurchase) -> Result<Vec<dto::StoreCreditDraw>, WorkflowError> {
+        let _ = (tx, purchase);
+        Err(missing("PricingPort"))
+    }
+    /// Lock the drawn credits and refuse draws their balances no longer cover.
+    async fn check_store_credit(&self, tx: &mut Tx, draws: &[dto::StoreCreditDraw]) -> Result<(), WorkflowError> {
+        let _ = (tx, draws);
+        Ok(())
+    }
+    /// Move a discarded draft's gift card hold back to its cart.
+    async fn return_gift_card(&self, tx: &mut Tx, draft: Uuid, cart: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, draft, cart);
+        Ok(())
+    }
+    /// Spend store credit on `payment` and return the authorization code. Safe to repeat.
+    async fn store_credit_capture(&self, tx: &mut Tx, draw: &dto::StoreCreditDraw, payment: Uuid) -> Result<String, WorkflowError> {
+        let _ = (tx, draw, payment);
+        Err(missing("PricingPort"))
+    }
+    /// Give back the store credit `payment` spent. Safe to repeat.
+    async fn store_credit_void(&self, tx: &mut Tx, credit: Uuid, payment: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, credit, payment);
+        Err(missing("PricingPort"))
+    }
+    /// Return part of what `payment` spent. Safe to repeat for one refund.
+    async fn store_credit_credit(&self, tx: &mut Tx, draw: &dto::StoreCreditDraw, payment: Uuid, refund: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, draw, payment, refund);
+        Err(missing("PricingPort"))
+    }
+    /// Remove a customer's store credit before the customer is deleted. The caller holds the customer lock.
+    async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, customer);
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -962,6 +1050,17 @@ pub trait CartPort: Send + Sync {
     ) -> Result<(), WorkflowError> {
         let _ = (db, ports, ctx, id, payment);
         Err(missing("CartPort"))
+    }
+    /// Release the gift card held by `cart` so another purchase or staff can use it.
+    /// Fails with `gift_card_held_by_another_order` while the cart is completing or holds a payment.
+    async fn release_gift_card(&self, tx: &mut Tx, cart: Uuid, gift_card: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, cart, gift_card);
+        Err(missing("CartPort"))
+    }
+    /// Record that the cart's applied stored value shrank without the shopper asking.
+    async fn lose_stored_value(&self, tx: &mut Tx, cart: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, cart);
+        Ok(())
     }
     /// Detach a customer's carts, locking them in id order and discarding abandoned drafts.
     /// Fails with `customer_has_orders` while a checkout is live.
@@ -1074,6 +1173,28 @@ pub trait PaymentPort: Send + Sync {
     /// Undo capture or void claims that were never sent. The caller holds the order lock.
     async fn release_stale_claims(&self, tx: &mut Tx, owner: Uuid) -> Result<(), WorkflowError> {
         let _ = (tx, owner);
+        Ok(())
+    }
+    /// Replace the owner's checkout store credit payments with one payment per draw.
+    /// The caller has locked the owner.
+    async fn set_store_credit(&self, tx: &mut Tx, owner: PurchaseRef, draws: &[dto::StoreCreditDraw]) -> Result<Vec<Uuid>, WorkflowError> {
+        let _ = (tx, owner, draws);
+        Err(missing("PaymentPort"))
+    }
+    /// The store credit draws of the owner's live payments.
+    async fn store_credit_draws(&self, tx: &Tx, owner: PurchaseRef) -> Result<Vec<dto::StoreCreditDraw>, WorkflowError> {
+        let _ = (tx, owner);
+        Ok(Vec::new())
+    }
+    /// Drop checkout payments drawn on `credit`. Locks their carts, so call it before locking the credit.
+    async fn invalidate_store_credit_draws(&self, tx: &mut Tx, ports: &Ports, credit: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, ports, credit);
+        Ok(())
+    }
+    /// Void the store credit a draft spent and ready the same draws for another attempt.
+    /// The caller holds the draft and payment locks.
+    async fn reopen_store_credit(&self, tx: &mut Tx, order: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, order);
         Ok(())
     }
     /// Bring the order's checkout payment in line with the order total and require full coverage.
