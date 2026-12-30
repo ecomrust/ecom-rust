@@ -452,6 +452,26 @@ impl ApiError {
                 "currency_mismatch",
                 "Currency does not match",
             ),
+            code @ ("quantity_exceeds_returnable"
+            | "outside_return_window"
+            | "not_shipped"
+            | "item_not_on_order"
+            | "no_items_to_return"
+            | "not_approved"
+            | "not_received"
+            | "not_approvable"
+            | "not_cancelable"
+            | "already_received"
+            | "invalid_quantity"
+            | "item_not_on_record"
+            | "refund_amount_required"
+            | "refund_exceeds_balance"
+            | "refund_exceeds_paid"
+            | "no_refundable_payments"
+            | "customer_required"
+            | "order_canceled") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The return request is invalid")
+            }
             "plugin_fee_not_editable" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "plugin_fee_not_editable",

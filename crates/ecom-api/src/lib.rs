@@ -222,6 +222,21 @@ pub fn build_router(state: AppState) -> Router {
             Access::Purchase,
             surfaces::store::order_cancel,
         )
+        .get(
+            "/orders/{id}/returns",
+            Access::Purchase,
+            surfaces::store::returns::returns_index,
+        )
+        .post(
+            "/orders/{id}/returns",
+            Access::Customer,
+            surfaces::store::returns::returns_create,
+        )
+        .get(
+            "/return_reasons",
+            Access::Storefront,
+            surfaces::store::returns::return_reasons_index,
+        )
         .finish();
     let admin = SurfaceRouter::new(Surface::Admin, state.clone())
         .layer_group(Group::Public)
@@ -713,6 +728,41 @@ pub fn build_router(state: AppState) -> Router {
             "/orders/{id}/fulfillments/{fulfillment_id}/cancel",
             Access::Permission(PermissionKey::from_static("write_fulfillments")),
             surfaces::admin::fulfillments::fulfillments_cancel,
+        )
+        .get(
+            "/orders/{id}/returns",
+            Access::Permission(PermissionKey::from_static("read_orders")),
+            surfaces::admin::returns::returns_index,
+        )
+        .post(
+            "/orders/{id}/returns",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::returns::returns_create,
+        )
+        .post(
+            "/orders/{id}/returns/{rid}/approve",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::returns::returns_approve,
+        )
+        .post(
+            "/orders/{id}/returns/{rid}/receive",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::returns::returns_receive,
+        )
+        .post(
+            "/orders/{id}/returns/{rid}/refund",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::returns::returns_refund,
+        )
+        .post(
+            "/orders/{id}/returns/{rid}/cancel",
+            Access::Permission(PermissionKey::from_static("write_orders")),
+            surfaces::admin::returns::returns_cancel,
+        )
+        .get(
+            "/return_reasons",
+            Access::Permission(PermissionKey::from_static("read_settings")),
+            surfaces::admin::returns::return_reasons_index,
         )
         .get(
             "/media/{id}",
