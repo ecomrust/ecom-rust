@@ -254,7 +254,7 @@ async fn links(tx: &Tx, ports: &Ports, rows: Vec<QueryResult>) -> Result<Vec<Dig
             Some(covered) => *covered,
             None => {
                 let covered = match ports.order.state(tx, order_id).await {
-                    Ok(state) => state.status == "placed" && !state.unpaid,
+                    Ok(state) => state.status == "placed" && state.funds_held,
                     Err(err) if err.code == "not_found" => false,
                     Err(err) => return Err(err),
                 };
@@ -387,7 +387,7 @@ pub(crate) async fn auto_fulfill(f: &Fulfillment, tenant: &TenantContext, ports:
     }
     let mut tx = f.db.begin(tenant).await.map_err(sql::db_err)?;
     let state = ports.order.lock(&mut tx, order).await?;
-    if state.status != "placed" || state.unpaid {
+    if state.status != "placed" || !state.funds_held {
         return Ok(());
     }
     for found in order_fulfillments(&tx, order).await? {

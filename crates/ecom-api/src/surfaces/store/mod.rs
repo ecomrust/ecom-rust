@@ -593,7 +593,6 @@ pub struct FulfillmentChoice {
     #[schema(value_type = Option<String>)]
     pub selected_delivery_rate_id: Option<Uuid>,
     /// Where the shopper collects this fulfillment.
-    #[serde(alias = "preferred_stock_location_id")]
     #[schema(value_type = Option<String>)]
     pub pickup_location_id: Option<Uuid>,
 }

@@ -221,8 +221,7 @@ async fn available_count(tx: &Tx, variant: Uuid) -> Result<i32, WorkflowError> {
         .map_or(0, |count| count.available))
 }
 
-// shortcut: counts only the default location, where reserve and allocate take stock;
-// widen with them when checkout routes stock to other locations.
+/// Counts at the default location, plus the best single location a shopper can buy from.
 async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockCount>, WorkflowError> {
     let mut out = HashMap::new();
     let dialect = tx.dialect();
@@ -238,7 +237,8 @@ async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockC
         let list = (2..chunk.len() + 2).map(param).collect::<Vec<_>>().join(", ");
         // Expired cart holds stay counted in reserved_count until their level is next locked.
         let sql = format!(
-            "SELECT l.variant_id, COALESCE(SUM(l.count_on_hand), 0){cast} AS on_hand, \
+            "SELECT l.variant_id, CASE WHEN s.is_default THEN 1 ELSE 0 END AS at_default, \
+             COALESCE(SUM(l.count_on_hand), 0){cast} AS on_hand, \
              COALESCE(SUM(l.count_on_hand - l.allocated_count - l.reserved_count + COALESCE(( \
                SELECT SUM(r.quantity) FROM stock_reservations r \
                WHERE r.store_id = l.store_id AND r.stock_level_id = l.id \
@@ -247,8 +247,13 @@ async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockC
              FROM stock_levels l JOIN stock_locations s \
              ON s.store_id = l.store_id AND s.id = l.stock_location_id \
              WHERE l.store_id = {} AND l.variant_id IN ({list}) \
-             AND l.deleted_at IS NULL AND s.is_default AND s.seller_id IS NULL \
-             AND s.deleted_at IS NULL GROUP BY l.variant_id",
+             AND l.deleted_at IS NULL AND s.seller_id IS NULL AND s.deleted_at IS NULL \
+             AND (s.is_default OR (s.active AND s.pickup_enabled AND EXISTS ( \
+               SELECT 1 FROM delivery_method_stock_locations p JOIN delivery_methods m \
+               ON m.store_id = p.store_id AND m.id = p.delivery_method_id \
+               WHERE p.store_id = s.store_id AND p.stock_location_id = s.id \
+               AND m.fulfillment_type = 'pickup' AND m.active AND m.storefront_visible AND m.deleted_at IS NULL))) \
+             GROUP BY l.variant_id, s.id, s.is_default",
             param(1)
         );
         let values: Vec<sea_orm::Value> = std::iter::once(tx.store_id())
@@ -265,13 +270,14 @@ async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockC
                 .map_err(|e| WorkflowError::new("internal_error", e))?;
             let on_hand: i64 = row.try_get("", "on_hand").map_err(db_err)?;
             let available: i64 = row.try_get("", "available").map_err(db_err)?;
-            out.insert(
-                id,
-                StockCount {
-                    on_hand: on_hand as i32,
-                    available: available.max(0) as i32,
-                },
-            );
+            let at_default: i32 = row.try_get("", "at_default").map_err(db_err)?;
+            let available = available.max(0) as i32;
+            let count = out.entry(id).or_insert_with(StockCount::default);
+            if at_default == 1 {
+                count.on_hand = on_hand as i32;
+                count.available = available;
+            }
+            count.shopper_available = count.shopper_available.max(available);
         }
     }
     for variant in variants {

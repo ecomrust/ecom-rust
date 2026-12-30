@@ -904,3 +904,59 @@ async fn preferred_stock_location_replay() {
     let (status, out) = shop.store("PATCH", &path, &token, Some(json!({"delivery_method_id": method, "preferred_stock_location_id": b}))).await;
     assert_eq!((status, &out["error"]["code"]), (422, &json!("delivery_unavailable")));
 }
+
+#[tokio::test]
+async fn pickup_only_stock_can_be_bought() {
+    let shop = Shop::new().await;
+    let product = shop.ok("POST", "/products", Some(json!({"name": "Kettle", "stock": 0, "price": {"amount": "20", "currency": "USD"}}))).await;
+    let pid = product["id"].as_str().unwrap();
+    shop.ok("POST", &format!("/products/{pid}/activate"), Some(json!({}))).await;
+    let variant = &product["default_variant_id"];
+    let spot = shop.pickup_spot("Shop", variant, 3).await;
+    let shown = format!("/products/{pid}");
+    // A location no pickup method offers sells nothing.
+    assert_eq!(shop.store("GET", &shown, "", None).await.1["in_stock"], false);
+    let method = shop.pickup_method(&[&spot], "0").await;
+    let (_, seen) = shop.store("GET", &shown, "", None).await;
+    assert_eq!(seen["in_stock"], true, "{seen}");
+    assert_eq!(seen["variants"][0]["purchasable"], true);
+    let staff = shop.ok("GET", &shown, None).await;
+    assert_eq!(staff["variants"][0]["stock"], 0);
+    assert_eq!(staff["variants"][0]["available_stock"], 0);
+    assert_eq!(staff["variants"][0]["in_stock"], false);
+
+    let (_, created) = shop.store("POST", "/carts", "", Some(json!({}))).await;
+    let path = format!("/carts/{}", created["id"].as_str().unwrap());
+    let token = created["token"].as_str().unwrap();
+    let items = format!("{path}/items");
+    let (status, out) = shop.store("POST", &items, token, Some(json!({"variant_id": variant, "quantity": 4}))).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("out_of_stock")), "{out}");
+    let cart = shop.on(token, "POST", &items, json!({"variant_id": variant, "quantity": 1})).await;
+    let line = format!("{items}/{}", cart["items"][0]["id"].as_str().unwrap());
+    let cart = shop.on(token, "PATCH", &path, json!({"email": "buyer@example.com"})).await;
+    assert!(!cart["requirements"].to_string().contains("out_of_stock"), "{cart}");
+    shop.on(token, "PATCH", &line, json!({"quantity": 2})).await;
+    shop.on(token, "POST", &items, json!({"variant_id": variant, "quantity": 1})).await;
+
+    // Shipping still draws on the default location.
+    let (status, out) = shop.store("PATCH", &path, token, Some(json!({"shipping_address": {"city": "Austin", "country_code": "US"}}))).await;
+    assert_eq!(status, 422, "{out}");
+
+    let cart = shop.on(token, "PATCH", &path, json!({"delivery_method_id": method, "preferred_stock_location_id": spot})).await;
+    assert_eq!(cart["requirements"], json!([{"code": "payment_required", "step": "payment"}]), "{cart}");
+    shop.on(token, "POST", &format!("{path}/payments"), json!({})).await;
+    let order = shop.on(token, "POST", &format!("{path}/complete"), json!({})).await["order"].clone();
+    assert_eq!(order["fulfillments"][0]["stock_location_id"], spot.as_str());
+    assert_eq!(shop.store("GET", &shown, "", None).await.1["in_stock"], false);
+}
+
+#[tokio::test]
+async fn pickup_stock_policy_is_local_only() {
+    let shop = Shop::new().await;
+    let spot = shop.ok("POST", "/stock_locations", Some(json!({"name": "Shop", "city": "Austin", "pickup_enabled": true}))).await;
+    assert_eq!(spot["pickup_stock_policy"], "local");
+    let path = format!("/stock_locations/{}", spot["id"].as_str().unwrap());
+    assert_eq!(shop.admin("PATCH", &path, Some(json!({"pickup_stock_policy": "any"}))).await.0, 422);
+    assert_eq!(shop.admin("POST", "/stock_locations", Some(json!({"name": "Other", "pickup_stock_policy": "any"}))).await.0, 422);
+    assert_eq!(shop.ok("PATCH", &path, Some(json!({"pickup_stock_policy": "local"}))).await["pickup_stock_policy"], "local");
+}

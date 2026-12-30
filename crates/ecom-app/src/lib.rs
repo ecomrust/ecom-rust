@@ -258,7 +258,7 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         }
     });
     let ports = kernel.ports.clone();
-    jobs.subscribe("fulfillment.auto_fulfill", &[ORDER_PLACED], move |ctx| {
+    let auto_fulfill = move |ctx: ecom_jobs::JobCtx| {
         let ports = ports.clone();
         async move {
             let order = id(&ctx.payload["order_id"])?;
@@ -268,7 +268,10 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .await
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
-    });
+    };
+    use ecom_kernel::ports::AUTO_FULFILL;
+    jobs.handle(AUTO_FULFILL, auto_fulfill.clone());
+    jobs.subscribe(AUTO_FULFILL, &[ORDER_PLACED], auto_fulfill);
     let ports = kernel.ports.clone();
     jobs.subscribe("fulfillment.send_digital_links", &[FULFILLMENT_FULFILLED], move |ctx| {
         let ports = ports.clone();

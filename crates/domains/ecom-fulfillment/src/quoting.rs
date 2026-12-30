@@ -42,6 +42,7 @@ struct Inputs {
     /// Physical lines.
     lines: Vec<Line>,
     digital: Option<(Method, Money)>,
+    downloads: Vec<Uuid>,
     method: Option<Uuid>,
     /// The pickup location the shopper chose.
     pickup: Option<Uuid>,
@@ -225,6 +226,11 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
             put(format!("{}:{}", line.id, line.quantity));
         }
     }
+    if digital.is_none() {
+        for line in &downloads {
+            put(format!("download:{}", line.id));
+        }
+    }
     for (method, cost) in &offers {
         put(format!(
             "{}:{}:{}:{:?}",
@@ -252,6 +258,7 @@ async fn inputs(tx: &Tx, cart: Uuid) -> Result<Inputs> {
         address,
         lines,
         digital,
+        downloads: downloads.iter().map(|l| l.id).collect(),
         method,
         pickup,
         location,
@@ -522,11 +529,9 @@ fn rate_view(tx: &Tx, row: &QueryResult) -> Result<DeliveryRateView> {
 pub(crate) async fn fulfillments(tx: &Tx, owner: Uuid) -> Result<Vec<FulfillmentView>> {
     let rows = all(
         tx,
-        "SELECT r.id, r.fulfillment_id, r.delivery_method_id, r.name, r.cost, r.currency, r.selected, \
-         r.estimated_delivery_date, COALESCE(m.fulfillment_type, 'shipping') AS fulfillment_type \
-         FROM delivery_rates r LEFT JOIN delivery_methods m ON m.store_id = r.store_id AND m.id = r.delivery_method_id \
-         WHERE r.store_id = $1 AND (r.cart_id = $2 OR r.order_id = $2) \
-         ORDER BY r.fulfillment_id, r.cost, r.name, r.id",
+        "SELECT id, fulfillment_id, delivery_method_id, name, cost, currency, selected, estimated_delivery_date, \
+         fulfillment_type FROM delivery_rates WHERE store_id = $1 AND (cart_id = $2 OR order_id = $2) \
+         ORDER BY fulfillment_id, cost, name, id",
         vec![owner.into()],
     )
     .await?;
@@ -579,6 +584,7 @@ pub(crate) async fn plan(
     )
     .await?;
     let (mut chosen, mut download) = (None, None);
+    let meta = json!({ "lines": inputs.downloads });
     for parcel in &plan.parcels {
         let digital = parcel.fulfillment_type == "digital";
         let previous = before.iter().find(|f| (f.fulfillment_type == "digital") == digital);
@@ -597,8 +603,8 @@ pub(crate) async fn plan(
                 tx,
                 "INSERT INTO delivery_rates (id, store_id, cart_id, fulfillment_id, stock_location_id, \
                  delivery_profile_id, delivery_method_id, name, cost, currency, selected, \
-                 estimated_delivery_date, created_at, updated_at) \
-                 VALUES ($2, $1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), now())",
+                 estimated_delivery_date, fulfillment_type, metadata, created_at, updated_at) \
+                 VALUES ($2, $1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now(), now())",
                 vec![
                     id.into(),
                     cart.into(),
@@ -611,6 +617,8 @@ pub(crate) async fn plan(
                     parcel.currency.as_str().into(),
                     selected.into(),
                     rate.estimated_delivery_date.clone().into(),
+                    parcel.fulfillment_type.as_str().into(),
+                    (&meta).into(),
                 ],
             )
             .await?;
@@ -715,6 +723,69 @@ pub(crate) async fn requirements(tx: &Tx, cart: Uuid) -> Result<Vec<Requirement>
     Ok(vec![need(code)])
 }
 
+/// The cart lines a stored quote delivered digitally, or `None` without a snapshot.
+pub(crate) async fn quoted_downloads(tx: &Tx, owner: Uuid) -> Result<Option<Vec<Uuid>>> {
+    let Some(row) = one(
+        tx,
+        "SELECT metadata::text AS metadata FROM delivery_rates WHERE store_id = $1 \
+         AND (cart_id = $2 OR order_id = $2) LIMIT 1",
+        vec![owner.into()],
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let meta = sql::json(&row, "metadata")?;
+    Ok(serde_json::from_value(meta["lines"].clone()).ok())
+}
+
+/// Whether the stored quote delivers every line of the cart to a known place.
+pub(crate) async fn keeps_quote(tx: &Tx, cart: Uuid) -> Result<bool> {
+    let Some(row) = one(
+        tx,
+        "SELECT ship_address_id, preferred_stock_location_id, delivery_method_id, \
+         (SELECT o.id FROM orders o WHERE o.store_id = $1 AND o.cart_id = $2 LIMIT 1) AS draft \
+         FROM carts WHERE store_id = $1 AND id = $2",
+        vec![cart.into()],
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    if sql::opt_id(&row, "delivery_method_id")?.is_none() {
+        return Ok(false);
+    }
+    let owner = sql::opt_id(&row, "draft")?.unwrap_or(cart);
+    let views = fulfillments(tx, owner).await?;
+    if views.is_empty() || views.iter().any(|f| f.selected_delivery_rate_id.is_none()) {
+        return Ok(false);
+    }
+    match views
+        .iter()
+        .find(|f| f.fulfillment_type != "digital")
+        .map(|f| f.fulfillment_type.as_str())
+    {
+        Some("shipping") => Ok(sql::opt_id(&row, "ship_address_id")?.is_some()),
+        Some("pickup") => Ok(sql::opt_id(&row, "preferred_stock_location_id")?.is_some()),
+        Some(_) => Ok(false),
+        None => {
+            let downloads = quoted_downloads(tx, owner).await?.unwrap_or_default();
+            for line in all(
+                tx,
+                "SELECT id FROM line_items WHERE store_id = $1 AND cart_id = $2",
+                vec![cart.into()],
+            )
+            .await?
+            {
+                if !downloads.contains(&sql::id(&line, "id")?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
 pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> {
     let at = one(
         tx,
@@ -726,22 +797,42 @@ pub(crate) async fn stock_lines(tx: &Tx, owner: Uuid) -> Result<Vec<StockLine>> 
     .map(|row| sql::opt_id(&row, "at"))
     .transpose()?
     .flatten();
-    all(
+    let mut snapshot = quoted_downloads(tx, owner).await?;
+    if snapshot.is_none()
+        && let Some(draft) = one(tx, "SELECT id FROM orders WHERE store_id = $1 AND cart_id = $2 LIMIT 1", vec![owner.into()]).await?
+    {
+        snapshot = quoted_downloads(tx, sql::id(&draft, "id")?).await?;
+    }
+    let mut out = Vec::new();
+    for row in all(
         tx,
-        "SELECT variant_id, quantity FROM line_items \
-         WHERE store_id = $1 AND (cart_id = $2 OR order_id = $2) ORDER BY id",
+        "SELECT l.id, l.order_id, l.source_line_item_id, l.variant_id, l.quantity, COALESCE(d.kind, 'shipping') AS kind FROM line_items l \
+         LEFT JOIN products p ON p.store_id = l.store_id AND p.id = l.product_id \
+         LEFT JOIN delivery_profiles d ON d.store_id = p.store_id AND d.id = p.delivery_profile_id \
+         WHERE l.store_id = $1 AND (l.cart_id = $2 OR l.order_id = $2) ORDER BY l.id",
         vec![owner.into()],
     )
     .await?
-    .iter()
-    .map(|row| {
-        Ok(StockLine {
-            variant_id: sql::id(row, "variant_id")?,
-            quantity: sql::int(row, "quantity")?,
+    {
+        let current = sql::text(&row, "kind")? == "digital";
+        let digital = match (&snapshot, sql::opt_id(&row, "order_id")?) {
+            (Some(lines), Some(_)) => match sql::opt_id(&row, "source_line_item_id")? {
+                Some(source) => lines.contains(&source),
+                None => current,
+            },
+            (Some(lines), None) => current || lines.contains(&sql::id(&row, "id")?),
+            (None, _) => current,
+        };
+        if digital {
+            continue;
+        }
+        out.push(StockLine {
+            variant_id: sql::id(&row, "variant_id")?,
+            quantity: sql::int(&row, "quantity")?,
             location_id: at,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

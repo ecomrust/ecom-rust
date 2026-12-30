@@ -109,7 +109,7 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     }
     let lines = all(
         tx,
-        "SELECT l.id, l.variant_id, l.quantity, COALESCE(d.kind, 'shipping') AS kind FROM line_items l \
+        "SELECT l.id, l.source_line_item_id, l.variant_id, l.quantity, COALESCE(d.kind, 'shipping') AS kind FROM line_items l \
          LEFT JOIN products p ON p.store_id = l.store_id AND p.id = l.product_id \
          LEFT JOIN delivery_profiles d ON d.store_id = p.store_id AND d.id = p.delivery_profile_id \
          WHERE l.store_id = $1 AND l.order_id = $2 AND l.quantity > 0 ORDER BY l.id",
@@ -130,9 +130,19 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
     )
     .await?
     .ok_or_else(missing_order)?;
+    // A quoted order keeps the delivery it was priced with.
+    let snapshot = crate::quoting::quoted_downloads(tx, order).await?;
     let (mut physical, mut downloads) = (Vec::new(), Vec::new());
     for line in &lines {
-        if sql::text(line, "kind")? == "digital" { downloads.push(line) } else { physical.push(line) }
+        let digital = match (&snapshot, sql::opt_id(line, "source_line_item_id")?) {
+            (Some(quoted), Some(source)) => quoted.contains(&source),
+            _ => sql::text(line, "kind")? == "digital",
+        };
+        if digital {
+            downloads.push(line)
+        } else {
+            physical.push(line)
+        }
     }
     let mut sequence = 0;
     for (kind, lines) in [("shipping", physical), ("digital", downloads)] {
@@ -146,10 +156,9 @@ async fn ensure(tx: &Tx, order: Uuid, finalized: bool) -> Result<()> {
         let rate = one(
             tx,
             &format!(
-                "SELECT r.fulfillment_id, r.delivery_profile_id FROM delivery_rates r \
-                 LEFT JOIN delivery_methods m ON m.store_id = r.store_id AND m.id = r.delivery_method_id \
-                 WHERE r.store_id = $1 AND r.order_id = $2 AND COALESCE(m.fulfillment_type, 'shipping') {} 'digital' \
-                 ORDER BY r.selected DESC, r.id LIMIT 1",
+                "SELECT fulfillment_id, delivery_profile_id FROM delivery_rates \
+                 WHERE store_id = $1 AND order_id = $2 AND fulfillment_type {} 'digital' \
+                 ORDER BY selected DESC, id LIMIT 1",
                 if digital { "=" } else { "<>" }
             ),
             vec![order.into()],
@@ -777,7 +786,8 @@ pub async fn fulfill(
         }
         _ => return Err(refused("cannot_fulfill", "fulfillment cannot be fulfilled")),
     }
-    if state.unpaid {
+    let digital = f.fulfillment_type == "digital";
+    if state.unpaid || (digital && !state.funds_held) {
         return Err(refused("order_not_paid", "order is not paid"));
     }
     let ship = requested(&f, input.items.as_deref())?;
@@ -796,7 +806,10 @@ pub async fn fulfill(
         split_off(tx, &state, &f, &ship).await?;
         f = load(tx, order, id).await?;
     }
-    ports.inventory.ship(tx, order, id, &stock(&f)).await?;
+    // Digital units hold no stock, even if the product became physical since.
+    if !digital {
+        ports.inventory.ship(tx, order, id, &stock(&f)).await?;
+    }
     if number.is_some() || carrier.is_some() {
         upsert_delivery(tx, &f, number, carrier.map(Some)).await?;
     }
@@ -807,7 +820,7 @@ pub async fn fulfill(
         vec![id.into()],
     )
     .await?;
-    if f.fulfillment_type == "digital" {
+    if digital {
         crate::digital::issue(tx, &f).await?;
     }
     set_status(tx, id, "fulfilled", "fulfilled_at").await?;
@@ -951,10 +964,12 @@ pub async fn cancel_fulfillment(
     if state.status != "placed" {
         return Err(refused("order_not_placed", "order is not placed"));
     }
-    ports
-        .inventory
-        .deallocate(tx, order, id, &stock(&f))
-        .await?;
+    if f.fulfillment_type != "digital" {
+        ports
+            .inventory
+            .deallocate(tx, order, id, &stock(&f))
+            .await?;
+    }
     set_status(tx, id, "canceled", "canceled_at").await?;
     ports.order.refresh_status(tx, ports, order).await?;
     load(tx, order, id).await

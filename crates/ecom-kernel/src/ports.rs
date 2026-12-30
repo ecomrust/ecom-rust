@@ -109,6 +109,8 @@ pub mod dto {
     pub struct StockCount {
         pub on_hand: i32,
         pub available: i32,
+        /// The most available at the default location or any open pickup location.
+        pub shopper_available: i32,
     }
 
     #[derive(Clone, Debug)]
@@ -372,6 +374,8 @@ pub mod dto {
         pub number: String,
         /// Whether checkout payment is still owed.
         pub unpaid: bool,
+        /// Whether captured or gateway-authorized money covers the total.
+        pub funds_held: bool,
     }
 
     #[derive(Clone, Debug)]
@@ -976,12 +980,12 @@ pub trait OrderPort: Send + Sync {
         Err(missing("OrderPort"))
     }
     async fn order(&self, tx: &Tx, id: Uuid) -> Result<PurchaseView, WorkflowError>;
-    /// Lock the order row, which every fulfillment write takes before stock levels.
     /// The order's state without locking it.
     async fn state(&self, tx: &Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
         let _ = (tx, id);
         Err(missing("OrderPort"))
     }
+    /// Lock the order row, which every fulfillment write takes before stock levels.
     async fn lock(&self, tx: &mut Tx, id: Uuid) -> Result<dto::OrderState, WorkflowError> {
         let _ = (tx, id);
         Err(missing("OrderPort"))
@@ -1103,6 +1107,8 @@ pub const RETURN_UNAPPLIED: &str = "payments.return_unapplied";
 /// Job enqueued with a settled inbound webhook as `{"webhook_id": ...}`.
 pub const HANDLE_WEBHOOK: &str = "payments.handle_webhook";
 pub const ORDER_PLACED: &str = "order.placed";
+/// Job enqueued when a placed order's funds become held as `{"order_id": ...}`.
+pub const AUTO_FULFILL: &str = "fulfillment.auto_fulfill";
 pub const ORDER_CANCELED: &str = "order.canceled";
 pub const FULFILLMENT_FULFILLED: &str = "fulfillment.fulfilled";
 /// Emitted once every refund of a return completed. The payload carries `order_id` and
@@ -1170,6 +1176,11 @@ pub trait FulfillmentPort: Send + Sync {
     async fn pickup_destination(&self, tx: &Tx, cart: Uuid) -> Result<Option<TaxDestination>, WorkflowError> {
         let _ = (tx, cart);
         Ok(None)
+    }
+    /// Whether the cart's stored quote is a complete delivery that a paid cart can keep.
+    async fn keeps_quote(&self, tx: &Tx, cart: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, cart);
+        Ok(false)
     }
     /// Refuse a method the cart cannot be delivered with.
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<(), WorkflowError> {

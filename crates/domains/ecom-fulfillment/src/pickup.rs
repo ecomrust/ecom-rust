@@ -140,6 +140,18 @@ pub(crate) async fn tax_destination(tx: &Tx, cart: Uuid) -> Result<Option<TaxDes
         return Ok(None);
     };
     let Some(id) = sql::opt_id(&row, "preferred_stock_location_id")? else { return Ok(None) };
+    let physical = one(
+        tx,
+        "SELECT l.id FROM line_items l \
+         LEFT JOIN products p ON p.store_id = l.store_id AND p.id = l.product_id \
+         LEFT JOIN delivery_profiles d ON d.store_id = p.store_id AND d.id = p.delivery_profile_id \
+         WHERE l.store_id = $1 AND l.cart_id = $2 AND COALESCE(d.kind, 'shipping') <> 'digital' LIMIT 1",
+        vec![cart.into()],
+    )
+    .await?;
+    if physical.is_none() {
+        return Ok(None);
+    }
     Ok(pickup_location(tx, id).await?.and_then(|l| {
         Some(TaxDestination {
             country_code: l.country_code?,

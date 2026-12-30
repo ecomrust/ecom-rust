@@ -13,6 +13,7 @@ pub struct Model {
     pub stock_location_id: Option<Uuid>,
     pub delivery_profile_id: Option<Uuid>,
     pub delivery_method_id: Uuid,
+    pub fulfillment_type: String,
     pub name: String,
     pub cost: Decimal,
     pub currency: String,

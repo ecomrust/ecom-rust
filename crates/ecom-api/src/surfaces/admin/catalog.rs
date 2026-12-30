@@ -192,10 +192,12 @@ fn money_body(price: ecom_kernel::ports::dto::BasePrice) -> MoneyBody {
 }
 
 fn variant_body(variant: ecom_catalog::VariantView) -> VariantBody {
+    // Staff see the default location's stock.
+    let in_stock = !variant.track_inventory || variant.available_stock > 0;
     VariantBody {
         id: variant.id,
-        in_stock: variant.in_stock(),
-        purchasable: variant.purchasable(),
+        in_stock,
+        purchasable: variant.price.is_some() && in_stock,
         sku: variant.sku,
         price: variant.price.map(money_body),
         stock: variant.stock,

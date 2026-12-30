@@ -38,29 +38,27 @@ pub async fn update_item(
             .filter(|other| other.variant_id == variant_id && other.id != item_id)
             .map(|other| other.quantity)
             .sum();
-        if crate::stock_short(tx, cart_id, variant_id, others + quantity).await? {
+        if crate::stock_short(tx, cart_id, variant_id, others + quantity, true).await? {
             return Err(WorkflowError::new("out_of_stock", "variant is out of stock"));
         }
     }
     lines[line].quantity = quantity;
     lines.retain(|line| line.quantity > 0);
     if in_checkout(&cart) {
-        let location_id = ports
-            .fulfillment
-            .stock_lines(tx, cart_id)
-            .await?
-            .first()
-            .and_then(|line| line.location_id);
+        let held = ports.fulfillment.stock_lines(tx, cart_id).await?;
         let items: Vec<StockLine> = lines
             .iter()
-            .map(|line| StockLine {
-                variant_id: line.variant_id,
-                quantity: line.quantity,
-                location_id,
+            .filter_map(|line| {
+                let stock = held.iter().find(|s| s.variant_id == line.variant_id)?;
+                Some(StockLine {
+                    variant_id: line.variant_id,
+                    quantity: line.quantity,
+                    location_id: stock.location_id,
+                })
             })
             .collect();
         // One ordered pass drops a removed line's hold while the line row still exists.
-        if raising {
+        if raising && !crate::awaits_pickup(tx, cart_id, &items).await? {
             ports.inventory.reserve(tx, cart_id, &items).await?;
         } else {
             ports.inventory.reserve_available(tx, cart_id, &items).await?;

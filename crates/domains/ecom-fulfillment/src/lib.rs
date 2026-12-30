@@ -92,6 +92,10 @@ impl FulfillmentPort for Fulfillment {
         pickup::tax_destination(tx, cart).await
     }
 
+    async fn keeps_quote(&self, tx: &Tx, cart: Uuid) -> Result<bool> {
+        quoting::keeps_quote(tx, cart).await
+    }
+
     async fn require_method(&self, tx: &Tx, cart: Uuid, method: Uuid) -> Result<()> {
         quoting::require_method(tx, cart, method).await
     }

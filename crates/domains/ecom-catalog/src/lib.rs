@@ -109,6 +109,7 @@ pub struct VariantView {
     pub price: Option<BasePrice>,
     pub stock: i32,
     pub available_stock: i32,
+    pub shopper_available: i32,
     pub option_value_ids: Vec<Uuid>,
     pub tax_category_id: Option<Uuid>,
     pub track_inventory: bool,
@@ -116,7 +117,7 @@ pub struct VariantView {
 
 impl VariantView {
     pub fn in_stock(&self) -> bool {
-        !self.track_inventory || self.available_stock > 0
+        !self.track_inventory || self.shopper_available > 0
     }
 
     pub fn purchasable(&self) -> bool {
@@ -1461,6 +1462,7 @@ async fn variant_views(
                 price: prices.get(&id).and_then(|rows| rows.first().cloned()),
                 stock: count.on_hand,
                 available_stock: count.available,
+                shopper_available: count.shopper_available,
                 option_value_ids: options.remove(&id).unwrap_or_default(),
                 tax_category_id: opt_uuid(tx.dialect(), row, "tax_category_id").map_err(|e| WorkflowError::new("internal_error", e))?,
                 track_inventory: row

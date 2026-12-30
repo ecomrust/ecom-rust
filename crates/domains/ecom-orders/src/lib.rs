@@ -750,6 +750,26 @@ fn fulfillment_status(order: &str, summary: &FulfillmentSummary) -> Option<&'sta
 
 /// Whether completed payments and payments awaiting a manual capture fall short of the total.
 async fn unpaid(tx: &Tx, order_id: Uuid, payment_status: &str, total: Decimal) -> Result<bool, WorkflowError> {
+    short_of(tx, order_id, payment_status, total, false).await
+}
+
+/// Whether captured payments and gateway authorizations cover the total. Offline promises do not.
+async fn funds_held(
+    tx: &Tx,
+    order_id: Uuid,
+    payment_status: &str,
+    total: Decimal,
+) -> Result<bool, WorkflowError> {
+    Ok(!short_of(tx, order_id, payment_status, total, true).await?)
+}
+
+async fn short_of(
+    tx: &Tx,
+    order_id: Uuid,
+    payment_status: &str,
+    total: Decimal,
+    held: bool,
+) -> Result<bool, WorkflowError> {
     if total <= Decimal::ZERO {
         return Ok(false);
     }
@@ -759,7 +779,7 @@ async fn unpaid(tx: &Tx, order_id: Uuid, payment_status: &str, total: Decimal) -
         .conn()
         .query_all_raw(ids_statement(
             dialect,
-            "SELECT p.amount, p.status, m.capture_method FROM payments p \
+            "SELECT p.amount, p.status, p.operation, p.previous_status, m.capture_method, m.provider FROM payments p \
              LEFT JOIN payment_methods m ON m.store_id = p.store_id AND m.id = p.payment_method_id \
              WHERE p.store_id = $1 AND p.order_id = $2 AND p.unapplied_at IS NULL",
             &ids,
@@ -776,6 +796,32 @@ async fn unpaid(tx: &Tx, order_id: Uuid, payment_status: &str, total: Decimal) -
     for row in &rows {
         let status: String = row.try_get("", "status").map_err(db_err)?;
         let capture: Option<String> = row.try_get("", "capture_method").map_err(db_err)?;
+        if held {
+            let provider: Option<String> = row.try_get("", "provider").map_err(db_err)?;
+            let operation: Option<String> = row.try_get("", "operation").map_err(db_err)?;
+            let previous: Option<String> = row.try_get("", "previous_status").map_err(db_err)?;
+            let gateway = provider.as_deref().is_some_and(|p| {
+                !matches!(
+                    p,
+                    "ecom.payments" | "ecom.payments:offline" | "payment:offline" | "offline"
+                )
+            });
+            let holds = match status.as_str() {
+                "completed" => true,
+                "pending" => gateway,
+                // A capture under way still holds the authorization it started from.
+                "processing" => {
+                    gateway
+                        && operation.as_deref() == Some("capture")
+                        && previous.as_deref() == Some("pending")
+                }
+                _ => false,
+            };
+            if holds {
+                covered += amount(row)?;
+            }
+            continue;
+        }
         match status.as_str() {
             "completed" => covered += amount(row)?,
             "pending" if matches!(capture.as_deref(), None | Some("manual" | "on_dispatch")) => covered += amount(row)?,
@@ -850,6 +896,40 @@ async fn balance(tx: &Tx, id: Uuid) -> Result<Balance, WorkflowError> {
 }
 
 async fn refresh_payment_status(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
+    write_payment_status(tx, id).await?;
+    let body = read_orders(tx, Some(id), true)
+        .await?
+        .pop()
+        .ok_or_else(missing)?;
+    if body.status != "placed" {
+        return Ok(());
+    }
+    let waiting = tx
+        .conn()
+        .query_one_raw(ids_statement(
+            tx.dialect(),
+            "SELECT id FROM fulfillments WHERE store_id = $1 AND order_id = $2 \
+             AND fulfillment_type = 'digital' AND status = 'unfulfilled' LIMIT 1",
+            &[tx.store_id(), id],
+        ))
+        .await
+        .map_err(db_err)?;
+    if waiting.is_none() {
+        return Ok(());
+    }
+    let total = Decimal::from_str(&body.total).map_err(|e| parse_err(e.to_string()))?;
+    if funds_held(tx, id, &body.payment_status, total).await? {
+        tx.enqueue(
+            ecom_kernel::ports::AUTO_FULFILL,
+            &format!("{{\"order_id\":\"{id}\"}}"),
+        )
+        .await
+        .map_err(|e| parse_err(e.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn write_payment_status(tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError> {
     let dialect = tx.dialect();
     let body = read_orders(tx, Some(id), true).await?.pop().ok_or_else(missing)?;
     if body.status == "draft" {
@@ -897,6 +977,7 @@ impl OrderPort for Orders {
         let total = Decimal::from_str(&body.total).map_err(|e| parse_err(e.to_string()))?;
         Ok(OrderState {
             unpaid: unpaid(tx, id, &body.payment_status, total).await?,
+            funds_held: funds_held(tx, id, &body.payment_status, total).await?,
             status: body.status,
             number: body.number,
         })
@@ -908,6 +989,7 @@ impl OrderPort for Orders {
         let total = Decimal::from_str(&body.total).map_err(|e| parse_err(e.to_string()))?;
         Ok(OrderState {
             unpaid: unpaid(tx, id, &body.payment_status, total).await?,
+            funds_held: funds_held(tx, id, &body.payment_status, total).await?,
             status,
             number: body.number,
         })
@@ -1037,7 +1119,7 @@ impl OrderPort for Orders {
             ))
             .await
             .map_err(db_err)?;
-        refresh_payment_status(tx, id).await?;
+        write_payment_status(tx, id).await?;
         let body = load_order(tx, id).await?;
         emit_order(tx, ecom_kernel::ports::ORDER_PLACED, &body).await?;
         Ok(PlacedOrders { order_id: id })

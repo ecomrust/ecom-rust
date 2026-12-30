@@ -229,7 +229,7 @@ async fn set_delivery(
     Ok(())
 }
 
-pub async fn select_delivery_rate(
+async fn select_delivery_rate(
     tx: &mut Tx,
     ports: &Ports,
     cart_id: Uuid,
@@ -316,6 +316,11 @@ pub(crate) async fn cart_fulfillments(
     Ok(found)
 }
 
+/// Codes a staff edit of a product or method can raise on a cart that was already quoted.
+pub(crate) fn drifted(code: &str) -> bool {
+    matches!(code, "ship_address_required" | "pickup_location_required")
+}
+
 /// The address and delivery requirements the fulfillment port reports for the cart.
 pub(crate) async fn delivery_requirements(
     tx: &Tx,
@@ -327,6 +332,12 @@ pub(crate) async fn delivery_requirements(
     // A completion in flight keeps the delivery it was priced with.
     if found.iter().any(|r| r.code == "delivery_unavailable") && !editable(tx, ports, cart_id).await? {
         return Ok(method.map_or_else(|| vec![req("delivery", "delivery_method_required")], |_| Vec::new()));
+    }
+    if found.iter().any(|r| drifted(&r.code))
+        && !editable(tx, ports, cart_id).await?
+        && ports.fulfillment.keeps_quote(tx, cart_id).await?
+    {
+        return Ok(Vec::new());
     }
     Ok(found
         .into_iter()

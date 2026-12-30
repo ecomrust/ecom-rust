@@ -208,8 +208,24 @@ impl Shop {
         (path, token)
     }
 
-    /// Buy a digital product without an address.
+    /// Buy a digital product without an address and capture its offline payment.
     async fn buy(&self, product: &Value, quantity: i32, session: Option<&str>) -> (Value, String) {
+        let (order, token) = self.place(product, quantity, session).await;
+        self.capture(&order).await;
+        (order, token)
+    }
+
+    async fn payment(&self, order: &Value) -> Value {
+        self.admin("GET", &format!("/orders/{}/payments", id(order)), Value::Null).await["data"][0].clone()
+    }
+
+    async fn capture(&self, order: &Value) {
+        let payment = self.payment(order).await;
+        self.admin("POST", &format!("/orders/{}/payments/{}/capture", id(order), id(&payment)), Value::Null).await;
+    }
+
+    /// Place a digital order paid offline, leaving the payment pending.
+    async fn place(&self, product: &Value, quantity: i32, session: Option<&str>) -> (Value, String) {
         let (path, token) = self.cart(product, quantity).await;
         if let Some(bearer) = session {
             let headers = [("x-ecom-cart-token", token.as_str()), ("authorization", bearer)];
@@ -293,7 +309,7 @@ async fn digital_autofulfill_once() {
     shop.exec("UPDATE payments SET status = 'failed' WHERE store_id = $1").await;
     shop.auto_fulfill(&placed).await;
     assert!(shop.links(&order).await.is_empty());
-    shop.exec("UPDATE payments SET status = 'pending' WHERE store_id = $1").await;
+    shop.exec("UPDATE payments SET status = 'completed' WHERE store_id = $1").await;
 
     tokio::join!(shop.auto_fulfill(&placed), shop.auto_fulfill(&placed));
     shop.auto_fulfill(&placed).await;
@@ -378,7 +394,7 @@ async fn download_click_limit() {
 
     shop.exec("UPDATE payments SET status = 'failed' WHERE store_id = $1").await;
     assert_eq!(shop.link("GET", token).await.0, 403);
-    shop.exec("UPDATE payments SET status = 'pending' WHERE store_id = $1").await;
+    shop.exec("UPDATE payments SET status = 'completed' WHERE store_id = $1").await;
 
     let forged = format!("{}{}", &token[..token.len() - 1], if token.ends_with('0') { '1' } else { '0' });
     assert_eq!(shop.link("HEAD", &forged).await.0, 403);
@@ -488,10 +504,118 @@ async fn mixed_carts_ship_physical_items_apart() {
     assert!(cart["fulfillments"][1]["selected_delivery_rate_id"].is_string());
     shop.on(&token, "POST", &format!("{path}/payments"), json!({})).await;
     let order = shop.on(&token, "POST", &format!("{path}/complete"), json!({})).await["order"].clone();
+    shop.capture(&order).await;
     shop.auto_fulfill(&shop.events("order.placed").await.pop().unwrap()).await;
     let read = shop.on(&token, "GET", &format!("/orders/{}", id(&order)), Value::Null).await;
     assert_eq!(read["fulfillments"][0]["status"], "unfulfilled");
     assert_eq!(read["fulfillments"][1]["fulfillment_type"], "digital");
     assert_eq!(read["fulfillments"][1]["status"], "fulfilled");
     assert_eq!(read["digital_links"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn offline_orders_wait_for_capture() {
+    let shop = Shop::new().await;
+    let (product, _) = shop.product("USD", json!({})).await;
+    let (order, _) = shop.place(&product, 1, None).await;
+    assert_eq!(shop.payment(&order).await["status"], "pending");
+    shop.auto_fulfill(&shop.events("order.placed").await.pop().unwrap()).await;
+    assert!(shop.links(&order).await.is_empty());
+    assert!(shop.events("fulfillment.auto_fulfill").await.is_empty());
+    let fulfillment = format!("/orders/{}/fulfillments/{}/fulfill", id(&order), id(&order["fulfillments"][0]));
+    let (status, out) = shop.staff("POST", &fulfillment, Value::Null).await;
+    assert_eq!((status, &out["error"]["code"]), (422, &json!("order_not_paid")), "{out}");
+
+    shop.capture(&order).await;
+    let queued = shop.events("fulfillment.auto_fulfill").await;
+    assert_eq!(queued, vec![json!({"order_id": order["id"]})]);
+    shop.auto_fulfill(&queued[0]).await;
+    let link = shop.links(&order).await.remove(0);
+    let token = link["token"].as_str().unwrap();
+    assert_eq!(shop.link("HEAD", token).await.0, 200);
+
+    shop.exec("UPDATE payments SET status = 'pending' WHERE store_id = $1").await;
+    assert_eq!(shop.link("GET", token).await.0, 403);
+    shop.exec("UPDATE payments SET status = 'completed' WHERE store_id = $1").await;
+
+    let payment = shop.payment(&order).await;
+    let refunds = format!("/orders/{}/refunds", id(&order));
+    shop.admin("POST", &refunds, json!({"payment_id": payment["id"], "amount": "2.00"})).await;
+    assert_eq!(shop.link("HEAD", token).await.0, 200);
+    shop.admin("POST", &refunds, json!({"payment_id": payment["id"], "amount": "10.00"})).await;
+    assert_eq!(shop.link("GET", token).await.0, 403);
+    assert_eq!(shop.links(&order).await[0]["authorizable"], false);
+
+    // An unpaid digital order can still be canceled.
+    let (unpaid, _) = shop.place(&product, 1, None).await;
+    shop.auto_fulfill(&shop.events("order.placed").await.pop().unwrap()).await;
+    shop.admin("POST", &format!("/orders/{}/cancel", id(&unpaid)), json!({})).await;
+}
+
+#[tokio::test]
+async fn stored_value_pays_for_downloads() {
+    let shop = Shop::new().await;
+    let (product, _) = shop.product("USD", json!({})).await;
+    let (order, _) = shop.place(&product, 1, None).await;
+    // Stored value is held on its own provider's method.
+    shop.exec("UPDATE payment_methods SET provider = 'store_credit' WHERE store_id = $1").await;
+    shop.exec("UPDATE payments SET amount = amount - 1 WHERE store_id = $1").await;
+    let placed = shop.events("order.placed").await.pop().unwrap();
+    shop.auto_fulfill(&placed).await;
+    assert!(shop.links(&order).await.is_empty());
+
+    shop.exec("UPDATE payments SET amount = amount + 1, status = 'completed' WHERE store_id = $1").await;
+    let mut tx = shop.state.db.begin(&shop.ctx()).await.unwrap();
+    shop.state.kernel.ports.order.refresh_payment_status(&mut tx, id(&order).parse().unwrap()).await.unwrap();
+    tx.commit().await.unwrap();
+    let queued = shop.events("fulfillment.auto_fulfill").await;
+    assert_eq!(queued.len(), 1);
+    shop.auto_fulfill(&queued[0]).await;
+    assert_eq!(shop.links(&order).await.len(), 1);
+}
+
+#[tokio::test]
+async fn digital_delivery_ignores_later_physical_stock() {
+    let shop = Shop::new().await;
+    let (product, _) = shop.product("USD", json!({})).await;
+    let (first, _) = shop.place(&product, 1, None).await;
+    let (second, _) = shop.place(&product, 1, None).await;
+    let shipping = shop.profile("shipping").await;
+    let pid = id(&product);
+    shop.admin("PATCH", &format!("/products/{pid}"), json!({"delivery_profile_id": shipping})).await;
+    let variant = product["default_variant_id"].as_str().unwrap();
+    shop.admin("PATCH", &format!("/products/{pid}/variants/{variant}"), json!({"stock": 4})).await;
+
+    shop.capture(&first).await;
+    shop.auto_fulfill(&shop.events("fulfillment.auto_fulfill").await.pop().unwrap()).await;
+    assert_eq!(shop.links(&first).await.len(), 1);
+    let cancel = format!("/orders/{}/fulfillments/{}/cancel", id(&second), id(&second["fulfillments"][0]));
+    shop.admin("POST", &cancel, Value::Null).await;
+    let read = shop.admin("GET", &format!("/products/{}", id(&product)), Value::Null).await;
+    assert_eq!(read["variants"][0]["stock"], 4, "{read}");
+    assert_eq!(read["variants"][0]["available_stock"], 4);
+}
+
+#[tokio::test]
+async fn digital_only_carts_ignore_a_leftover_pickup_location() {
+    let shop = Shop::new().await;
+    shop.admin("POST", "/tax_rates", json!({"name": "GST", "rate": "0.1", "country_code": "CA"})).await;
+    let (guide, _) = shop.product("USD", json!({})).await;
+    let mug = shop.admin("POST", "/products", json!({"name": "Mug", "stock": 5, "price": {"amount": "10", "currency": "USD"}})).await;
+    shop.admin("POST", &format!("/products/{}/activate", id(&mug)), json!({})).await;
+    let spot = shop.admin("POST", "/stock_locations", json!({"name": "North", "kind": "store", "city": "Toronto", "country_code": "CA", "pickup_enabled": true})).await;
+    shop.admin("POST", "/stock_levels/bulk_upsert", json!({"stock_levels": [{"variant_id": mug["default_variant_id"], "stock_location_id": spot["id"], "count_on_hand": 5}]})).await;
+    let method = shop
+        .admin("POST", "/delivery_methods", json!({"name": "Collect", "fulfillment_type": "pickup", "calculator": {"kind": "flat_rate", "amount": "0"}, "stock_location_ids": [spot["id"]]}))
+        .await;
+    let (path, token) = shop.cart(&guide, 1).await;
+    shop.on(&token, "POST", &format!("{path}/items"), json!({"variant_id": mug["default_variant_id"], "quantity": 1})).await;
+    let cart = shop
+        .on(&token, "PATCH", &path, json!({"email": "buyer@example.com", "delivery_method_id": method["id"], "preferred_stock_location_id": spot["id"]}))
+        .await;
+    assert_eq!(cart["additional_tax_total"], "2.20", "{cart}");
+    let line = cart["items"].as_array().unwrap().iter().find(|i| i["variant_id"] == mug["default_variant_id"]).unwrap();
+    let cart = shop.on(&token, "DELETE", &format!("{path}/items/{}", id(line)), Value::Null).await;
+    assert_eq!(cart["additional_tax_total"], "0.00", "{cart}");
+    assert_eq!(cart["fulfillments"][0]["fulfillment_type"], "digital");
 }
