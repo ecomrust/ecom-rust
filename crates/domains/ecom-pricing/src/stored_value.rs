@@ -629,15 +629,6 @@ async fn record(tx: &Tx, c: &Credit, e: Event<'_>) -> Result<()> {
 /// Issue store credit that settles a return. Repeating the same return returns the same credit.
 pub async fn issue_refund_credit(tx: &mut Tx, req: &ecom_kernel::ports::dto::RefundCredit) -> Result<Uuid> {
     begin_write(tx).await?;
-    if let Some(row) = one(
-        tx,
-        "SELECT id FROM store_credits WHERE store_id = $1 AND originator_type = 'return' AND originator_id = $2 AND deleted_at IS NULL",
-        args![req.record],
-    )
-    .await?
-    {
-        return id(&row, "id");
-    }
     let currency = currency_code(&req.currency)?;
     let value = parse_money(&req.amount, currency)
         .ok()

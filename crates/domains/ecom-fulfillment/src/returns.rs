@@ -253,6 +253,7 @@ pub async fn load(tx: &Tx, order: Uuid, id: Uuid) -> Result<ReturnRecord> {
         .as_ref()
         .and_then(|s| ecom_types::parse_canonical_amount(s).ok())
         .unwrap_or(Decimal::ZERO);
+    let pending = pending_refunds(tx, sql::id(&row, "id")?).await?;
     Ok(ReturnRecord {
         id: sql::id(&row, "id")?,
         number: sql::text(&row, "number")?,
@@ -266,10 +267,59 @@ pub async fn load(tx: &Tx, order: Uuid, id: Uuid) -> Result<ReturnRecord> {
         settlement_amount: settlement,
         settlement_status: sql::opt_text(&row, "settlement_status")?,
         refund_total: money_text(total, currency),
-        refundable_total: money_text((total - refunded).max(Decimal::ZERO), currency),
+        refundable_total: money_text((total - refunded - pending).max(Decimal::ZERO), currency),
         restocked: lines.iter().map(|l| l.resellable_quantity).sum(),
         lines,
     })
+}
+
+async fn pending_refunds(tx: &Tx, id: Uuid) -> Result<Decimal> {
+    let rows = all(
+        tx,
+        "SELECT amount FROM refunds WHERE store_id = $1 AND return_id = $2 AND status NOT IN ('completed', 'failed')",
+        vec![id.into()],
+    )
+    .await?;
+    let mut total = Decimal::ZERO;
+    for row in rows {
+        total += sql::money(tx, &row, "amount")?;
+    }
+    Ok(total)
+}
+
+async fn completed_refunds(tx: &Tx, id: Uuid) -> Result<Decimal> {
+    let rows = all(
+        tx,
+        "SELECT amount FROM refunds WHERE store_id = $1 AND return_id = $2 AND status = 'completed'",
+        vec![id.into()],
+    )
+    .await?;
+    let mut total = Decimal::ZERO;
+    for row in rows {
+        total += sql::money(tx, &row, "amount")?;
+    }
+    Ok(total)
+}
+
+async fn credited_for_return(tx: &Tx, id: Uuid) -> Result<Decimal> {
+    let rows = all(
+        tx,
+        "SELECT amount FROM store_credits WHERE store_id = $1 AND originator_type = 'return' AND originator_id = $2 AND deleted_at IS NULL",
+        vec![id.into()],
+    )
+    .await?;
+    let mut total = Decimal::ZERO;
+    for row in rows {
+        total += sql::money(tx, &row, "amount")?;
+    }
+    Ok(total)
+}
+
+async fn settled_amount(current: &ReturnRecord) -> Result<Decimal> {
+    match current.settlement_amount.as_deref() {
+        Some(raw) => ecom_types::parse_canonical_amount(raw).map_err(|e| err("validation_error", &e.to_string())),
+        None => Ok(Decimal::ZERO),
+    }
 }
 
 pub async fn list(tx: &Tx, order: Uuid) -> Result<Vec<ReturnRecord>> {
@@ -435,6 +485,19 @@ pub async fn create(
         ));
     }
     let location = location.ok_or_else(|| err("no_items_to_return", "choose at least one item"))?;
+    if one(
+        tx,
+        "SELECT id FROM stock_locations WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL",
+        vec![location.into()],
+    )
+    .await?
+    .is_none()
+    {
+        return Err(WorkflowError::invalid(
+            "stock_location_id",
+            "is not a location in this store",
+        ));
+    }
     let number = next_number(id);
     let memo = input
         .memo
@@ -586,6 +649,7 @@ pub async fn receive(
         return Err(err("no_items_received", "no units were received"));
     }
     let mut restock = Vec::new();
+    let mut applied = false;
     for (line_id, quantity, resellable) in planned {
         if quantity < 0 {
             return Err(err("invalid_quantity", "quantity is invalid"));
@@ -599,8 +663,12 @@ pub async fn receive(
             .find(|line| line.id == line_id || line.fulfillment_item_id == line_id)
             .ok_or_else(|| err("item_not_on_record", "item is not on this return"))?;
         if line.received_quantity + quantity > line.quantity {
+            if line.received_quantity >= quantity {
+                continue;
+            }
             return Err(err("invalid_quantity", "quantity exceeds the return"));
         }
+        applied = true;
         let add_resell = if resellable { quantity } else { 0 };
         exec(
             tx,
@@ -645,6 +713,12 @@ pub async fn receive(
             .await?;
         }
     }
+    if !applied {
+        if current.status == "received" {
+            return Ok(current);
+        }
+        return Err(err("no_items_received", "no units were received"));
+    }
     if !restock.is_empty() {
         ports
             .inventory
@@ -683,8 +757,11 @@ pub async fn prepare_refund(
         return Err(err("not_received", "return has not been received"));
     }
     let currency = currency_of(&current.currency)?;
-    let refundable = ecom_types::parse_canonical_amount(&current.refund_total)
+    let refundable = ecom_types::parse_canonical_amount(&current.refundable_total)
         .map_err(|e| err("validation_error", &e.to_string()))?;
+    if refundable <= Decimal::ZERO {
+        return Ok((current, Vec::new()));
+    }
     let amount = match input.amount.as_deref() {
         Some(raw) => {
             let parsed = ecom_types::parse_canonical_amount(raw.trim())
@@ -711,7 +788,19 @@ pub async fn prepare_refund(
         return Err(WorkflowError::invalid("refund_method", "refund method is invalid"));
     }
     let amount_text = money_text(amount, currency);
+    let settled = settled_amount(&current).await? + amount;
+    let total = ecom_types::parse_canonical_amount(&current.refund_total)
+        .map_err(|e| err("validation_error", &e.to_string()))?;
     if method == "store_credit" {
+        let room = ports.payment.refund_room(tx, order).await?;
+        let room = ecom_types::parse_canonical_amount(&room.amount)
+            .map_err(|e| err("validation_error", &e.to_string()))?;
+        if amount > room {
+            return Err(err(
+                "refund_amount_exceeds_balance",
+                "refund exceeds the remaining balance",
+            ));
+        }
         let customer = ports
             .order
             .customer_of(tx, order)
@@ -730,12 +819,18 @@ pub async fn prepare_refund(
                 },
             )
             .await?;
+        let done = settled >= total;
         exec(
             tx,
-            "UPDATE returns SET status = 'refunded', refunded_at = now(), refund_method = $3, \
-             settlement_amount = $4, settlement_status = 'completed', updated_at = now() \
+            "UPDATE returns SET status = $3, refunded_at = CASE WHEN $3 = 'refunded' THEN now() ELSE refunded_at END, \
+             refund_method = $4, settlement_amount = $5, settlement_status = 'completed', updated_at = now() \
              WHERE store_id = $1 AND id = $2",
-            vec![id.into(), method.into(), amount.into()],
+            vec![
+                id.into(),
+                if done { "refunded" } else { "received" }.into(),
+                method.into(),
+                settled.into(),
+            ],
         )
         .await?;
         tx.emit(
@@ -762,10 +857,10 @@ pub async fn prepare_refund(
         .await?;
     exec(
         tx,
-        "UPDATE returns SET status = 'refunded', refunded_at = now(), refund_method = $3, \
-         settlement_amount = $4, settlement_status = 'pending', updated_at = now() \
+        "UPDATE returns SET status = 'received', refund_method = $3, \
+         settlement_status = 'pending', updated_at = now() \
          WHERE store_id = $1 AND id = $2",
-        vec![id.into(), method.into(), amount.into()],
+        vec![id.into(), method.into()],
     )
     .await?;
     Ok((load(tx, order, id).await?, ids))
@@ -786,10 +881,20 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
     };
     let order = sql::id(&row, "order_id")?;
     lock_return(tx, order, return_id).await?;
+    let pending_rows = all(
+        tx,
+        "SELECT id FROM refunds WHERE store_id = $1 AND return_id = $2 AND status NOT IN ('completed', 'failed')",
+        vec![return_id.into()],
+    )
+    .await?;
+    if !pending_rows.is_empty() {
+        return Ok(());
+    }
     let refunds = all(
         tx,
-        "SELECT status, amount, currency FROM refunds WHERE store_id = $1 AND return_id = $2",
-        vec![return_id.into()],
+        "SELECT status, amount, currency FROM refunds WHERE store_id = $1 AND return_id = $2 \
+         AND (status <> 'failed' OR id >= $3)",
+        vec![return_id.into(), refund.into()],
     )
     .await?;
     if refunds.is_empty() {
@@ -797,7 +902,6 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
     }
     let mut completed = 0;
     let mut failed = 0;
-    let mut pending = 0;
     let mut total = Decimal::ZERO;
     let mut currency = None;
     for item in &refunds {
@@ -809,17 +913,27 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
                 total += sql::money(tx, item, "amount")?;
             }
             "failed" => failed += 1,
-            _ => pending += 1,
+            _ => {}
         }
     }
-    if pending > 0 {
-        return Ok(());
-    }
+    let current = load(tx, order, return_id).await?;
+    let return_total = ecom_types::parse_canonical_amount(&current.refund_total)
+        .map_err(|e| err("validation_error", &e.to_string()))?;
+    let credited = credited_for_return(tx, return_id).await?;
+    let completed_all = completed_refunds(tx, return_id).await?;
     if failed == 0 {
+        let settled = credited + completed_all;
+        let done = settled >= return_total;
         exec(
             tx,
-            "UPDATE returns SET settlement_status = 'completed', updated_at = now() WHERE store_id = $1 AND id = $2",
-            vec![return_id.into()],
+            "UPDATE returns SET status = $3, refunded_at = CASE WHEN $3 = 'refunded' THEN now() ELSE NULL END, \
+             settlement_amount = $4, settlement_status = 'completed', updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            vec![
+                return_id.into(),
+                if done { "refunded" } else { "received" }.into(),
+                settled.into(),
+            ],
         )
         .await?;
         let amount = money_text(total, currency.unwrap_or(CurrencyCode::parse("USD").unwrap()));
@@ -830,18 +944,21 @@ pub async fn refund_settled(tx: &mut Tx, refund: Uuid) -> Result<()> {
         .await
         .map_err(sql::db_err)?;
     } else if completed == 0 {
+        let settled = credited + completed_all;
         exec(
             tx,
-            "UPDATE returns SET status = 'received', refunded_at = NULL, settlement_status = NULL, updated_at = now() \
+            "UPDATE returns SET status = 'received', refunded_at = NULL, settlement_amount = $3, settlement_status = NULL, updated_at = now() \
              WHERE store_id = $1 AND id = $2",
-            vec![return_id.into()],
+            vec![return_id.into(), settled.into()],
         )
         .await?;
     } else {
+        let settled = credited + completed_all;
         exec(
             tx,
-            "UPDATE returns SET settlement_status = 'failed', updated_at = now() WHERE store_id = $1 AND id = $2",
-            vec![return_id.into()],
+            "UPDATE returns SET settlement_amount = $3, settlement_status = 'failed', updated_at = now() \
+             WHERE store_id = $1 AND id = $2",
+            vec![return_id.into(), settled.into()],
         )
         .await?;
     }

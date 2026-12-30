@@ -189,8 +189,49 @@ async fn return_receive_replay() {
     ecom_fulfillment::receive(&mut tx, &ready.ports, shipped.order, created.id, ReceiveInput::default())
         .await
         .unwrap();
+    let line = created.lines[0].id;
+    ecom_fulfillment::receive(
+        &mut tx,
+        &ready.ports,
+        shipped.order,
+        created.id,
+        ReceiveInput {
+            items: Some(vec![ecom_fulfillment::ReceiveItemInput {
+                line_id: line,
+                quantity: 1,
+                resellable: Some(true),
+            }]),
+        },
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(ready.on_hand(shipped.variant).await, before + 1);
+}
+
+#[tokio::test]
+async fn return_location_must_belong_to_store() {
+    let ready = ready().await;
+    let shipped = ready.shipped(1).await;
+    let mut tx = ready.f.db.begin(&ready.f.a).await.unwrap();
+    let err = ecom_fulfillment::create(
+        &mut tx,
+        &ready.ports,
+        shipped.order,
+        ReturnInput {
+            items: vec![ReturnItemInput {
+                fulfillment_item_id: shipped.item,
+                quantity: 1,
+            }],
+            stock_location_id: Some(Uuid::now_v7()),
+            ..ReturnInput::default()
+        },
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "validation_error");
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]

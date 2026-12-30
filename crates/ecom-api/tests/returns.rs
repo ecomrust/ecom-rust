@@ -207,3 +207,54 @@ async fn guest_cannot_create_store_return() {
         .await;
     assert_eq!(status, 401, "{out}");
 }
+
+#[tokio::test]
+async fn store_return_list_omits_staff_memo() {
+    let shop = Shop::new().await;
+    let (status, session) = shop
+        .call(
+            "POST",
+            "/store/auth/register",
+            &shop.store(),
+            Some(json!({"email": "memo@example.com", "password": "correct-horse"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{session}");
+    let bearer = format!("Bearer {}", session["access_token"].as_str().unwrap());
+    let (order, item, _) = checkout(&shop, &[("authorization", bearer.clone())]).await;
+    let (status, created) = shop
+        .call(
+            "POST",
+            &format!("/admin/orders/{order}/returns"),
+            &shop.admin(),
+            Some(json!({"items": [{"fulfillment_item_id": item, "quantity": 1}], "memo": "staff note"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["memo"], "staff note");
+    let mut customer = shop.store();
+    customer.push(("authorization", bearer));
+    let listed = shop
+        .call("GET", &format!("/store/orders/{order}/returns"), &customer, None)
+        .await;
+    assert_eq!(listed.0, 200, "{}", listed.1);
+    assert!(listed.1["data"][0].get("memo").is_none(), "{}", listed.1);
+}
+
+#[tokio::test]
+async fn return_create_refuses_unknown_location() {
+    let shop = Shop::new().await;
+    let (order, item, _) = checkout(&shop, &[]).await;
+    let (status, out) = shop
+        .call(
+            "POST",
+            &format!("/admin/orders/{order}/returns"),
+            &shop.admin(),
+            Some(json!({
+                "items": [{"fulfillment_item_id": item, "quantity": 1}],
+                "stock_location_id": "01900000-0000-7000-8000-000000000099"
+            })),
+        )
+        .await;
+    assert_eq!(status, 422, "{out}");
+}

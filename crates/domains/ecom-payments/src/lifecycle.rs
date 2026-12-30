@@ -381,6 +381,38 @@ pub async fn claim_void(tx: &mut Tx, ports: &Ports, payment: Uuid) -> Res<Operat
     claim(tx, &p, "void", Uuid::now_v7()).await
 }
 
+/// Amount still refundable on the order after reserved refunds and issued return credit.
+pub async fn refund_room(tx: &Tx, order_id: Uuid) -> Res<Money> {
+    let order = lock_order(tx, order_id).await?;
+    let payments = of_order(tx, order_id).await?;
+    let refunds = refunded(tx, order_id).await?;
+    let issued = issued_credit(tx, order_id, order.total.currency).await?;
+    let mut room: Decimal = payments
+        .iter()
+        .filter(|p| !p.unapplied)
+        .map(|p| p.refundable(&order.status, taken(&refunds, p.id)).amount)
+        .sum::<Decimal>()
+        - issued;
+    if room < Decimal::ZERO {
+        room = Decimal::ZERO;
+    }
+    Ok(with(order.total, room))
+}
+
+async fn issued_credit(tx: &Tx, order: Uuid, currency: CurrencyCode) -> Res<Decimal> {
+    let issued_rows = sql::all(
+        tx,
+        "SELECT amount FROM store_credits WHERE store_id = $1 AND refunded_order_id = $2 AND deleted_at IS NULL",
+        args![order],
+    )
+    .await?;
+    let mut issued = Decimal::ZERO;
+    for row in issued_rows {
+        issued += sql::money(tx, &row, "amount", currency)?.amount;
+    }
+    Ok(issued)
+}
+
 /// Reserve refunds for `plan` inside the caller's transaction.
 pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
     let order = lock_order(tx, plan.order).await?;
@@ -410,16 +442,7 @@ pub async fn reserve_refunds(tx: &mut Tx, plan: &RefundPlan) -> Res<Vec<Uuid>> {
         }
         None => payments.iter().filter(|p| !p.unapplied).collect(),
     };
-    let issued_rows = sql::all(
-        tx,
-        "SELECT amount FROM store_credits WHERE store_id = $1 AND refunded_order_id = $2 AND deleted_at IS NULL",
-        args![plan.order],
-    )
-    .await?;
-    let mut issued = Decimal::ZERO;
-    for row in issued_rows {
-        issued += sql::money(tx, &row, "amount", currency)?.amount;
-    }
+    let issued = issued_credit(tx, plan.order, currency).await?;
     let mut left = amount.amount;
     let mut draws = Vec::new();
     let mut room: Decimal = candidates

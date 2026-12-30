@@ -1232,6 +1232,11 @@ pub trait PaymentPort: Send + Sync {
         let _ = (tx, plan);
         Err(missing("PaymentPort"))
     }
+    /// Amount still refundable on the order after reserved refunds and issued return credit.
+    async fn refund_room(&self, tx: &Tx, order: Uuid) -> Result<dto::MoneyAmount, WorkflowError> {
+        let _ = (tx, order);
+        Err(missing("PaymentPort"))
+    }
     /// Send reserved refunds to their providers. Callers hold no transaction.
     async fn execute_refunds(
         &self,
