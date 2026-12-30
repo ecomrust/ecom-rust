@@ -170,7 +170,11 @@ pub fn opt_text(row: &QueryResult, col: &str) -> Result<Option<String>> {
 }
 
 pub fn int(row: &QueryResult, col: &str) -> Result<i32> {
-    row.try_get("", col).map_err(db_err)
+    if let Ok(value) = row.try_get::<i32>("", col) {
+        return Ok(value);
+    }
+    let value: i64 = row.try_get("", col).map_err(db_err)?;
+    i32::try_from(value).map_err(db_err)
 }
 
 pub fn opt_int(row: &QueryResult, col: &str) -> Result<Option<i32>> {

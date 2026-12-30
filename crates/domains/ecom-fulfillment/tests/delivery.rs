@@ -441,3 +441,5 @@ async fn shipping_guest_quotes_currencies_without_decimals() {
 
 #[path = "delivery/fulfill.rs"]
 mod fulfill;
+#[path = "delivery/returns.rs"]
+mod returns;
