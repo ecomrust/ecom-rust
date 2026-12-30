@@ -20,6 +20,7 @@ use crate::state::AppState;
 struct SessionInput {
     payment_method_id: Uuid,
     return_url: String,
+    expected_amount_due: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -114,7 +115,7 @@ pub async fn payment_sessions_create(
         }
         refresh_for(&state, &ctx, &auth, cart).await?;
     };
-    let owner = match ecom_checkout::prepare_payment(&mut tx, ports, cart, auth.customer_id).await.map_err(ApiError::from_workflow)? {
+    let owner = match ecom_checkout::prepare_payment(&mut tx, ports, cart, auth.customer_id, input.expected_amount_due.as_deref()).await.map_err(ApiError::from_workflow)? {
         ecom_checkout::Prepared::Ready(owner) => owner,
         ecom_checkout::Prepared::Lost(err) => {
             tx.commit().await.map_err(|_| ApiError::internal())?;

@@ -1567,7 +1567,7 @@ impl CartPort for Checkout {
         ctx: &TenantContext,
         id: Uuid,
     ) -> Result<(), WorkflowError> {
-        complete_as(db, ports, ctx, id, None, None, None).await.map(|_| ())
+        complete_as(db, ports, ctx, id, None, Expected::default(), None).await.map(|_| ())
     }
 
     async fn complete_with_payment(
@@ -1578,7 +1578,7 @@ impl CartPort for Checkout {
         id: Uuid,
         payment: Uuid,
     ) -> Result<(), WorkflowError> {
-        complete_as(db, ports, ctx, id, None, None, Some(payment)).await.map(|_| ())
+        complete_as(db, ports, ctx, id, None, Expected::default(), Some(payment)).await.map(|_| ())
     }
 
     async fn settle_totals(&self, db: &Db, ports: &Ports, ctx: &TenantContext, id: Uuid) -> Result<(), WorkflowError> {
@@ -1633,7 +1633,27 @@ pub async fn complete(
     customer_id: Option<Uuid>,
     expected_total: Option<&str>,
 ) -> Result<CompletedOrder, WorkflowError> {
-    complete_as(db, ports, ctx, cart_id, Some((token, customer_id)), expected_total, None).await
+    complete_expecting(db, ports, ctx, cart_id, token, customer_id, Expected { total: expected_total, amount_due: None }).await
+}
+
+/// What the shopper saw before completing.
+#[derive(Clone, Copy, Default)]
+pub struct Expected<'a> {
+    pub total: Option<&'a str>,
+    pub amount_due: Option<&'a str>,
+}
+
+/// Like `complete`, also refusing when the amount due after stored value differs.
+pub async fn complete_expecting(
+    db: &Db,
+    ports: &Ports,
+    ctx: &TenantContext,
+    cart_id: Uuid,
+    token: Option<&str>,
+    customer_id: Option<Uuid>,
+    expected: Expected<'_>,
+) -> Result<CompletedOrder, WorkflowError> {
+    complete_as(db, ports, ctx, cart_id, Some((token, customer_id)), expected, None).await
 }
 
 /// Require that `payment` still holds money for this cart or its order.
@@ -1671,7 +1691,7 @@ async fn complete_as(
     ctx: &TenantContext,
     cart_id: Uuid,
     shopper: Shopper<'_>,
-    expected_total: Option<&str>,
+    expected: Expected<'_>,
     payment: Option<Uuid>,
 ) -> Result<CompletedOrder, WorkflowError> {
     let changed = || WorkflowError::new("cart_changed", "cart delivery keeps changing");
@@ -1706,7 +1726,7 @@ async fn complete_as(
     }
     let mut seen = Some(seen);
     for _ in 0..4 {
-        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected_total, payment, seen.take()).await;
+        let attempt = complete_once(db, ports, ctx, cart_id, shopper, expected, payment, seen.take()).await;
         match attempt {
             Err(err) if err.code == delivery::STALE => {
                 match refresh_delivery(db, ports, ctx, cart_id).await {
@@ -1726,7 +1746,7 @@ async fn complete_once(
     ctx: &TenantContext,
     cart_id: Uuid,
     shopper: Shopper<'_>,
-    expected_total: Option<&str>,
+    expected: Expected<'_>,
     payment: Option<Uuid>,
     seen: Option<Option<PaymentAttempt>>,
 ) -> Result<CompletedOrder, WorkflowError> {
@@ -1776,11 +1796,11 @@ async fn complete_once(
         if matches!(replay_complete(&tx, ports, cart_id).await?, Replay::None) && ports.order.for_cart(&tx, cart_id).await?.is_none() {
             if let Err(err) = stored_value::require_owner(&tx, ports, cart_id, shopper.and_then(|(_, c)| c)).await {
                 if payment.is_some() && err.code == "authentication_required" {
-                    return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+                    return Err(refuse_draft(db, ports, ctx, tx, cart_id, err, shopper.is_some()).await);
                 }
                 return Err(err);
             }
-            if stored_value::acknowledge(&tx, cart_id).await? {
+            if stored_value::report_loss(&tx, cart_id, shopper.is_some()).await? {
                 ports.payment.release_refused(&mut tx, cart_id).await?;
                 tx.commit().await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
                 return Err(stored_value::insufficient());
@@ -1794,7 +1814,7 @@ async fn complete_once(
             return Err(err);
         }
     };
-    if let Some(expected) = expected_total {
+    if let Some(expected) = expected.total {
         if trim_amount(expected) != body.total {
             let _ = tx.rollback().await;
             return Err(WorkflowError::new("cart_changed", "cart total changed"));
@@ -1884,6 +1904,7 @@ async fn complete_once(
                     .map_err(db_err)?;
             }
             stored_value::require_owner(&tx, ports, cart_id, shopper.and_then(|(_, c)| c)).await?;
+            stored_value::expect_due(&tx, cart_id, expected.amount_due).await?;
             if !payment_started(&tx, existing.order_id).await? {
                 let locked = load_body(&tx, ports, cart_id, true).await?;
                 if locked.requirements.iter().any(|row| row.code == "not_orderable") {
@@ -1907,11 +1928,11 @@ async fn complete_once(
             }
             if let Err(err) = stored_value::require_owner(&tx, ports, cart_id, shopper.and_then(|(_, c)| c)).await {
                 if payment.is_some() && err.code == "authentication_required" {
-                    return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+                    return Err(refuse_draft(db, ports, ctx, tx, cart_id, err, shopper.is_some()).await);
                 }
                 return Err(err);
             }
-            if stored_value::acknowledge(&tx, cart_id).await? {
+            if stored_value::report_loss(&tx, cart_id, shopper.is_some()).await? {
                 ports.payment.release_refused(&mut tx, cart_id).await?;
                 tx.commit().await.map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
                 let _ = refresh_delivery(db, ports, ctx, cart_id).await;
@@ -1923,6 +1944,7 @@ async fn complete_once(
                 let _ = tx.rollback().await;
                 return Err(WorkflowError::new("cart_changed", "cart total changed"));
             }
+            stored_value::expect_due(&tx, cart_id, expected.amount_due).await?;
             if !locked.requirements.is_empty() {
                 let _ = tx.rollback().await;
                 return Err(WorkflowError::new(
@@ -1932,7 +1954,7 @@ async fn complete_once(
             }
             if locked.totals_stale {
                 let err = WorkflowError::new("cart_changed", "cart totals are owed");
-                return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+                return Err(refuse_draft(db, ports, ctx, tx, cart_id, err, shopper.is_some()).await);
             }
             let view = ports.cart.cart(&tx, cart_id).await?;
             mark_completing(&mut tx, cart_id).await?;
@@ -1943,13 +1965,13 @@ async fn complete_once(
     };
     if let Err(err) = ports.payment.sync_owner(&mut tx, draft.order_id).await {
         if fresh && matches!(err.code, "cart_changed" | "payment_failed" | "checkout_incomplete") {
-            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err, shopper.is_some()).await);
         }
         return Err(err);
     }
     if fresh && let Err(err) = totals::copy_to_draft(&mut tx, ports, cart_id, draft.order_id).await {
         if matches!(err.code, "promotion_limit_reached" | "coupon_code_unavailable" | "validation_error" | "insufficient_store_credit") {
-            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err).await);
+            return Err(refuse_draft(db, ports, ctx, tx, cart_id, err, shopper.is_some()).await);
         }
         let _ = tx.rollback().await;
         return Err(err);
@@ -1966,7 +1988,7 @@ async fn complete_once(
             Err(err) if err.code == "payment_failed" || err.code == "insufficient_store_credit" => {
                 abandon_draft(db, ports, ctx, cart_id, draft.order_id).await?;
                 if err.code == "insufficient_store_credit" {
-                    refit_refused(db, ports, ctx, cart_id).await?;
+                    refit_refused(db, ports, ctx, cart_id, shopper.is_some()).await?;
                 }
                 return Err(err);
             }
@@ -2010,6 +2032,7 @@ async fn refuse_draft(
     tx: Tx,
     cart_id: Uuid,
     err: WorkflowError,
+    seen_by_shopper: bool,
 ) -> WorkflowError {
     let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
     let held = cart_payment(&tx, cart_id).await;
@@ -2034,7 +2057,7 @@ async fn refuse_draft(
         return failed;
     }
     if err.code == "insufficient_store_credit" {
-        return match refit_refused(db, ports, ctx, cart_id).await {
+        return match refit_refused(db, ports, ctx, cart_id, seen_by_shopper).await {
             Ok(()) => err,
             Err(failed) => failed,
         };
@@ -2045,8 +2068,17 @@ async fn refuse_draft(
 }
 
 /// Save the refitted stored value of a cart this completion refused, so the next attempt proceeds.
-async fn refit_refused(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: Uuid) -> Result<(), WorkflowError> {
+async fn refit_refused(db: &Db, ports: &Ports, ctx: &TenantContext, cart_id: Uuid, seen_by_shopper: bool) -> Result<(), WorkflowError> {
     let internal = |e: ecom_db::DbError| WorkflowError::new("internal_error", e.to_string());
+    if !seen_by_shopper {
+        // A background refusal leaves the loss for the shopper's next attempt.
+        let mut tx = db.begin(ctx).await.map_err(internal)?;
+        lock_cart(&mut tx, cart_id).await?;
+        stored_value::lose(&tx, cart_id).await?;
+        tx.commit().await.map_err(internal)?;
+        let _ = refresh_totals(db, ports, ctx, cart_id).await;
+        return Ok(());
+    }
     if refresh_totals(db, ports, ctx, cart_id).await.is_err() {
         // The next attempt refits the cart and reports the loss.
         return Ok(());

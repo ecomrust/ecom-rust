@@ -64,6 +64,23 @@ pub(crate) async fn lost(tx: &Tx, cart: Uuid) -> Result<bool> {
     Ok(!rows(tx, "SELECT id FROM carts WHERE store_id = $1 AND id = $2 AND stored_value_lost", cart).await?.is_empty())
 }
 
+/// Report a recorded loss. Only a shopper's own attempt clears it.
+pub(crate) async fn report_loss(tx: &Tx, cart: Uuid, shopper: bool) -> Result<bool> {
+    if shopper { acknowledge(tx, cart).await } else { lost(tx, cart).await }
+}
+
+/// Refuse when the amount left after stored value differs from what the shopper saw.
+pub async fn expect_due(tx: &Tx, cart: Uuid, expected: Option<&str>) -> Result<()> {
+    let Some(expected) = expected else { return Ok(()) };
+    let changed = || WorkflowError::new("cart_changed", "cart amount due changed");
+    let expected = Decimal::from_str(expected.trim()).map_err(|_| changed())?;
+    let p = purchase(tx, cart).await?;
+    let total = Decimal::from_str(&p.total).map_err(|e| parse_err(e.to_string()))?;
+    // A payment already taken still paid this amount, so it is not subtracted.
+    let due = (total - applied(tx, cart).await?).max(Decimal::ZERO);
+    if expected == due { Ok(()) } else { Err(changed()) }
+}
+
 pub(crate) fn insufficient() -> WorkflowError {
     WorkflowError::new("insufficient_store_credit", "applied stored value is no longer available")
 }
@@ -360,7 +377,7 @@ pub enum Prepared {
 }
 
 /// Check a cart before a payment or payment session is created on it.
-pub async fn prepare_payment(tx: &mut Tx, ports: &Ports, cart: Uuid, shopper: Option<Uuid>) -> Result<Prepared> {
+pub async fn prepare_payment(tx: &mut Tx, ports: &Ports, cart: Uuid, shopper: Option<Uuid>, expected_due: Option<&str>) -> Result<Prepared> {
     guard_edit(tx, &*ports.fulfillment, &*ports.pricing, &*ports.payment, cart).await?;
     let owner = owner(tx, ports, cart).await?;
     if owner.is_some() && owner != shopper {
@@ -369,5 +386,6 @@ pub async fn prepare_payment(tx: &mut Tx, ports: &Ports, cart: Uuid, shopper: Op
     if acknowledge(tx, cart).await? {
         return Ok(Prepared::Lost(insufficient()));
     }
+    expect_due(tx, cart, expected_due).await?;
     Ok(Prepared::Ready(owner))
 }

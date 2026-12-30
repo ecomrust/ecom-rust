@@ -916,6 +916,14 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
     })
 }
 
+fn expected_amount_due(body: &serde_json::Value) -> Result<Option<&str>, ApiError> {
+    match body.get("expected_amount_due") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(due)) => Ok(Some(due)),
+        Some(_) => Err(ApiError::validation()),
+    }
+}
+
 #[utoipa::path(post, path = "/api/v1/store/carts/{id}/payments", responses((status = 201, description = "Checkout payment created")), tag = "store")]
 pub async fn cart_payment(
     State(state): State<crate::state::AppState>,
@@ -938,6 +946,7 @@ pub async fn cart_payment(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| ApiError::validation())?;
+    let expected_due = expected_amount_due(&body)?;
     let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = TenantContext::new(store_id, actor(&auth));
     let checked = sessions::check_method(&state, &ctx, &auth, cart_id, method_id).await?;
@@ -984,7 +993,7 @@ pub async fn cart_payment(
             method_id
         }
     };
-    if let ecom_checkout::Prepared::Lost(err) = ecom_checkout::prepare_payment(&mut tx, &state.kernel.ports, cart_id, auth.customer_id)
+    if let ecom_checkout::Prepared::Lost(err) = ecom_checkout::prepare_payment(&mut tx, &state.kernel.ports, cart_id, auth.customer_id, expected_due)
         .await
         .map_err(ApiError::from_workflow)?
     {
@@ -1047,7 +1056,8 @@ pub async fn cart_complete(
     let expected = body
         .get("expected_total")
         .and_then(|value| value.as_str());
-    let completed = ecom_checkout::complete(
+    let expected = ecom_checkout::Expected { total: expected, amount_due: expected_amount_due(&body)? };
+    let completed = ecom_checkout::complete_expecting(
         &state.db,
         &state.kernel.ports,
         &ctx,

@@ -107,7 +107,7 @@ pub async fn gift_cards_update(State(state): State<AppState>, Path(id): Path<Uui
 #[utoipa::path(post, path = "/api/v1/admin/gift_cards/{id}/cancel", responses((status = 200, description = "Gift card canceled")), tag = "admin")]
 pub async fn gift_cards_cancel(State(state): State<AppState>, Path(id): Path<Uuid>, req: Request) -> Reply {
     let mut tx = write(&state, req).await?;
-    let canceled = ecom_pricing::cancel_gift_card(&mut tx, id).await.map_err(fail)?;
+    let canceled = ecom_pricing::cancel_gift_card(&mut tx, &state.kernel.ports, id).await.map_err(fail)?;
     card(tx, canceled).await
 }
 

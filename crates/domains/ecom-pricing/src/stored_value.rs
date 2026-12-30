@@ -385,9 +385,16 @@ pub async fn update_gift_card(tx: &mut Tx, ports: &Ports, card_id: Uuid, input: 
     get_gift_card(tx, card_id).await
 }
 
-pub async fn cancel_gift_card(tx: &mut Tx, card_id: Uuid) -> Result<GiftCard> {
+pub async fn cancel_gift_card(tx: &mut Tx, ports: &Ports, card_id: Uuid) -> Result<GiftCard> {
     begin_write(tx).await?;
-    let c = lock_card(tx, card_id).await?;
+    let found = card(tx, card_id).await?;
+    if found.status == "canceled" {
+        return get_gift_card(tx, card_id).await;
+    }
+    if !found.deletable() {
+        return Err(err("cannot_change_once_used", "gift card has been used"));
+    }
+    let c = lock_released(tx, ports, card_id).await?;
     if c.status == "canceled" {
         return get_gift_card(tx, card_id).await;
     }
@@ -430,13 +437,8 @@ fn moved() -> WorkflowError {
     err("concurrent_update", "the gift card was applied to another cart meanwhile")
 }
 
-pub async fn destroy_gift_card(tx: &mut Tx, ports: &Ports, card_id: Uuid) -> Result<()> {
-    begin_write(tx).await?;
-    let found = card(tx, card_id).await?;
-    if !found.deletable() {
-        return Err(err("cannot_destroy_used_gift_card", "gift card has been used"));
-    }
-    // The holding cart is locked before the card.
+/// Release an open hold, locking its cart before the card, and lock the card.
+async fn lock_released(tx: &mut Tx, ports: &Ports, card_id: Uuid) -> Result<Card> {
     if let Some(cart) = holder(tx, card_id).await? {
         ports.cart.release_gift_card(tx, cart, card_id).await?;
     }
@@ -444,6 +446,16 @@ pub async fn destroy_gift_card(tx: &mut Tx, ports: &Ports, card_id: Uuid) -> Res
     if holder(tx, card_id).await?.is_some() {
         return Err(moved());
     }
+    Ok(c)
+}
+
+pub async fn destroy_gift_card(tx: &mut Tx, ports: &Ports, card_id: Uuid) -> Result<()> {
+    begin_write(tx).await?;
+    let found = card(tx, card_id).await?;
+    if !found.deletable() {
+        return Err(err("cannot_destroy_used_gift_card", "gift card has been used"));
+    }
+    let c = lock_released(tx, ports, card_id).await?;
     if !c.unused() {
         return Err(err("cannot_destroy_used_gift_card", "gift card has been used"));
     }
