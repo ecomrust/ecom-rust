@@ -1094,22 +1094,32 @@ pub(crate) async fn refund(tx: &mut Tx, d: &StoreCreditDraw, payment: Uuid, refu
     let value = drawn(d)?;
     let captured = event_of(tx, &c, payment, "capture").await?.ok_or_else(insufficient)?;
     let code = payment.to_string();
-    let mut back = Decimal::ZERO;
-    for r in all(tx, "SELECT amount FROM store_credit_events WHERE store_id = $1 AND authorization_code = $2 AND action = 'credit'", args![code.clone()]).await? {
-        back += stored(tx, &r, "amount", c.amount.currency)?.amount;
+    // The card or credit already holds this much of the capture. A refund marked
+    // completed is settled; amount already put back and no longer covered by
+    // another completed refund belongs to the retry and must not be credited again.
+    let put_back = (captured.amount - c.used.amount).max(Decimal::ZERO);
+    let mut settled = Decimal::ZERO;
+    for r in all(
+        tx,
+        "SELECT amount FROM refunds WHERE store_id = $1 AND payment_id = $2 AND status = 'completed' AND id <> $3",
+        args![payment, refund],
+    )
+    .await?
+    {
+        settled += stored(tx, &r, "amount", c.amount.currency)?.amount;
     }
-    if back >= captured.amount {
-        record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
-        return Ok(());
-    }
-    if back + value.amount > captured.amount {
+    let uncovered = (put_back - settled).max(Decimal::ZERO);
+    let restore = (value.amount - uncovered).max(Decimal::ZERO);
+    if restore > c.used.amount {
         return Err(err("refund_amount_exceeds_balance", "refund exceeds the spent store credit"));
     }
-    set_spent(tx, &c, c.used.amount - value.amount).await?;
-    record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
-    if let Some(card) = card {
-        set_used(tx, &card, card.used.amount - value.amount).await?;
-        restate(tx, card.id).await?;
+    if restore > Decimal::ZERO {
+        set_spent(tx, &c, c.used.amount - restore).await?;
+        if let Some(card) = card {
+            set_used(tx, &card, card.used.amount - restore).await?;
+            restate(tx, card.id).await?;
+        }
     }
+    record(tx, &c, Event { action: "credit", amount: value, code: &code, payment: Some(payment), refund: Some(refund) }).await?;
     Ok(())
 }
