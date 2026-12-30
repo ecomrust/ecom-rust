@@ -34,7 +34,13 @@ pub async fn returns_index(
         .map_err(fail)?;
     let found = ecom_fulfillment::list(&tx, order).await.map_err(fail)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(list(found.into_iter().map(|r| json!(r)).collect())))
+    Ok(Json(list(found.into_iter().map(|record| {
+        let mut value = json!(record);
+        if let Some(body) = value.as_object_mut() {
+            body.remove("memo");
+        }
+        value
+    }).collect())))
 }
 
 #[utoipa::path(post, path = "/api/v1/store/orders/{id}/returns", responses((status = 201, description = "Return requested")), tag = "store")]
