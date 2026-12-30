@@ -16,6 +16,61 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const PRIVATE_MAX_BYTES: u64 = 6 * 1024 * 1024;
 /// Seconds a signed private file URL stays valid.
 pub const PRIVATE_URL_TTL: i64 = 300;
+/// The largest CSV an import upload accepts.
+pub const CSV_IMPORT_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// The largest CSV an export writes.
+pub const CSV_EXPORT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// A CSV being written to disk. Dropping it before it is stored removes it.
+pub struct CsvDraft {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    size: u64,
+    limit: u64,
+}
+
+impl CsvDraft {
+    fn create(path: PathBuf, limit: u64) -> Result<Self, WorkflowError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(io_err)?;
+        }
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(io_err)?;
+        Ok(Self { path, file: Some(file), size: 0, limit })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), WorkflowError> {
+        self.size += bytes.len() as u64;
+        if self.size > self.limit {
+            return Err(WorkflowError::new("file_too_large", "file is too large"));
+        }
+        let file = self.file.as_mut().ok_or_else(|| WorkflowError::new("internal_error", "draft is closed"))?;
+        std::io::Write::write_all(file, bytes).map_err(io_err)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CsvDraft {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn io_err(err: std::io::Error) -> WorkflowError {
+    WorkflowError::new("internal_error", err.to_string())
+}
+
+/// CSV files live under their own key segment, apart from downloadable media.
+fn is_csv(storage_key: &str) -> bool {
+    storage_key.split('/').nth(1) == Some("csv")
+}
 
 #[derive(Clone)]
 pub struct LocalFiles {
@@ -267,6 +322,9 @@ impl FilePort for LocalFiles {
         if status != "ready" {
             return Err(WorkflowError::new("validation_error", "file is not ready"));
         }
+        if is_csv(&info.storage_key) {
+            return Err(WorkflowError::new("upload_not_found", "file was not found"));
+        }
         if !ready_as(tx, id, "private").await? {
             return Err(WorkflowError::new("attachment_must_be_private", "file is not private"));
         }
@@ -288,11 +346,94 @@ impl FilePort for LocalFiles {
         tx.rollback()
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        if is_csv(&stored) {
+            return Err(missing());
+        }
         let bytes = std::fs::read(self.path_for(&stored)).map_err(|_| missing())?;
         if bytes.len() as u64 != info.byte_size {
             return Err(missing());
         }
         Ok((info, bytes))
+    }
+
+    fn csv_draft(&self, tenant: &TenantContext, limit: u64) -> Result<CsvDraft, WorkflowError> {
+        let key = format!("{}/csv/{}.part", tenant.store_id(), Uuid::now_v7());
+        CsvDraft::create(self.path_for(&key), limit)
+    }
+
+    async fn put_csv(&self, tx: &mut Tx, mut draft: CsvDraft, filename: &str) -> Result<FileInfo, WorkflowError> {
+        if draft.size == 0 {
+            return Err(WorkflowError::new("invalid_csv", "file is empty"));
+        }
+        let id = Uuid::now_v7();
+        let storage_key = format!("{}/csv/{id}", tx.store_id());
+        let filename = sanitize_filename(filename);
+        let dialect = tx.dialect();
+        let sql = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
+                 byte_size, status, metadata, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, 'private', $3, $4, 'text/csv', $5, 'ready', '{}'::jsonb, now(), now())"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "INSERT INTO files (id, store_id, visibility, storage_key, filename, content_type, \
+                 byte_size, status, metadata, created_at, updated_at) \
+                 VALUES (?, ?, 'private', ?, ?, 'text/csv', ?, 'ready', '{}', datetime('now'), datetime('now'))"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [
+                    uuid_val(dialect, id),
+                    uuid_val(dialect, tx.store_id()),
+                    storage_key.clone().into(),
+                    filename.clone().into(),
+                    (draft.size as i64).into(),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        draft.file = None;
+        std::fs::rename(&draft.path, self.path_for(&storage_key)).map_err(io_err)?;
+        Ok(FileInfo { id, filename, content_type: "text/csv".into(), byte_size: draft.size, storage_key })
+    }
+
+    async fn csv_file(&self, tx: &Tx, id: Uuid) -> Result<(FileInfo, PathBuf), WorkflowError> {
+        let (info, stored, status) = load_file(tx, id).await?;
+        if status != "ready" || !is_csv(&stored) || !ready_as(tx, id, "private").await? {
+            return Err(WorkflowError::new("not_found", "file was not found"));
+        }
+        Ok((info, self.path_for(&stored)))
+    }
+
+    async fn claim_csv(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError> {
+        let (info, _) = self.csv_file(tx, id).await?;
+        attach(tx, id).await?;
+        Ok(info)
+    }
+
+    async fn remove_csv(&self, tx: &mut Tx, id: Uuid) -> Result<PathBuf, WorkflowError> {
+        let (_, path) = self.csv_file(tx, id).await?;
+        let dialect = tx.dialect();
+        let sql = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "UPDATE files SET deleted_at = now(), updated_at = now() WHERE store_id = $1::uuid AND id = $2::uuid"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "UPDATE files SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE store_id = ? AND id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [uuid_val(dialect, tx.store_id()), uuid_val(dialect, id)],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(path)
     }
 
     async fn get_many(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashMap<Uuid, FileInfo>, WorkflowError> {
@@ -374,6 +515,9 @@ impl FilePort for LocalFiles {
         tx.rollback()
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        if is_csv(&storage_key) {
+            return Err(WorkflowError::new("not_found", "file was not found"));
+        }
         if status != "ready" {
             return Err(WorkflowError::new("validation_error", "file is not ready"));
         }

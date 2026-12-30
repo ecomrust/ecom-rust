@@ -1310,6 +1310,31 @@ pub trait FilePort: Send + Sync {
         let _ = (tenant, id);
         Err(missing("FilePort"))
     }
+    /// Start writing a CSV of at most `limit` bytes to disk.
+    fn csv_draft(&self, tenant: &TenantContext, limit: u64) -> Result<crate::files::CsvDraft, WorkflowError> {
+        let _ = (tenant, limit);
+        Err(missing("FilePort"))
+    }
+    /// Store a finished CSV apart from media files.
+    async fn put_csv(&self, tx: &mut Tx, draft: crate::files::CsvDraft, filename: &str) -> Result<FileInfo, WorkflowError> {
+        let _ = (tx, draft, filename);
+        Err(missing("FilePort"))
+    }
+    /// A live CSV file and where its bytes are on disk.
+    async fn csv_file(&self, tx: &Tx, id: Uuid) -> Result<(FileInfo, std::path::PathBuf), WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
+    /// Mark a live CSV file attached.
+    async fn claim_csv(&self, tx: &mut Tx, id: Uuid) -> Result<FileInfo, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
+    /// Delete a CSV file. The caller unlinks the returned path after commit.
+    async fn remove_csv(&self, tx: &mut Tx, id: Uuid) -> Result<std::path::PathBuf, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
 }
 
 #[async_trait::async_trait]
