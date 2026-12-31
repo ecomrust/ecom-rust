@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, InstancePre, Linker, Val};
-use wasmtime::{Config, Engine, PoolingAllocationConfig, Store};
+use wasmtime::{Cache, CacheConfig, Config, Engine, PoolingAllocationConfig, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
 
 pub struct CallState {
@@ -107,6 +107,11 @@ impl Runtime {
         config.epoch_interruption(true);
         config.cranelift_nan_canonicalization(true);
         config.allocation_strategy(PoolingAllocationConfig::default());
+        // Disk cache is keyed by engine config, Wasmtime version, and component bytes.
+        // A cache miss still compiles; Host, Store, fuel, and epoch stay per process.
+        if let Ok(cache) = Cache::new(CacheConfig::new()) {
+            config.cache(Some(cache));
+        }
 
         let engine =
             Engine::new(&config).map_err(|e| HostError::new("invalid_package", e.to_string()))?;

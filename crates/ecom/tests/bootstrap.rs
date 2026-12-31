@@ -10,6 +10,12 @@ use ecom_test_support::{Dialect, TestDb};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
 
+fn ecom_bin() -> std::ffi::OsString {
+    std::env::var_os("CARGO_BIN_EXE_ecom")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_ecom"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ecom").into())
+}
+
 struct Workdir {
     dir: PathBuf,
     url: String,
@@ -50,7 +56,7 @@ impl Workdir {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ecom"));
+        let mut command = Command::new(ecom_bin());
         command
             .args(args)
             .current_dir(&self.dir)
