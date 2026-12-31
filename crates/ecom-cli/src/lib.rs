@@ -91,6 +91,21 @@ enum PluginCommand {
         /// Plugin id and version, as plugin@version
         plugin_version: String,
     },
+    /// Restore the standby plugin version
+    Rollback {
+        /// Plugin id
+        plugin: String,
+    },
+    /// Disable a plugin and keep its data until purge
+    Uninstall {
+        /// Plugin id
+        plugin: String,
+    },
+    /// Drop kept plugin data after uninstall
+    Purge {
+        /// Plugin id
+        plugin: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -183,6 +198,15 @@ pub fn run() -> ExitCode {
         Some(Command::Plugin {
             command: PluginCommand::Reject { plugin_version },
         }) => run_async(ecom_app::plugin_reject(&plugin_version)),
+        Some(Command::Plugin {
+            command: PluginCommand::Rollback { plugin },
+        }) => run_async(ecom_app::plugin_rollback(&plugin)),
+        Some(Command::Plugin {
+            command: PluginCommand::Uninstall { plugin },
+        }) => run_async(ecom_app::plugin_uninstall(&plugin)),
+        Some(Command::Plugin {
+            command: PluginCommand::Purge { plugin },
+        }) => run_async(ecom_app::plugin_purge(&plugin)),
         None => {
             let _ = <Cli as clap::CommandFactory>::command().print_help();
             println!();

@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub use context::TenantContext;
 pub use plugins::{
     CoreServices, EmptyPluginHost, PluginHost, PluginInvokeError, PluginSnapshot, Plugins,
-    ProviderCall, ProviderInfo,
+    ProviderCall, ProviderInfo, current_plugin_snapshot, with_plugin_snapshot,
 };
 pub use ports::Ports;
 pub use secrets::SecretBox;

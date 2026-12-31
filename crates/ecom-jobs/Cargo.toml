@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["time", "sync"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 ecom-test-support = { path = "../ecom-test-support" }
 sea-orm = { workspace = true }
 tokio = { workspace = true }

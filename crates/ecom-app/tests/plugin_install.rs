@@ -503,7 +503,11 @@ async fn development_unsigned_requires_flag() {
     configure(&db, "development", false);
     let dir = std::env::temp_dir().join(format!("ecom-unsigned-dev-{}", Uuid::now_v7()));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("manifest.toml"), signed_manifest()).unwrap();
+    fs::write(
+        dir.join("manifest.toml"),
+        "id = \"acme.unsigned\"\nversion = \"1.0.0\"\nhost_api = \"^1.0\"\nname = \"Fixture\"\ncomponent = \"component.wasm\"\n",
+    )
+    .unwrap();
     fs::write(dir.join("component.wasm"), BUNDLED_TAX_WASM).unwrap();
     let err = ecom_app::plugin_install(dir.to_str().unwrap())
         .await
@@ -513,7 +517,21 @@ async fn development_unsigned_requires_flag() {
     ecom_app::plugin_install(dir.to_str().unwrap())
         .await
         .expect("development with flag");
-    assert_eq!(installed_version(&db).await, "1.0.0");
+    let backend = db.db().conn().get_database_backend();
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT v.version AS version FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = 'acme.unsigned'",
+        ))
+        .await
+        .unwrap()
+        .expect("installed version");
+    let version: String = row.try_get("", "version").unwrap();
+    assert_eq!(version, "1.0.0");
     let _ = fs::remove_dir_all(dir);
 }
 

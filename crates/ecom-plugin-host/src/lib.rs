@@ -21,10 +21,10 @@ pub use outbound::{HostConfig, SmtpRelay, override_target};
 pub use package::permit_loopback_package_fetch;
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
-    BUNDLED_TAX_WASM, BundledPlugin, FetchedSource, Package, TrustedKey, archive_is_signed,
-    bundled_package, bundled_source, digest_hex, fetch_source, load_trusted_keys,
-    open_unsigned_archive, read_archive_file, read_package_dir, resolve_source, store_archive,
-    verify_signed_archive,
+    BUNDLED_TAX_WASM, BundledPlugin, FIXTURE_EMAIL_WASM, FIXTURE_PAYMENT_WASM, FetchedSource,
+    Package, TrustedKey, archive_is_signed, bundled_package, bundled_source, digest_hex,
+    fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
+    resolve_source, store_archive, verify_signed_archive,
 };
 pub use runtime::Runtime;
 
@@ -43,6 +43,22 @@ impl Host {
 
     pub fn configure(&self, config: HostConfig) {
         self.inner.runtime.services.set_config(config);
+    }
+
+    pub fn set_cache_dir(&self, dir: impl Into<std::path::PathBuf>) {
+        self.inner.set_cache_dir(dir.into());
+    }
+
+    pub async fn rollback(&self, plugin: &str) -> Result<(), HostError> {
+        self.inner.rollback(plugin).await
+    }
+
+    pub async fn uninstall(&self, plugin: &str) -> Result<(), HostError> {
+        self.inner.uninstall(plugin).await
+    }
+
+    pub async fn purge(&self, plugin: &str) -> Result<(), HostError> {
+        self.inner.purge(plugin).await
     }
 
     pub fn plugins(&self) -> Plugins {
@@ -171,13 +187,17 @@ impl PluginHost for Host {
         };
         let contract = runtime::contract_name(&call.contract)
             .ok_or_else(|| unavailable(format!("unknown provider contract {}", call.contract)))?;
-        let mut found = self.inner.provider(contract, &call.provider);
-        if found.is_none() {
+        let pinned = ecom_kernel::current_plugin_snapshot();
+        let snapshot = pinned.clone().unwrap_or_else(|| self.snapshot());
+        let mut found = self.inner.provider_in(&snapshot, contract, &call.provider);
+        if found.is_none() && pinned.is_none() {
             self.inner
                 .reload_installed()
                 .await
                 .map_err(|err| unavailable(err.message))?;
-            found = self.inner.provider(contract, &call.provider);
+            found = self
+                .inner
+                .provider_in(&self.snapshot(), contract, &call.provider);
         }
         let (plugin, key) = found.ok_or_else(|| unavailable("provider is unavailable".into()))?;
         let pre = plugin
@@ -203,10 +223,12 @@ impl PluginHost for Host {
 
     async fn provider_info(&self, contract: &str, provider: &str) -> Option<ProviderInfo> {
         let contract = runtime::contract_name(contract)?;
-        let mut found = self.inner.provider(contract, provider);
-        if found.is_none() {
+        let pinned = ecom_kernel::current_plugin_snapshot();
+        let snapshot = pinned.clone().unwrap_or_else(|| self.snapshot());
+        let mut found = self.inner.provider_in(&snapshot, contract, provider);
+        if found.is_none() && pinned.is_none() {
             self.inner.reload_installed().await.ok()?;
-            found = self.inner.provider(contract, provider);
+            found = self.inner.provider_in(&self.snapshot(), contract, provider);
         }
         let (plugin, key) = found?;
         let declared = plugin.manifest.providers.iter().find(|offered| {
@@ -227,8 +249,11 @@ impl PluginHost for Host {
             return Vec::new();
         };
         // Pick up plugins installed by another process; a failed reload keeps the loaded ones.
-        let _ = self.inner.reload_installed().await;
-        self.inner.providers(contract)
+        if ecom_kernel::current_plugin_snapshot().is_none() {
+            let _ = self.inner.reload_installed().await;
+        }
+        let snapshot = ecom_kernel::current_plugin_snapshot().unwrap_or_else(|| self.snapshot());
+        self.inner.providers_in(&snapshot, contract)
     }
 
     fn attach_core_services(&self, services: Arc<dyn CoreServices>) {

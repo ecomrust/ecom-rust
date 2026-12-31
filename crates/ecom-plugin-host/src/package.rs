@@ -23,6 +23,12 @@ pub const BUNDLED_PAYMENTS_MANIFEST: &str =
     include_str!("../../../plugins/ecom.payments/plugin.toml");
 pub const BUNDLED_PAYMENTS_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ecom.payments/component.wasm"));
+/// Payment guest used by lifecycle tests to tell two versions apart.
+pub const FIXTURE_PAYMENT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm"));
+/// Email guest used to tell a concurrent successor install from a payment guest.
+pub const FIXTURE_EMAIL_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm"));
 
 const MAX_COMPRESSED: u64 = 64 * 1024 * 1024;
 const MAX_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
@@ -145,6 +151,19 @@ pub fn package_from_parts(
         archive: None,
         publisher_key_id: None,
     })
+}
+
+pub(crate) fn archive_component(
+    bytes: &[u8],
+    component_name: &str,
+) -> Result<(String, Vec<u8>), HostError> {
+    let opened = open_archive(bytes)?;
+    let component = opened
+        .files
+        .get(component_name)
+        .cloned()
+        .ok_or_else(|| HostError::new("invalid_package", "component is missing"))?;
+    Ok((opened.digest, component))
 }
 
 pub fn digest_hex(bytes: &[u8]) -> String {

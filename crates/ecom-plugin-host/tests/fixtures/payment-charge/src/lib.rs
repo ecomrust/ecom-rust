@@ -8,6 +8,8 @@ struct FixturePayment;
 
 impl Plugin for FixturePayment {}
 
+const FIXTURE_BUILD: u8 = if cfg!(ecom_plugin_payment_alt) { 2 } else { 1 };
+
 fn succeeded(reference: String) -> PaymentResult {
     PaymentResult {
         outcome: Outcome::Succeeded,
@@ -85,6 +87,7 @@ impl PaymentProvider for FixturePayment {
     }
 
     fn dashboard_url(ctx: CallContext, binding: Binding, reference: String) -> Option<String> {
+        let _ = std::hint::black_box(FIXTURE_BUILD);
         probe::run(ctx, binding, &reference)
     }
 

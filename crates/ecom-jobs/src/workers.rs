@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use apalis::prelude::{AbortError, BoxDynError};
 use ecom_db::{DbError, Pool};
-use ecom_kernel::{Db, TenantContext};
+use ecom_kernel::{Db, PluginSnapshot, Plugins, TenantContext, with_plugin_snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -61,6 +61,8 @@ pub struct JobCtx {
     /// Job name, or the event name for subscribers.
     pub name: String,
     pub payload: Value,
+    /// Plugin registry captured when this job started.
+    pub snapshot: PluginSnapshot,
 }
 
 impl JobCtx {
@@ -110,6 +112,7 @@ pub(crate) struct JobEnvelope {
 /// Registry of job handlers and event subscribers.
 pub struct Jobs {
     db: Db,
+    plugins: Option<Arc<Plugins>>,
     handlers: HashMap<String, Handler>,
     subscribers: Vec<Subscriber>,
 }
@@ -118,9 +121,16 @@ impl Jobs {
     pub fn new(db: Db) -> Self {
         Self {
             db,
+            plugins: None,
             handlers: HashMap::new(),
             subscribers: Vec::new(),
         }
+    }
+
+    /// Pin the plugin registry at the start of every job.
+    pub fn hold_plugins(&mut self, plugins: Arc<Plugins>) -> &mut Self {
+        self.plugins = Some(plugins);
+        self
     }
 
     /// Handle `kind = 'job'` rows named `name`.
@@ -305,14 +315,22 @@ impl Jobs {
                 return Ok(());
             }
         }
+        let snapshot = self
+            .plugins
+            .as_ref()
+            .map(|plugins| plugins.snapshot())
+            .unwrap_or_default();
         let ctx = JobCtx {
             db: self.db.clone(),
             tenant: tenant.clone(),
             id: job.id,
             name: job.name.clone(),
             payload,
+            snapshot: snapshot.clone(),
         };
-        let mut task = AbortOnDrop(tokio::spawn(async move { handler(ctx).await }));
+        let mut task = AbortOnDrop(tokio::spawn(with_plugin_snapshot(snapshot, async move {
+            handler(ctx).await
+        })));
         match tokio::time::timeout(TIMEOUT, &mut task.0).await {
             Ok(Ok(result)) => result?,
             Ok(Err(err)) => return Err(JobError::retry(format!("job panicked: {err}"))),
