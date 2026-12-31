@@ -68,5 +68,7 @@ async fn kernel_holds_unimplemented_ports_and_marketplace_ports_stay_none() {
 fn catalog_accepts_product_and_order_keys_and_rejects_unknown() {
     assert!(catalog_contains("write_products"));
     assert!(catalog_contains("write_orders"));
+    assert!(catalog_contains("read_acme.points"));
+    assert!(catalog_contains("write_acme.points"));
     assert!(!catalog_contains("write_unknown_slice_key"));
 }

@@ -12,6 +12,10 @@ impl PermissionKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn from_owned(key: String) -> Self {
+        Self(Cow::Owned(key))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,9 +125,25 @@ pub fn admin_role_permissions() -> PermissionSet {
     PermissionSet::from_keys(FOUNDATION_ADMIN_KEYS.iter().copied())
 }
 
+/// Plugin permission keys are `read_` or `write_` plus a scope that contains a dot.
+pub fn plugin_permission_key(key: &str) -> bool {
+    let Some(scope) = key
+        .strip_prefix("read_")
+        .or_else(|| key.strip_prefix("write_"))
+    else {
+        return false;
+    };
+    !scope.is_empty()
+        && scope.contains('.')
+        && scope.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
 pub fn catalog_contains(key: &str) -> bool {
     FOUNDATION_ADMIN_KEYS.contains(&key)
         || key
             .strip_prefix("read_")
             .is_some_and(|scope| FOUNDATION_ADMIN_KEYS.contains(&format!("write_{scope}").as_str()))
+        || plugin_permission_key(key)
 }

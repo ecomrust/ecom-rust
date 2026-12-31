@@ -73,6 +73,25 @@ impl JobCtx {
     }
 }
 
+async fn job_currency(ctx: &JobCtx) -> Option<String> {
+    let tenant = ctx.tenant.as_ref()?;
+    let d = ctx.db.pool().dialect();
+    let tx = ctx.db.begin_read(tenant).await.ok()?;
+    let row = sql::one(
+        tx.conn(),
+        stmt(
+            d,
+            "SELECT currency FROM markets WHERE store_id = $1::uuid AND is_default = TRUE",
+            "SELECT currency FROM markets WHERE store_id = ? AND is_default = 1",
+            vec![id(d, tenant.store_id())],
+        ),
+    )
+    .await
+    .ok()?;
+    let _ = tx.commit().await;
+    row.and_then(|row| row.try_get::<String>("", "currency").ok())
+}
+
 type Handler =
     Arc<dyn Fn(JobCtx) -> Pin<Box<dyn Future<Output = Result<(), JobError>> + Send>> + Send + Sync>;
 
@@ -129,7 +148,28 @@ impl Jobs {
 
     /// Pin the plugin registry at the start of every job.
     pub fn hold_plugins(&mut self, plugins: Arc<Plugins>) -> &mut Self {
-        self.plugins = Some(plugins);
+        self.plugins = Some(plugins.clone());
+        self.handle("plugins.run_job", move |ctx| {
+            let plugins = plugins.clone();
+            async move {
+                let tenant = ctx.tenant()?;
+                let mut payload = ctx.payload.clone();
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("id".into(), serde_json::json!(ctx.id.to_string()));
+                }
+                let currency = job_currency(&ctx).await.unwrap_or_else(|| "USD".into());
+                let call = ecom_kernel::PluginCall {
+                    surface: "job".into(),
+                    actor_kind: "system".into(),
+                    actor_id: None,
+                    currency,
+                };
+                ecom_kernel::with_plugin_call(call, plugins.run_plugin_job(tenant, &payload))
+                    .await
+                    .map_err(|err| JobError::retry(err.message))?;
+                Ok(())
+            }
+        });
         self
     }
 

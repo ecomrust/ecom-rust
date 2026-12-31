@@ -904,8 +904,14 @@ async fn load_permissions(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let set = load_store_permissions(&tx, user_id).await?;
+    let (mut set, owner) = load_store_permissions(&tx, user_id).await?;
     tx.rollback().await.map_err(|_| ApiError::internal())?;
+    // The owner receives every enabled plugin key. Other staff keep only the plugin keys on their roles.
+    if owner {
+        for key in state.kernel.plugins.admin_plugin_permissions(&ctx).await {
+            set.insert(&key);
+        }
+    }
     auth.permissions = set;
     Ok(())
 }
@@ -960,7 +966,7 @@ async fn load_secret_scopes(
 async fn load_store_permissions(
     tx: &ecom_kernel::Tx,
     user_id: Uuid,
-) -> Result<PermissionSet, ApiError> {
+) -> Result<(PermissionSet, bool), ApiError> {
     // Identity's permissions column is jsonb on PostgreSQL; read it as text here.
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
@@ -987,8 +993,9 @@ async fn load_store_permissions(
         .await
         .map_err(|_| ApiError::internal())?;
     let mut set = PermissionSet::new();
+    let mut owner = false;
     for row in rows {
-        let owner = match tx.dialect() {
+        let is_owner = match tx.dialect() {
             ecom_db::Dialect::Postgres => row
                 .try_get::<bool>("", "is_owner")
                 .map_err(|_| ApiError::internal())?,
@@ -999,7 +1006,8 @@ async fn load_store_permissions(
                 n != 0
             }
         };
-        if owner {
+        if is_owner {
+            owner = true;
             set = ecom_kernel::permissions::admin_role_permissions();
             continue;
         }
@@ -1011,7 +1019,7 @@ async fn load_store_permissions(
             set.insert(&key);
         }
     }
-    Ok(set)
+    Ok((set, owner))
 }
 
 async fn locale_context(

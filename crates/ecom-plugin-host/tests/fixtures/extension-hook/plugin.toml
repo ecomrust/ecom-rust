@@ -1,0 +1,9 @@
+id = "acme.hook"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Fixture hook"
+component = "component.wasm"
+
+[[extensions]]
+point = "hook:carts.add_item.validate"
+priority = 100

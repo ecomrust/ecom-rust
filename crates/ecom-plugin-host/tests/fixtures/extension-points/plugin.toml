@@ -1,0 +1,56 @@
+id = "acme.points"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Fixture extension points"
+component = "component.wasm"
+
+[capabilities]
+jobs = true
+
+[[extensions]]
+point = "hook:carts.add_item.validate"
+priority = 100
+
+[[extensions]]
+point = "calculator:shipping"
+key = "flat"
+
+[[extensions]]
+point = "checkout_requirement"
+
+[[routes]]
+id = "ping"
+surface = "admin"
+method = "GET"
+path = "/ping"
+permission = "read_acme.points"
+
+[[routes]]
+id = "store_ping"
+surface = "store"
+method = "GET"
+path = "/ping"
+access = "public"
+
+[[routes]]
+id = "store_account"
+surface = "store"
+method = "GET"
+path = "/account"
+
+[[routes]]
+id = "enqueue"
+surface = "admin"
+method = "POST"
+path = "/enqueue"
+permission = "write_acme.points"
+
+[[routes]]
+id = "enqueue_fail"
+surface = "admin"
+method = "POST"
+path = "/enqueue-fail"
+permission = "write_acme.points"
+
+[[jobs]]
+name = "once"

@@ -29,6 +29,15 @@ pub const FIXTURE_PAYMENT_WASM: &[u8] =
 /// Email guest used to tell a concurrent successor install from a payment guest.
 pub const FIXTURE_EMAIL_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm"));
+/// Extension guest used by host tests for the public points.
+pub const FIXTURE_EXTENSION_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/extension-points/component.wasm"));
+/// Hook-only guest that exports lifecycle and hook.
+pub const FIXTURE_HOOK_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/extension-hook/component.wasm"));
+pub const DESK_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/acme.desk/component.wasm"));
+pub const DESK_MANIFEST: &str = include_str!("../../../plugins/acme.desk/plugin.toml");
 
 const MAX_COMPRESSED: u64 = 64 * 1024 * 1024;
 const MAX_UNCOMPRESSED: u64 = 256 * 1024 * 1024;

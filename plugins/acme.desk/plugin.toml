@@ -1,0 +1,64 @@
+id = "acme.desk"
+version = "1.0.0"
+host_api = "^1.0"
+name = "Acme desk"
+component = "component.wasm"
+
+[capabilities]
+storage = true
+custom_fields = true
+jobs = true
+http = ["api.acme.example"]
+
+[[custom_fields]]
+resource = "product"
+key = "note"
+type = "short_text"
+label = "Note"
+storefront_visible = true
+
+[[extensions]]
+point = "hook:carts.add_item.validate"
+priority = 50
+
+[[extensions]]
+point = "calculator:shipping"
+key = "desk"
+
+[[extensions]]
+point = "checkout_requirement"
+
+[[routes]]
+id = "ping"
+surface = "admin"
+method = "GET"
+path = "/ping"
+permission = "read_acme.desk"
+
+[[routes]]
+id = "store_ping"
+surface = "store"
+method = "GET"
+path = "/ping"
+access = "public"
+
+[[routes]]
+id = "enqueue"
+surface = "admin"
+method = "POST"
+path = "/enqueue"
+permission = "write_acme.desk"
+
+[[jobs]]
+name = "once"
+
+[[permissions]]
+scope = "acme.desk"
+label = "Desk"
+group = "operations"
+audiences = ["store"]
+
+[ui]
+portal = "admin"
+contributions = "ui/contributions.json"
+screens = [{ id = "desk", entry = "ui/screen.html", permission = "read_acme.desk" }]
