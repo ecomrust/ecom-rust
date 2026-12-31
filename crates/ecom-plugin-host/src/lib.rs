@@ -121,6 +121,7 @@ impl Host {
     pub async fn ensure_bundled(&self, key: &str) -> Result<(), HostError> {
         let package = bundled_package(key)?;
         if self.is_active(key).await? {
+            self.inner.backfill_bundled_grants(key).await?;
             return Ok(());
         }
         match self.inner.install(package, "system").await {
