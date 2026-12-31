@@ -338,7 +338,7 @@ async fn ensure_postgres_template(admin: &sea_orm::DatabaseConnection) {
         .await
         .expect("lookup postgres template")
         .is_some();
-    if exists && postgres_template_ready().await {
+    if exists && postgres_template_ready(admin).await {
         return;
     }
     if exists {
@@ -366,9 +366,33 @@ async fn ensure_postgres_template(admin: &sea_orm::DatabaseConnection) {
     ecom_db::migrate(&owner_url)
         .await
         .expect("migrate postgres template");
+    let stamp = ecom_db::migration_stamp();
+    admin
+        .execute_unprepared(&format!(
+            "COMMENT ON DATABASE {POSTGRES_TEMPLATE} IS '{stamp}'"
+        ))
+        .await
+        .expect("store postgres template stamp");
 }
 
-async fn postgres_template_ready() -> bool {
+async fn postgres_template_ready(admin: &sea_orm::DatabaseConnection) -> bool {
+    let stamp = ecom_db::migration_stamp();
+    let stored = admin
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT shobj_description(oid, 'pg_database') AS stamp \
+                 FROM pg_database WHERE datname = '{POSTGRES_TEMPLATE}'"
+            ),
+        ))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.try_get::<Option<String>>("", "stamp").ok())
+        .flatten();
+    if stored.as_deref() != Some(stamp.as_str()) {
+        return false;
+    }
     let password = pg_password();
     let url = format!("postgres://ecom_owner:{password}@127.0.0.1:5432/{POSTGRES_TEMPLATE}");
     let Ok(pool) = ecom_db::connect(&url).await else {

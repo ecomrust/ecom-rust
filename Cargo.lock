@@ -1739,6 +1739,7 @@ dependencies = [
  "rust_decimal",
  "sea-orm",
  "sea-orm-migration",
+ "sha2 0.10.9",
  "tokio",
  "uuid",
 ]
