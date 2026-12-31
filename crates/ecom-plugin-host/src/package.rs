@@ -153,6 +153,10 @@ pub fn package_from_parts(
     })
 }
 
+pub(crate) fn archive_digest(bytes: &[u8]) -> Result<String, HostError> {
+    Ok(open_archive(bytes)?.digest)
+}
+
 pub fn digest_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

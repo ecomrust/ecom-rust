@@ -1888,6 +1888,154 @@ async fn reinstall_refuses_digest_and_version_from_different_rows() {
     );
 }
 
+#[tokio::test]
+async fn refused_live_install_keeps_stored_component() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-livebytes-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.livebytes", "1.0.0", payments_v1()))
+        .await
+        .expect("install");
+    let err = host
+        .install_package(swap_package("probe.livebytes", "1.0.0", payments_v2()))
+        .await
+        .expect_err("live rewrite refused");
+    assert_eq!(err.code, "invalid_package");
+    let stored = fs::read(
+        cache
+            .join("plugins")
+            .join("probe.livebytes")
+            .join("1.0.0")
+            .join("component.wasm"),
+    )
+    .expect("stored component");
+    assert_eq!(stored, payments_v1());
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh
+        .reload_installed()
+        .await
+        .expect("reload accepted component");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.livebytes", "pay_probe").await,
+        "offline-pay_probe"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn refused_mixed_reinstall_keeps_stored_component() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-mixed-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.mixed", "1.0.0", payments_v1()))
+        .await
+        .expect("install 1.0.0");
+    host.install_package(swap_package("probe.mixed", "2.0.0", payments_v2()))
+        .await
+        .expect("install 2.0.0");
+    host.uninstall("probe.mixed").await.expect("uninstall");
+    let err = host
+        .install_package(swap_package("probe.mixed", "2.0.0", payments_v1()))
+        .await
+        .expect_err("mixed digest and version refused");
+    assert_eq!(err.code, "invalid_package");
+    let stored = fs::read(
+        cache
+            .join("plugins")
+            .join("probe.mixed")
+            .join("2.0.0")
+            .join("component.wasm"),
+    )
+    .expect("stored component");
+    assert_eq!(stored, payments_v2());
+    host.install_package(swap_package("probe.mixed", "2.0.0", payments_v2()))
+        .await
+        .expect("reinstall original");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh
+        .reload_installed()
+        .await
+        .expect("reload accepted component");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.mixed", "pay_probe").await,
+        "fixture-charge-pay_probe"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn reinstall_records_an_added_capability() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.capsadd",
+        "1.0.0",
+        "digest-caps-add-1",
+        "core_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.approve("probe.capsadd", "1.0.0")
+        .await
+        .expect("approve");
+    host.uninstall("probe.capsadd").await.expect("uninstall");
+    host.install_package(capability_package(
+        "probe.capsadd",
+        "1.0.0",
+        "digest-caps-add-2",
+        "core_services = [\"tax\"]\nhttp = [\"api.stripe.com\"]",
+    ))
+    .await
+    .expect("reinstall");
+    assert_eq!(
+        capability_rows(&db, "probe.capsadd", "1.0.0").await,
+        [
+            ("core_services".into(), "tax".into(), "granted".into()),
+            ("http".into(), "api.stripe.com".into(), "requested".into()),
+        ]
+    );
+    assert_eq!(
+        version_status(&db, "probe.capsadd", "1.0.0").await,
+        "pending_approval"
+    );
+}
+
+#[tokio::test]
+async fn reinstall_drops_a_removed_capability() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.capsdrop",
+        "1.0.0",
+        "digest-caps-drop-1",
+        "core_services = [\"tax\"]\nhttp = [\"api.stripe.com\"]",
+    ))
+    .await
+    .expect("install");
+    host.approve("probe.capsdrop", "1.0.0")
+        .await
+        .expect("approve");
+    host.uninstall("probe.capsdrop").await.expect("uninstall");
+    host.install_package(capability_package(
+        "probe.capsdrop",
+        "1.0.0",
+        "digest-caps-drop-2",
+        "core_services = [\"tax\"]",
+    ))
+    .await
+    .expect("reinstall");
+    assert_eq!(
+        capability_rows(&db, "probe.capsdrop", "1.0.0").await,
+        [("core_services".into(), "tax".into(), "granted".into())]
+    );
+}
+
 async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
     let backend = db.db().conn().get_database_backend();
     let plugin_sql = match db.db().dialect() {

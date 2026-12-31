@@ -285,9 +285,12 @@ impl HostInner {
         let pre = self.runtime.compile(&package.component).await?;
         self.runtime.self_test(&pre).await?;
         let id = package.manifest.id.clone();
-        persist_stored_package(self, &package)?;
         let lock = self.lock_plugin(&id).await?;
         let activated = persist_install(self, &package, installed_by, None, approve).await?;
+        if let Err(err) = persist_stored_package(self, &package) {
+            lock.release().await?;
+            return Err(err);
+        }
         let published = if activated {
             self.pending.lock().expect("pending plugins").remove(&id);
             self.publish_db_active(&id).await
@@ -318,6 +321,7 @@ impl HostInner {
     async fn reload_installed_one(&self, row: &InstalledRow) -> Result<(), HostError> {
         if !row.bundled && row.source_kind != "bundled" {
             let package = load_stored_package(self, row)?;
+            stored_component_matches(self, row, &package)?;
             host_api_matches(&package.manifest.host_api)?;
             match self.runtime.compile(&package.component).await {
                 Ok(pre) => {
@@ -366,9 +370,9 @@ impl HostInner {
             if let Err(err) = self.runtime.self_test(&pre).await {
                 return Err(err);
             }
-            persist_stored_package(self, &package)?;
             let activated =
                 persist_install(self, &package, "system", Some(&row.digest), false).await?;
+            persist_stored_package(self, &package)?;
             if activated {
                 self.pending
                     .lock()
@@ -1162,25 +1166,24 @@ async fn record_capabilities(
     package: &Package,
     reused: bool,
 ) -> Result<(), HostError> {
-    if reused {
-        let sql = if backend == DatabaseBackend::Postgres {
-            "SELECT 1 FROM plugin_capabilities WHERE plugin_version_id = $1::uuid LIMIT 1"
+    let prior = if reused {
+        let granted = version_grants(conn, backend, version_id).await?;
+        let delete = if backend == DatabaseBackend::Postgres {
+            "DELETE FROM plugin_capabilities WHERE plugin_version_id = $1::uuid"
         } else {
-            "SELECT 1 FROM plugin_capabilities WHERE plugin_version_id = ? LIMIT 1"
+            "DELETE FROM plugin_capabilities WHERE plugin_version_id = ?"
         };
-        let existing = conn
-            .query_one_raw(Statement::from_sql_and_values(
-                backend,
-                sql,
-                [id_value(backend, version_id)],
-            ))
-            .await
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        if existing.is_some() {
-            return Ok(());
-        }
-    }
-    let prior = prior_grants(conn, backend, plugin_id).await?;
+        conn.execute_raw(Statement::from_sql_and_values(
+            backend,
+            delete,
+            [id_value(backend, version_id)],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        granted
+    } else {
+        prior_grants(conn, backend, plugin_id).await?
+    };
     let declared = declared_capabilities(&package.manifest.capabilities);
     for (kind, value) in declared {
         let granted = package.bundled
@@ -1235,6 +1238,38 @@ async fn record_capabilities(
         }
     }
     Ok(())
+}
+
+async fn version_grants(
+    conn: &impl ConnectionTrait,
+    backend: DatabaseBackend,
+    version_id: &Uuid,
+) -> Result<Vec<(String, String)>, HostError> {
+    let sql = if backend == DatabaseBackend::Postgres {
+        "SELECT kind, value FROM plugin_capabilities \
+         WHERE plugin_version_id = $1::uuid AND status = 'granted'"
+    } else {
+        "SELECT kind, value FROM plugin_capabilities \
+         WHERE plugin_version_id = ? AND status = 'granted'"
+    };
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [id_value(backend, version_id)],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let mut grants = Vec::new();
+    for row in rows {
+        grants.push((
+            row.try_get("", "kind")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+            row.try_get("", "value")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        ));
+    }
+    Ok(grants)
 }
 
 async fn prior_grants(
@@ -1795,6 +1830,31 @@ fn persist_stored_package(host: &HostInner, package: &Package) -> Result<(), Hos
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
     }
     Ok(())
+}
+
+fn stored_component_matches(
+    host: &HostInner,
+    row: &InstalledRow,
+    package: &Package,
+) -> Result<(), HostError> {
+    if digest_hex(&package.component) == row.digest {
+        return Ok(());
+    }
+    let archive = stored_package_dir(host, &row.key, &row.version).join("package.ecompkg");
+    if archive.is_file() {
+        let bytes =
+            fs::read(&archive).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        if crate::package::archive_digest(&bytes)? == row.digest {
+            return Ok(());
+        }
+    }
+    Err(HostError::new(
+        "invalid_package",
+        format!(
+            "stored component for {} does not match the active digest",
+            row.key
+        ),
+    ))
 }
 
 fn load_stored_package(host: &HostInner, row: &InstalledRow) -> Result<Package, HostError> {
