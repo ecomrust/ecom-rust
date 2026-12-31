@@ -8,3 +8,67 @@ interface lifecycle {
   on-disable: func(ctx: call-context) -> result<_, plugin-error>;
   on-config-change: func(ctx: call-context, changed-keys: list<string>) -> result<_, plugin-error>;
 }
+
+interface hook {
+  use types.{call-context, plugin-error, json, field-error};
+  enum hook-kind { validate, observe, context }
+  record hook-input {
+    key: string,
+    kind: hook-kind,
+    payload: json,
+    context: json,
+  }
+  variant hook-output {
+    proceed,
+    reject(list<field-error>),
+    contribute(json),
+  }
+  run: func(ctx: call-context, input: hook-input) -> result<hook-output, plugin-error>;
+}
+
+interface route-handler {
+  use types.{call-context, plugin-error, json, kv};
+  record route-request {
+    route-id: string,
+    method: string,
+    path-params: kv,
+    query: kv,
+    headers: kv,
+    body: option<json>,
+  }
+  record route-response { status: u16, headers: kv, body: option<json> }
+  handle: func(ctx: call-context, request: route-request) -> result<route-response, plugin-error>;
+}
+
+interface job-runner {
+  use types.{call-context, plugin-error, json, id};
+  record job { id: id, name: string, payload: json, checkpoint: option<json>, scheduled: bool }
+  variant job-result { done, reschedule(u32) }
+  run: func(ctx: call-context, job: job) -> result<job-result, plugin-error>;
+}
+
+interface calculator {
+  use types.{call-context, plugin-error, binding, money, purchase, line-item, parcel, currency};
+  variant target {
+    purchase(purchase),
+    line(tuple<purchase, line-item>),
+    parcel(parcel),
+  }
+  record calc-request { binding: binding, target: target }
+  record calc-result { amount: option<money>, available: bool }
+  supports-currency: func(ctx: call-context, binding: binding, currency: currency) -> bool;
+  compute: func(ctx: call-context, requests: list<calc-request>) -> result<list<calc-result>, plugin-error>;
+}
+
+interface checkout-requirement {
+  use types.{call-context, plugin-error, binding, purchase, id};
+  record requirement {
+    step: string,
+    field: string,
+    code: string,
+    message: string,
+    line-item-id: option<id>,
+    satisfied: bool,
+  }
+  evaluate: func(ctx: call-context, binding: binding, cart: purchase, completing: bool) -> result<list<requirement>, plugin-error>;
+}

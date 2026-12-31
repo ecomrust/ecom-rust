@@ -1163,6 +1163,7 @@ async fn read_body(
         .then_some((ports, channel_id, currency.as_str()));
     let requirements = evaluate(
         tx,
+        ports,
         catalog,
         cart_id,
         email.as_deref(),
@@ -1283,6 +1284,7 @@ fn line_body(dialect: Dialect, row: &sea_orm::QueryResult) -> Result<LineBody, W
 /// `catalog` is set for open carts, whose lines must still be orderable.
 async fn evaluate(
     tx: &Tx,
+    ports: &Ports,
     catalog: Option<(&Ports, Uuid, &str)>,
     cart_id: Uuid,
     email: Option<&str>,
@@ -1343,7 +1345,56 @@ async fn evaluate(
             }
         }
     }
+    // Plugin requirements are appended. A plugin cannot drop a core requirement.
+    let tenant = TenantContext::new(tx.store_id(), "checkout");
+    let cart = serde_json::json!({
+        "id": cart_id.to_string(),
+        "kind": "cart",
+        "currency": "USD",
+        "lines": [],
+        "item_total": { "amount": total, "currency": "USD" },
+        "discount_total": { "amount": "0.00", "currency": "USD" },
+        "shipping_total": { "amount": "0.00", "currency": "USD" },
+        "tax_total": { "amount": "0.00", "currency": "USD" },
+        "total": { "amount": total, "currency": "USD" },
+        "custom_fields": "{}",
+        "metadata": "{}",
+    });
+    let extra = ports
+        .plugins
+        .checkout_requirements(&tenant, cart, completing)
+        .await
+        .map_err(|err| WorkflowError::new(err.code, err.message))?;
+    let enabled = enabled_plugins(tx).await?;
+    for row in extra {
+        let code = row.get("code").and_then(|v| v.as_str()).unwrap_or("plugin_required");
+        let step = row.get("step").and_then(|v| v.as_str()).unwrap_or("confirm");
+        if !enabled.iter().any(|plugin| code.starts_with(&format!("{plugin}."))) {
+            continue;
+        }
+        if out.iter().any(|existing| existing.code == code) {
+            continue;
+        }
+        out.push(RequirementView {
+            code: code.into(),
+            step: step.into(),
+        });
+    }
     Ok(out)
+}
+
+async fn enabled_plugins(tx: &Tx) -> Result<Vec<String>, WorkflowError> {
+    let sql = "SELECT i.key AS key FROM store_plugins sp \
+               JOIN plugin_installations i ON i.id = sp.plugin_id \
+               WHERE sp.store_id = $1 AND sp.status = 'enabled'";
+    let rows = tx
+        .conn()
+        .query_all_raw(sql::query(tx, sql, vec![]))
+        .await
+        .map_err(db_err)?;
+    rows.iter()
+        .map(|row| row.try_get("", "key").map_err(db_err))
+        .collect()
 }
 
 fn req(step: &str, code: &str) -> RequirementView {

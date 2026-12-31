@@ -1921,6 +1921,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "ecom-db",
+ "ecom-jobs",
  "ecom-kernel",
  "ecom-test-support",
  "ed25519-dalek",

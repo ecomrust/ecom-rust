@@ -904,8 +904,11 @@ async fn load_permissions(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let set = load_store_permissions(&tx, user_id).await?;
+    let mut set = load_store_permissions(&tx, user_id).await?;
     tx.rollback().await.map_err(|_| ApiError::internal())?;
+    for key in state.kernel.plugins.admin_plugin_permissions(&ctx).await {
+        set.insert(&key);
+    }
     auth.permissions = set;
     Ok(())
 }

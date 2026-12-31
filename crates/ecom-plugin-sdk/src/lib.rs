@@ -17,7 +17,8 @@ world!(
         ecom_plugin_payment,
         feature = "payment",
         feature = "delivery-rate",
-        feature = "email-delivery"
+        feature = "email-delivery",
+        feature = "extension"
     ))
 );
 world!("payment", any(ecom_plugin_payment, feature = "payment"));
@@ -39,6 +40,18 @@ world!(
         ))
     )
 );
+world!(
+    "extension",
+    all(
+        feature = "extension",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    )
+);
 
 pub mod prelude {
     pub use crate::Plugin;
@@ -57,6 +70,62 @@ pub mod prelude {
     pub use crate::exports::ecom::plugin::email_delivery_provider::{
         Attachment, Binding, Guest as EmailDeliveryProvider, Mailbox, Message, Receipt,
     };
+    #[cfg(all(
+        feature = "extension",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::calculator::{
+        Binding, CalcRequest, CalcResult, Guest as Calculator, Target,
+    };
+    #[cfg(all(
+        feature = "extension",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::checkout_requirement::{
+        Binding as RequirementBinding, Guest as CheckoutRequirement, Requirement,
+    };
+    #[cfg(all(
+        feature = "extension",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::hook::{Guest as Hook, HookInput, HookKind, HookOutput};
+    #[cfg(all(
+        feature = "extension",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::job_runner::{Guest as JobRunner, Job, JobResult};
+    #[cfg(all(
+        feature = "extension",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::route_handler::{
+        Guest as RouteHandler, RouteRequest, RouteResponse,
+    };
     pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
     #[cfg(any(ecom_plugin_payment, feature = "payment"))]
     pub use crate::exports::ecom::plugin::payment_provider::{
@@ -67,7 +136,8 @@ pub mod prelude {
         ecom_plugin_payment,
         feature = "payment",
         feature = "delivery-rate",
-        feature = "email-delivery"
+        feature = "email-delivery",
+        feature = "extension"
     )))]
     pub use crate::exports::ecom::plugin::tax_provider::{
         Binding, Filing, Guest as TaxProvider, ItemTax, RecordedLine, TaxCode, TaxRequest,
@@ -81,7 +151,8 @@ pub use exports::ecom::plugin::payment_provider::Guest as PaymentProvider;
     ecom_plugin_payment,
     feature = "payment",
     feature = "delivery-rate",
-    feature = "email-delivery"
+    feature = "email-delivery",
+    feature = "extension"
 )))]
 pub use exports::ecom::plugin::tax_provider::Guest as TaxProvider;
 

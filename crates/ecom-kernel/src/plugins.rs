@@ -2,7 +2,7 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::context::TenantContext;
@@ -225,6 +225,78 @@ pub trait PluginHost: Send + Sync {
         let _ = (provider, operation, input);
         Err(PluginInvokeError::unavailable())
     }
+
+    async fn dispatch_hook(
+        &self,
+        tenant: &TenantContext,
+        point: &str,
+        payload: Value,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, point, payload);
+        Ok(json!({ "order": [] }))
+    }
+
+    async fn handle_route(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+        body: Option<Value>,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin, surface, method, rest, body);
+        Err(PluginInvokeError {
+            code: "record_not_found",
+            message: "plugin was not found".into(),
+        })
+    }
+
+    async fn run_plugin_job(
+        &self,
+        tenant: &TenantContext,
+        payload: &Value,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, payload);
+        Err(PluginInvokeError::unavailable())
+    }
+
+    async fn compute_calculator(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        key: &str,
+        purchase: Value,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin, key, purchase);
+        Err(PluginInvokeError::unavailable())
+    }
+
+    async fn checkout_requirements(
+        &self,
+        tenant: &TenantContext,
+        cart: Value,
+        completing: bool,
+    ) -> Result<Vec<Value>, PluginInvokeError> {
+        let _ = (tenant, cart, completing);
+        Ok(Vec::new())
+    }
+
+    async fn admin_plugin_permissions(&self, tenant: &TenantContext) -> Vec<String> {
+        let _ = tenant;
+        Vec::new()
+    }
+
+    fn plugin_route_permission(
+        &self,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+    ) -> Option<String> {
+        let _ = (plugin, surface, method, rest);
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -270,6 +342,75 @@ impl Plugins {
         self.inner
             .invoke_payment_provider(provider, operation, input)
             .await
+    }
+
+    pub async fn dispatch_hook(
+        &self,
+        tenant: &TenantContext,
+        point: &str,
+        payload: Value,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner.dispatch_hook(tenant, point, payload).await
+    }
+
+    pub async fn handle_route(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+        body: Option<Value>,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner
+            .handle_route(tenant, plugin, surface, method, rest, body)
+            .await
+    }
+
+    pub async fn run_plugin_job(
+        &self,
+        tenant: &TenantContext,
+        payload: &Value,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner.run_plugin_job(tenant, payload).await
+    }
+
+    pub async fn compute_calculator(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        key: &str,
+        purchase: Value,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner
+            .compute_calculator(tenant, plugin, key, purchase)
+            .await
+    }
+
+    pub async fn checkout_requirements(
+        &self,
+        tenant: &TenantContext,
+        cart: Value,
+        completing: bool,
+    ) -> Result<Vec<Value>, PluginInvokeError> {
+        self.inner
+            .checkout_requirements(tenant, cart, completing)
+            .await
+    }
+
+    pub async fn admin_plugin_permissions(&self, tenant: &TenantContext) -> Vec<String> {
+        self.inner.admin_plugin_permissions(tenant).await
+    }
+
+    pub fn plugin_route_permission(
+        &self,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+    ) -> Option<String> {
+        self.inner
+            .plugin_route_permission(plugin, surface, method, rest)
     }
 }
 

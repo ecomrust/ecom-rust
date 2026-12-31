@@ -1,5 +1,6 @@
 mod convert;
 mod error;
+mod extensions;
 mod imports;
 mod lifecycle;
 mod manifest;
@@ -22,7 +23,8 @@ pub use outbound::{HostConfig, SmtpRelay, override_target};
 pub use package::permit_loopback_package_fetch;
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
-    BUNDLED_TAX_WASM, BundledPlugin, FIXTURE_EMAIL_WASM, FIXTURE_PAYMENT_WASM, FetchedSource,
+    BUNDLED_TAX_WASM, BundledPlugin, DESK_MANIFEST, DESK_WASM, FIXTURE_EMAIL_WASM,
+    FIXTURE_EXTENSION_WASM, FIXTURE_PAYMENT_WASM, FetchedSource,
     Package, TrustedKey, archive_is_signed, bundled_package, bundled_source, digest_hex,
     fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
     resolve_source, store_archive, verify_signed_archive,
@@ -346,6 +348,68 @@ impl PluginHost for Host {
                 message: err.message,
             }),
         }
+    }
+
+    async fn dispatch_hook(
+        &self,
+        tenant: &TenantContext,
+        point: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        extensions::dispatch_hook(&self.inner, tenant, point, payload).await
+    }
+
+    async fn handle_route(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        extensions::handle_route(&self.inner, tenant, plugin, surface, method, rest, body).await
+    }
+
+    async fn run_plugin_job(
+        &self,
+        tenant: &TenantContext,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        extensions::run_job(&self.inner, tenant, payload).await
+    }
+
+    async fn compute_calculator(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        key: &str,
+        purchase: serde_json::Value,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        extensions::compute_calculator(&self.inner, tenant, plugin, key, purchase).await
+    }
+
+    async fn checkout_requirements(
+        &self,
+        tenant: &TenantContext,
+        cart: serde_json::Value,
+        completing: bool,
+    ) -> Result<Vec<serde_json::Value>, PluginInvokeError> {
+        extensions::checkout_requirements(&self.inner, tenant, cart, completing).await
+    }
+
+    async fn admin_plugin_permissions(&self, tenant: &TenantContext) -> Vec<String> {
+        extensions::admin_permission_keys(&self.inner, tenant).await
+    }
+
+    fn plugin_route_permission(
+        &self,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+    ) -> Option<String> {
+        extensions::route_permission(&self.inner, plugin, surface, method, rest)
     }
 }
 

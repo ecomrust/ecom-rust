@@ -1,0 +1,11 @@
+{
+  "panels": [
+    {
+      "id": "desk.panel",
+      "label": "Desk",
+      "permission": "read_acme.desk",
+      "slot": "product.form.main",
+      "route": "ping"
+    }
+  ]
+}

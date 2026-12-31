@@ -306,6 +306,121 @@ impl Runtime {
             other => Ok(to_json(other)),
         }
     }
+
+    /// Refuses a package whose declared points are missing from the component.
+    pub async fn require_exports(
+        &self,
+        pre: &InstancePre<CallState>,
+        manifest: &Manifest,
+    ) -> Result<(), HostError> {
+        let needed = manifest.required_exports();
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let mut store = fresh_store(&self.engine, Duration::from_millis(500))?;
+        let instance = pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        for name in needed {
+            let interface = format!("ecom:plugin/{name}@1.0.0");
+            if instance
+                .get_export_index(&mut store, None, &interface)
+                .is_none()
+            {
+                return Err(HostError::new(
+                    "invalid_package",
+                    format!("manifest declares {name} without that export"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn call_guest(
+        &self,
+        pre: &InstancePre<CallState>,
+        manifest: Arc<Manifest>,
+        grants: Arc<Vec<(String, String)>>,
+        tenant: &TenantContext,
+        interface: &str,
+        function: &str,
+        args: &[Value],
+        pool: ecom_db::Pool,
+        binding_key: &str,
+    ) -> Result<Value, HostError> {
+        let limit = Duration::from_secs(2);
+        let mut store = fresh_store(&self.engine, limit)?;
+        let context = call_context(
+            &tenant.store_id().to_string(),
+            "USD",
+            interface,
+            function,
+            now_ms() + limit.as_millis() as i64,
+        );
+        let ctx = context_val(&context);
+        store.data_mut().call = Some(Call {
+            tenant: tenant.clone(),
+            manifest,
+            grants,
+            contract: "extension",
+            provider: function.to_string(),
+            owner_id: None,
+            config: json!({}),
+            context,
+            deadline: Instant::now() + limit,
+            services: self.services.clone(),
+            http_requests: 0,
+            smtp_sends: 0,
+            secrets_seen: Vec::new(),
+            pool,
+        });
+        let instance = pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        let export_name = format!("ecom:plugin/{interface}@1.0.0");
+        let export = instance
+            .get_export_index(&mut store, None, &export_name)
+            .ok_or_else(|| unavailable(format!("missing {interface} export")))?;
+        let missing = || unavailable(format!("missing {interface}.{function}"));
+        let index = instance
+            .get_export_index(&mut store, Some(&export), function)
+            .ok_or_else(missing)?;
+        let func = instance.get_func(&mut store, &index).ok_or_else(missing)?;
+        let ty = func.ty(&store);
+        let binding = Val::Record(vec![
+            ("key".into(), Val::String(binding_key.to_string())),
+            ("owner-id".into(), Val::Option(None)),
+            ("config".into(), Val::String("{}".into())),
+        ]);
+        let mut params = Vec::new();
+        let mut arg_at = 0usize;
+        for (position, (name, param)) in ty.params().enumerate() {
+            if position == 0 && name == "ctx" {
+                params.push(ctx.clone());
+                continue;
+            }
+            let value = args.get(arg_at).cloned().unwrap_or(Value::Null);
+            arg_at += 1;
+            params.push(to_val(&param, &value, &binding)?);
+        }
+        let mut results = [Val::Bool(false)];
+        let outcome =
+            tokio::time::timeout(limit, func.call_async(&mut store, &params, &mut results)).await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(unavailable(err.to_string())),
+            Err(_) => return Err(unavailable("plugin call timed out")),
+        }
+        match &results[0] {
+            Val::Result(Ok(Some(value))) => Ok(to_json(value)),
+            Val::Result(Ok(None)) => Ok(Value::Null),
+            Val::Result(Err(Some(err))) => Err(plugin_error(err, &|message| message)),
+            Val::Bool(flag) => Ok(Value::Bool(*flag)),
+            other => Ok(to_json(other)),
+        }
+    }
 }
 
 fn find_currency(value: &Value) -> Option<&str> {

@@ -129,7 +129,18 @@ impl Jobs {
 
     /// Pin the plugin registry at the start of every job.
     pub fn hold_plugins(&mut self, plugins: Arc<Plugins>) -> &mut Self {
-        self.plugins = Some(plugins);
+        self.plugins = Some(plugins.clone());
+        self.handle("plugins.run_job", move |ctx| {
+            let plugins = plugins.clone();
+            async move {
+                let tenant = ctx.tenant()?;
+                plugins
+                    .run_plugin_job(tenant, &ctx.payload)
+                    .await
+                    .map_err(|err| JobError::retry(err.message))?;
+                Ok(())
+            }
+        });
         self
     }
 

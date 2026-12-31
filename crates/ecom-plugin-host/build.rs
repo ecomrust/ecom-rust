@@ -34,6 +34,12 @@ fn main() {
         "ecom_fixture_delivery.wasm",
         &[],
     );
+    build_fixture_guest(
+        &fixtures.join("extension-points"),
+        "ecom_fixture_extension.wasm",
+        &[],
+    );
+    build_guest(&repo, "acme.desk", "acme_desk.wasm");
 }
 
 fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &[&str]) {

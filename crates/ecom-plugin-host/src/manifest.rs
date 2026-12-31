@@ -29,6 +29,155 @@ pub struct Manifest {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub custom_fields: Vec<CustomFieldDecl>,
+    #[serde(default)]
+    pub extensions: Vec<ExtensionDecl>,
+    #[serde(default)]
+    pub routes: Vec<RouteDecl>,
+    #[serde(default)]
+    pub jobs: Vec<JobDecl>,
+    #[serde(default)]
+    pub permissions: Vec<PermissionDecl>,
+    #[serde(default)]
+    pub ui: Option<UiDecl>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionDecl {
+    pub point: String,
+    #[serde(default = "default_key")]
+    pub key: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub schema: Option<String>,
+}
+
+fn default_key() -> String {
+    "default".into()
+}
+
+fn default_priority() -> i32 {
+    100
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteDecl {
+    pub id: String,
+    pub surface: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub company_permission: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub response: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub rate_limit: Option<u32>,
+    #[serde(default)]
+    pub max_body_bytes: Option<u32>,
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobDecl {
+    pub name: String,
+    #[serde(default)]
+    pub payload: Option<String>,
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u32>,
+    #[serde(default)]
+    pub concurrency: Option<u32>,
+    #[serde(default)]
+    pub schedule: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionDecl {
+    pub scope: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    #[serde(default = "default_write")]
+    pub write: bool,
+}
+
+fn default_write() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiDecl {
+    pub portal: String,
+    #[serde(default)]
+    pub contributions: Option<String>,
+    #[serde(default)]
+    pub screens: Vec<UiScreen>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiScreen {
+    pub id: String,
+    pub entry: String,
+    pub permission: String,
+}
+
+impl Manifest {
+    pub fn required_exports(&self) -> Vec<&'static str> {
+        let mut needed = Vec::new();
+        if self
+            .extensions
+            .iter()
+            .any(|ext| ext.point.starts_with("hook:"))
+        {
+            needed.push("hook");
+        }
+        if !self.routes.is_empty() {
+            needed.push("route-handler");
+        }
+        if !self.jobs.is_empty() {
+            needed.push("job-runner");
+        }
+        if self
+            .extensions
+            .iter()
+            .any(|ext| ext.point.starts_with("calculator:"))
+        {
+            needed.push("calculator");
+        }
+        if self
+            .extensions
+            .iter()
+            .any(|ext| ext.point == "checkout_requirement")
+        {
+            needed.push("checkout-requirement");
+        }
+        needed
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

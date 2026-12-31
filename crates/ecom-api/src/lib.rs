@@ -237,6 +237,7 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::returns::return_reasons_index,
         )
+        .plugin_routes(Access::Storefront)
         .finish();
     let admin = SurfaceRouter::new(Surface::Admin, state.clone())
         .layer_group(Group::Public)
@@ -1064,6 +1065,7 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_orders")),
             surfaces::admin::pricing::fees_destroy,
         )
+        .plugin_routes(Access::Authenticated)
         .finish();
     Router::new()
         .nest("/api/v1/store", store)

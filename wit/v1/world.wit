@@ -38,3 +38,12 @@ world email-delivery {
   include plugin-base;
   export email-delivery-provider;
 }
+
+world extension {
+  include plugin-base;
+  export hook;
+  export route-handler;
+  export job-runner;
+  export calculator;
+  export checkout-requirement;
+}

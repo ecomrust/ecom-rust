@@ -3,7 +3,7 @@ use crate::state::AppState;
 use axum::Router;
 use axum::extract::Request;
 use axum::middleware::Next;
-use axum::routing::{MethodRouter, delete, get, head, patch, post};
+use axum::routing::{MethodRouter, delete, get, head, patch, post, put};
 use ecom_kernel::permissions::PermissionKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +88,14 @@ impl SurfaceRouter {
         self.route("POST", path, access, post(handler))
     }
 
+    pub fn put<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        self.route("PUT", path, access, put(handler))
+    }
+
     pub fn patch<H, T>(self, path: &'static str, access: Access, handler: H) -> Self
     where
         H: axum::handler::Handler<T, AppState>,
@@ -143,6 +151,40 @@ impl SurfaceRouter {
         // SurfaceRouter is the only registrar; Access is required on every call.
         self.router = self.router.route(path, method_router);
         self
+    }
+
+    pub fn plugin_routes(self, access: Access) -> Self {
+        let mut router = self;
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            router = match method {
+                "GET" => router.get(
+                    "/plugins/{plugin}/{*rest}",
+                    access.clone(),
+                    crate::surfaces::plugins::dispatch,
+                ),
+                "POST" => router.post(
+                    "/plugins/{plugin}/{*rest}",
+                    access.clone(),
+                    crate::surfaces::plugins::dispatch,
+                ),
+                "PATCH" => router.patch(
+                    "/plugins/{plugin}/{*rest}",
+                    access.clone(),
+                    crate::surfaces::plugins::dispatch,
+                ),
+                "DELETE" => router.delete(
+                    "/plugins/{plugin}/{*rest}",
+                    access.clone(),
+                    crate::surfaces::plugins::dispatch,
+                ),
+                _ => router.put(
+                    "/plugins/{plugin}/{*rest}",
+                    access.clone(),
+                    crate::surfaces::plugins::dispatch,
+                ),
+            };
+        }
+        router
     }
 
     pub fn finish(self) -> Router {

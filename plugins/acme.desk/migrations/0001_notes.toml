@@ -1,0 +1,6 @@
+[[operations]]
+op = "create_table"
+table = "notes"
+columns = [
+  { name = "body", type = "text", nullable = false },
+]

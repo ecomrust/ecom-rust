@@ -17,3 +17,4 @@ wit-bindgen = { workspace = true }
 payment = []
 delivery-rate = []
 email-delivery = []
+extension = []

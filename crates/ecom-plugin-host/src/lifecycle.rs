@@ -284,6 +284,7 @@ impl HostInner {
         host_api_matches(&package.manifest.host_api)?;
         let pre = self.runtime.compile(&package.component).await?;
         self.runtime.self_test(&pre).await?;
+        self.runtime.require_exports(&pre, &package.manifest).await?;
         let id = package.manifest.id.clone();
         let lock = self.lock_plugin(&id).await?;
         let activated = persist_install(self, &package, installed_by, None, approve).await?;
@@ -312,6 +313,15 @@ impl HostInner {
     pub async fn reload_installed(&self) -> Result<(), HostError> {
         for row in list_active_installs(self).await? {
             let lock = self.lock_plugin(&row.key).await?;
+            // Another reload may have activated a newer row while this one waited for the lock.
+            let Some(row) = list_active_installs(self)
+                .await?
+                .into_iter()
+                .find(|current| current.key == row.key)
+            else {
+                lock.release().await?;
+                continue;
+            };
             let reloaded = self.reload_installed_one(&row).await;
             if reloaded.is_ok() {
                 self.publish_db_active(&row.key).await?;
@@ -340,6 +350,7 @@ impl HostInner {
                         }
                         return Err(err);
                     }
+                    self.runtime.require_exports(&pre, &package.manifest).await?;
                     self.cache_package(&package, Some(pre)).await?;
                 }
                 Err(err) => {
@@ -409,7 +420,8 @@ impl HostInner {
             .manifest
             .providers
             .iter()
-            .any(|provider| contract_name(&provider.contract).is_some());
+            .any(|provider| contract_name(&provider.contract).is_some())
+            || !package.manifest.required_exports().is_empty();
         let instance = if !serves {
             None
         } else {
@@ -520,7 +532,7 @@ impl HostInner {
     }
 }
 
-fn snapshot_plugins(host: &HostInner, snapshot: &PluginSnapshot) -> HashMap<String, CachedPlugin> {
+pub(crate) fn snapshot_plugins(host: &HostInner, snapshot: &PluginSnapshot) -> HashMap<String, CachedPlugin> {
     snapshot
         .payload::<RegistrySnapshot>()
         .map(|registry| registry.plugins.clone())

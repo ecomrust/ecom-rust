@@ -36,6 +36,8 @@ wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
 ecom-test-support = { path = "../ecom-test-support" }
+ecom-jobs = { path = "../ecom-jobs" }
+ecom-kernel = { path = "../ecom-kernel" }
 sea-orm = { workspace = true }
 tokio = { workspace = true }
 ed25519-dalek = { workspace = true }

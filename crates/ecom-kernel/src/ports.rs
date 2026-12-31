@@ -1712,6 +1712,8 @@ pub struct Ports {
     pub webhooks: Arc<crate::network::WebhookRuntime>,
     /// The pepper that digests tokens minted by jobs.
     pub token_pepper: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
+    /// Plugin host seam. Domain crates call this port and never import the host crate.
+    pub plugins: Arc<crate::Plugins>,
 }
 
 impl Ports {
@@ -1736,6 +1738,7 @@ impl Ports {
             email: Arc::new(Unimplemented),
             webhooks: Arc::default(),
             token_pepper: Arc::default(),
+            plugins: Arc::new(crate::Plugins::new(Arc::new(crate::EmptyPluginHost))),
         }
     }
 }

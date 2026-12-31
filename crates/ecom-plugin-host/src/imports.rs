@@ -26,6 +26,7 @@ pub(crate) mod bindings {
             "ecom:plugin/storage.batch": async,
             "ecom:plugin/data.get-custom-fields": async,
             "ecom:plugin/data.set-custom-field": async,
+            "ecom:plugin/jobs.enqueue": async,
         },
     });
 }
@@ -42,6 +43,7 @@ use bindings::ecom::plugin::{
 };
 use ecom_kernel::TenantContext;
 use sea_orm::ConnectionTrait;
+use serde_json::json;
 use ecom_kernel::ports::dto::{ProviderRef, TaxDestination};
 use hmac::{Hmac, Mac};
 use std::sync::Arc;
@@ -1548,8 +1550,40 @@ impl events::Host for CallState {
 }
 
 impl jobs::Host for CallState {
+    async fn enqueue(&mut self, request: jobs::EnqueueRequest) -> Result<String, HostError> {
+        let call = self.call()?;
+        if !call.granted("jobs", "") {
+            return Err(denied("jobs.enqueue"));
+        }
+        if !call
+            .manifest
+            .jobs
+            .iter()
+            .any(|job| job.name == request.job)
+        {
+            return Err(invalid("job", "job is not declared"));
+        }
+        let db = ecom_kernel::Db::new(call.pool.clone());
+        let mut tx = db
+            .begin(&call.tenant)
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        let payload = json!({
+            "plugin": call.manifest.id,
+            "job": request.job,
+            "payload": serde_json::from_str::<serde_json::Value>(&request.payload).unwrap_or(json!({})),
+        });
+        let id = tx
+            .enqueue("plugins.run_job", &payload.to_string())
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        Ok(id.to_string())
+    }
+
     deny! {
-        enqueue(request: jobs::EnqueueRequest) -> String;
         cancel(id: String) -> bool;
         checkpoint(value: String) -> ();
     }

@@ -12,6 +12,10 @@ impl PermissionKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn from_owned(key: String) -> Self {
+        Self(Cow::Owned(key))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
