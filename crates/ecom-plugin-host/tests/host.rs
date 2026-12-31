@@ -2036,6 +2036,66 @@ async fn reinstall_drops_a_removed_capability() {
     );
 }
 
+#[tokio::test]
+async fn signed_reload_refuses_replaced_component() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    let bytes = signed_archive("^1.0", &key, |_| {});
+    let package = verify_signed_archive(db.db(), &bytes, "file", "fixture.ecompkg".into())
+        .await
+        .expect("signed package");
+    let cache = std::env::temp_dir().join(format!("ecom-signed-reload-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(package).await.expect("install signed");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh
+        .reload_installed()
+        .await
+        .expect("intact signed package reloads");
+    let component = cache
+        .join("plugins")
+        .join("acme.fixture")
+        .join("1.0.0")
+        .join("component.wasm");
+    fs::write(&component, payments_v2()).expect("replace stored component");
+    let again = Host::new(db.db().clone()).expect("again");
+    again.set_cache_dir(&cache);
+    let err = again
+        .reload_installed()
+        .await
+        .expect_err("replaced signed component");
+    assert_eq!(err.code, "invalid_package");
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn unsigned_reload_refuses_replaced_component() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-unsigned-reload-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.mismatch", "1.0.0", payments_v1()))
+        .await
+        .expect("install");
+    let component = cache
+        .join("plugins")
+        .join("probe.mismatch")
+        .join("1.0.0")
+        .join("component.wasm");
+    fs::write(&component, payments_v2()).expect("replace stored component");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    let err = fresh
+        .reload_installed()
+        .await
+        .expect_err("replaced unsigned component");
+    assert_eq!(err.code, "invalid_package");
+    let _ = fs::remove_dir_all(&cache);
+}
+
 async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
     let backend = db.db().conn().get_database_backend();
     let plugin_sql = match db.db().dialect() {

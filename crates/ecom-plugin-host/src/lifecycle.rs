@@ -1837,16 +1837,21 @@ fn stored_component_matches(
     row: &InstalledRow,
     package: &Package,
 ) -> Result<(), HostError> {
-    if digest_hex(&package.component) == row.digest {
-        return Ok(());
-    }
     let archive = stored_package_dir(host, &row.key, &row.version).join("package.ecompkg");
     if archive.is_file() {
         let bytes =
             fs::read(&archive).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        if crate::package::archive_digest(&bytes)? == row.digest {
+        let component_name = package
+            .manifest
+            .component
+            .clone()
+            .unwrap_or_else(|| "component.wasm".into());
+        let (digest, component) = crate::package::archive_component(&bytes, &component_name)?;
+        if digest == row.digest && component == package.component {
             return Ok(());
         }
+    } else if digest_hex(&package.component) == row.digest {
+        return Ok(());
     }
     Err(HostError::new(
         "invalid_package",

@@ -153,8 +153,17 @@ pub fn package_from_parts(
     })
 }
 
-pub(crate) fn archive_digest(bytes: &[u8]) -> Result<String, HostError> {
-    Ok(open_archive(bytes)?.digest)
+pub(crate) fn archive_component(
+    bytes: &[u8],
+    component_name: &str,
+) -> Result<(String, Vec<u8>), HostError> {
+    let opened = open_archive(bytes)?;
+    let component = opened
+        .files
+        .get(component_name)
+        .cloned()
+        .ok_or_else(|| HostError::new("invalid_package", "component is missing"))?;
+    Ok((opened.digest, component))
 }
 
 pub fn digest_hex(bytes: &[u8]) -> String {
