@@ -1772,6 +1772,122 @@ async fn uninstall_then_reinstall_same_package_serves_again() {
     assert!(kept.is_none(), "purge must remove kept version rows");
 }
 
+#[tokio::test]
+async fn reinstalling_active_package_keeps_standby_for_rollback() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.live", "1.0.0", payments_v1()))
+        .await
+        .expect("install 1.0.0");
+    let active = swap_package("probe.live", "2.0.0", payments_v2());
+    host.install_package(active.clone())
+        .await
+        .expect("install 2.0.0");
+    host.install_package(active)
+        .await
+        .expect("reinstall active package");
+    assert_eq!(version_status(&db, "probe.live", "1.0.0").await, "standby");
+    assert_eq!(version_status(&db, "probe.live", "2.0.0").await, "active");
+    host.rollback("probe.live").await.expect("rollback");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.live", "pay_live").await,
+        "offline-pay_live"
+    );
+}
+
+#[tokio::test]
+async fn version_bump_with_same_bytes_keeps_previous_version() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.bump", "1.0.0", payments_v1()))
+        .await
+        .expect("install 1.0.0");
+    let err = host
+        .install_package(swap_package("probe.bump", "2.0.0", payments_v1()))
+        .await
+        .expect_err("same digest cannot become a new version");
+    assert_eq!(err.code, "invalid_package");
+    assert_eq!(version_status(&db, "probe.bump", "1.0.0").await, "active");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.bump", "pay_bump").await,
+        "offline-pay_bump"
+    );
+}
+
+#[tokio::test]
+async fn reinstall_same_version_writes_the_new_digest() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.bytes", "1.0.0", payments_v1()))
+        .await
+        .expect("install");
+    host.uninstall("probe.bytes").await.expect("uninstall");
+    host.install_package(swap_package("probe.bytes", "1.0.0", payments_v2()))
+        .await
+        .expect("reinstall new bytes");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.bytes", "pay_probe").await,
+        "fixture-charge-pay_probe"
+    );
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT v.digest AS digest FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.version = '1.0.0'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT v.digest AS digest FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.version = '1.0.0'"
+        }
+    };
+    let digest: String = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            ["probe.bytes".into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "digest")
+        .unwrap();
+    assert_eq!(digest, digest_hex(&payments_v2()));
+    assert_ne!(digest, digest_hex(&payments_v1()));
+}
+
+#[tokio::test]
+async fn reinstall_refuses_digest_and_version_from_different_rows() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.hist", "1.0.0", payments_v1()))
+        .await
+        .expect("install 1.0.0");
+    host.install_package(swap_package("probe.hist", "2.0.0", payments_v2()))
+        .await
+        .expect("install 2.0.0");
+    host.uninstall("probe.hist").await.expect("uninstall");
+    let err = host
+        .install_package(swap_package("probe.hist", "2.0.0", payments_v1()))
+        .await
+        .expect_err("digest and version name different kept rows");
+    assert_eq!(err.code, "invalid_package");
+    host.install_package(swap_package("probe.hist", "2.0.0", payments_v2()))
+        .await
+        .expect("reinstall original 2.0.0");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.hist", "pay_hist").await,
+        "fixture-charge-pay_hist"
+    );
+}
+
 async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
     let backend = db.db().conn().get_database_backend();
     let plugin_sql = match db.db().dialect() {
