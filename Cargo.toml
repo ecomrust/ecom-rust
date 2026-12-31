@@ -69,6 +69,9 @@ argon2 = { version = "=0.6.0" }
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 hmac = { version = "=0.12.1" }
 sha2 = { version = "=0.10.9" }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+zstd = { version = "=0.13.3", default-features = false }
+tar = { version = "=0.4.44", default-features = false }
 aes-gcm-siv = { version = "=0.12.1" }
 chrono-tz = { version = "=0.10.4", default-features = false }
 rand = { version = "=0.8.8" }

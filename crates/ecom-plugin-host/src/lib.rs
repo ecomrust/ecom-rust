@@ -19,8 +19,10 @@ pub use manifest::{HOST_API_VERSION, host_api_matches, parse_manifest};
 pub use outbound::{HostConfig, SmtpRelay, override_target};
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
-    BUNDLED_TAX_WASM, BundledPlugin, Package, bundled_package, bundled_source, digest_hex,
-    read_package_dir, resolve_source,
+    BUNDLED_TAX_WASM, BundledPlugin, FetchedSource, Package, TrustedKey, archive_is_signed,
+    bundled_package, bundled_source, digest_hex, fetch_source, load_trusted_keys,
+    open_unsigned_archive, permit_loopback_package_fetch, read_archive_file, read_package_dir,
+    resolve_source, store_archive, verify_signed_archive,
 };
 pub use runtime::Runtime;
 
@@ -172,7 +174,9 @@ impl PluginHost for Host {
     }
 
     async fn providers(&self, contract: &str) -> Vec<ProviderInfo> {
-        let Some(contract) = runtime::contract_name(contract) else { return Vec::new() };
+        let Some(contract) = runtime::contract_name(contract) else {
+            return Vec::new();
+        };
         // Pick up plugins installed by another process; a failed reload keeps the loaded ones.
         let _ = self.inner.reload_installed().await;
         self.inner.providers(contract)

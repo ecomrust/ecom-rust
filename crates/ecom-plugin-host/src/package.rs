@@ -1,8 +1,20 @@
 use crate::error::HostError;
 use crate::manifest::{Manifest, parse_manifest};
+use base64::Engine;
+use ecom_db::Pool;
+use ecom_kernel::network::is_public;
+use ed25519_dalek::{Signature, VerifyingKey};
+use reqwest::Url;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Cursor, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
 
 pub const BUNDLED_TAX_MANIFEST: &str = include_str!("../../../plugins/ecom.tax/plugin.toml");
 pub const BUNDLED_TAX_WASM: &[u8] =
@@ -12,6 +24,13 @@ pub const BUNDLED_PAYMENTS_MANIFEST: &str =
 pub const BUNDLED_PAYMENTS_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ecom.payments/component.wasm"));
 
+const MAX_COMPRESSED: u64 = 64 * 1024 * 1024;
+const MAX_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
+const MAX_ENTRIES: usize = 2_000;
+const MAX_COMPONENT: u64 = 32 * 1024 * 1024;
+const OCI_ARTIFACT: &str = "application/vnd.ecom.plugin.v1";
+const OCI_LAYER: &str = "application/vnd.ecom.plugin.package.v1+tar+zstd";
+
 #[derive(Debug, Clone)]
 pub struct Package {
     pub manifest: Manifest,
@@ -20,6 +39,10 @@ pub struct Package {
     pub source_kind: &'static str,
     pub source_ref: String,
     pub bundled: bool,
+    /// SHA-256 of `CHECKSUMS` for a signed archive. Bundled and directory packages leave this empty.
+    pub digest: Option<String>,
+    pub archive: Option<Vec<u8>>,
+    pub publisher_key_id: Option<String>,
 }
 
 /// One plugin compiled into this binary.
@@ -118,6 +141,9 @@ pub fn package_from_parts(
         source_kind,
         source_ref,
         bundled,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
     })
 }
 
@@ -144,4 +170,774 @@ pub fn resolve_source(source: &str) -> Result<Package, HostError> {
         "invalid_package",
         format!("unsupported plugin source {source}"),
     ))
+}
+
+/// Bytes fetched for one install source, before signature checks.
+pub enum FetchedSource {
+    Directory(Package),
+    Archive {
+        bytes: Vec<u8>,
+        source_kind: &'static str,
+        source_ref: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustedKey {
+    pub publisher: String,
+    pub key_id: String,
+    pub public_key: Vec<u8>,
+}
+
+struct OpenedArchive {
+    files: BTreeMap<String, Vec<u8>>,
+    digest: String,
+    signature: Option<SignatureEnvelope>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignatureEnvelope {
+    alg: String,
+    key_id: String,
+    publisher: String,
+    digest: String,
+    signature: String,
+}
+
+struct FetchPermit {
+    loopback: bool,
+    roots: Vec<Vec<u8>>,
+}
+
+static FETCH_PERMIT: Mutex<FetchPermit> = Mutex::new(FetchPermit {
+    loopback: false,
+    roots: Vec::new(),
+});
+
+/// Lets a test process fetch a package from a loopback HTTPS server.
+pub fn permit_loopback_package_fetch(root_pem: &[u8]) {
+    let mut permit = FETCH_PERMIT.lock().expect("package fetch permit");
+    permit.loopback = true;
+    permit.roots = vec![root_pem.to_vec()];
+}
+
+pub fn read_archive_file(path: &Path) -> Result<Vec<u8>, HostError> {
+    let meta = fs::metadata(path).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if meta.len() > MAX_COMPRESSED {
+        return Err(HostError::new(
+            "invalid_package",
+            "archive exceeds the compressed size limit",
+        ));
+    }
+    fs::read(path).map_err(|e| HostError::new("invalid_package", e.to_string()))
+}
+
+pub async fn fetch_source(source: &str) -> Result<FetchedSource, HostError> {
+    let source = source.trim();
+    if source.starts_with("https://") {
+        let bytes = fetch_https(source).await?;
+        return Ok(FetchedSource::Archive {
+            bytes,
+            source_kind: "url",
+            source_ref: source.to_string(),
+        });
+    }
+    if source.starts_with("http://") {
+        return Err(HostError::new(
+            "invalid_package",
+            "package URL must use HTTPS",
+        ));
+    }
+    if let Some(reference) = source.strip_prefix("oci://") {
+        let (bytes, digest) = fetch_oci(reference).await?;
+        return Ok(FetchedSource::Archive {
+            bytes,
+            source_kind: "oci",
+            source_ref: digest,
+        });
+    }
+    let path = PathBuf::from(source);
+    if path.is_dir() {
+        return Ok(FetchedSource::Directory(read_package_dir(&path)?));
+    }
+    if path.is_file() {
+        return Ok(FetchedSource::Archive {
+            bytes: read_archive_file(&path)?,
+            source_kind: "file",
+            source_ref: path.display().to_string(),
+        });
+    }
+    Err(HostError::new(
+        "invalid_package",
+        format!("unsupported plugin source {source}"),
+    ))
+}
+
+pub fn archive_is_signed(bytes: &[u8]) -> Result<bool, HostError> {
+    Ok(open_archive(bytes)?.signature.is_some())
+}
+
+pub fn open_unsigned_archive(
+    bytes: &[u8],
+    source_kind: &'static str,
+    source_ref: String,
+) -> Result<Package, HostError> {
+    let opened = open_archive(bytes)?;
+    if opened.signature.is_some() {
+        return Err(HostError::new(
+            "invalid_package",
+            "signed archives use the signed install path",
+        ));
+    }
+    package_from_archive(opened, bytes, source_kind, source_ref, None)
+}
+
+pub async fn verify_signed_archive(
+    pool: &Pool,
+    bytes: &[u8],
+    source_kind: &'static str,
+    source_ref: String,
+) -> Result<Package, HostError> {
+    let opened = open_archive(bytes)?;
+    let envelope = opened
+        .signature
+        .as_ref()
+        .ok_or_else(|| HostError::new("untrusted_publisher", "package has no SIGNATURE"))?;
+    if envelope.publisher == "ecom" {
+        return Err(HostError::new(
+            "untrusted_publisher",
+            "publisher ecom is reserved for bundled plugins",
+        ));
+    }
+    let key = active_publisher_key(pool, &envelope.key_id).await?;
+    if key.publisher != envelope.publisher {
+        return Err(HostError::new(
+            "untrusted_publisher",
+            "publisher key does not match the signature envelope",
+        ));
+    }
+    if envelope.alg != "ed25519" {
+        return Err(HostError::new(
+            "bad_signature",
+            "signature algorithm must be ed25519",
+        ));
+    }
+    let expected = format!("sha256:{}", opened.digest);
+    if envelope.digest != expected {
+        return Err(HostError::new(
+            "invalid_package",
+            "signature digest does not match CHECKSUMS",
+        ));
+    }
+    let public =
+        VerifyingKey::from_bytes(key.bytes.as_slice().try_into().map_err(|_| {
+            HostError::new("untrusted_publisher", "publisher key must be 32 bytes")
+        })?)
+        .map_err(|_| HostError::new("untrusted_publisher", "publisher key is not Ed25519"))?;
+    let signature_bytes = base64::engine::general_purpose::STANDARD
+        .decode(envelope.signature.trim())
+        .map_err(|_| HostError::new("bad_signature", "signature is not valid base64"))?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| HostError::new("bad_signature", "signature is not Ed25519"))?;
+    let message = format!(
+        "ecom-plugin-v1\n{}\n{}\n{}",
+        envelope.publisher, envelope.key_id, envelope.digest
+    );
+    public
+        .verify_strict(message.as_bytes(), &signature)
+        .map_err(|_| HostError::new("bad_signature", "package signature is not valid"))?;
+    let publisher = envelope.publisher.clone();
+    let key_id = envelope.key_id.clone();
+    let package = package_from_archive(opened, bytes, source_kind, source_ref, Some(key_id))?;
+    if !package.manifest.id.starts_with(&format!("{publisher}.")) {
+        return Err(HostError::new(
+            "untrusted_publisher",
+            "manifest id must start with the publisher prefix",
+        ));
+    }
+    require_same_publisher(pool, &package.manifest.id, &publisher).await?;
+    Ok(package)
+}
+
+pub async fn load_trusted_keys(pool: &Pool, keys: &[TrustedKey]) -> Result<(), HostError> {
+    for key in keys {
+        if key.publisher == "ecom" {
+            return Err(HostError::new(
+                "untrusted_publisher",
+                "publisher ecom is reserved for bundled plugins",
+            ));
+        }
+        if key.public_key.len() != 32 {
+            return Err(HostError::new(
+                "invalid_package",
+                "trusted publisher key must be 32 bytes",
+            ));
+        }
+        upsert_publisher_key(pool, key).await?;
+    }
+    Ok(())
+}
+
+pub fn store_archive(package: &Package, cache_dir: Option<&Path>) -> Result<(), HostError> {
+    let (Some(dir), Some(archive), Some(digest)) =
+        (cache_dir, package.archive.as_ref(), package.digest.as_ref())
+    else {
+        return Ok(());
+    };
+    let path = dir
+        .join("plugins")
+        .join(&package.manifest.id)
+        .join(&package.manifest.version)
+        .join(format!("{digest}.ecompkg"));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    }
+    fs::write(path, archive).map_err(|e| HostError::new("invalid_package", e.to_string()))
+}
+
+fn package_from_archive(
+    opened: OpenedArchive,
+    bytes: &[u8],
+    source_kind: &'static str,
+    source_ref: String,
+    publisher_key_id: Option<String>,
+) -> Result<Package, HostError> {
+    let manifest_toml = String::from_utf8(
+        opened
+            .files
+            .get("manifest.toml")
+            .cloned()
+            .ok_or_else(|| HostError::new("invalid_package", "manifest.toml is required"))?,
+    )
+    .map_err(|_| HostError::new("invalid_package", "manifest.toml is not UTF-8"))?;
+    let manifest = parse_manifest(&manifest_toml)?;
+    let component_name = manifest
+        .component
+        .clone()
+        .unwrap_or_else(|| "component.wasm".into());
+    let component = opened
+        .files
+        .get(&component_name)
+        .cloned()
+        .ok_or_else(|| HostError::new("invalid_package", "component is missing"))?;
+    if component.is_empty() {
+        return Err(HostError::new("invalid_package", "component.wasm is empty"));
+    }
+    Ok(Package {
+        manifest,
+        manifest_toml,
+        component,
+        source_kind,
+        source_ref,
+        bundled: false,
+        digest: Some(opened.digest),
+        archive: Some(bytes.to_vec()),
+        publisher_key_id,
+    })
+}
+
+fn open_archive(bytes: &[u8]) -> Result<OpenedArchive, HostError> {
+    if bytes.len() as u64 > MAX_COMPRESSED {
+        return Err(HostError::new(
+            "invalid_package",
+            "archive exceeds the compressed size limit",
+        ));
+    }
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(bytes))
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let mut limited = decoder.take(MAX_UNCOMPRESSED + 1);
+    let mut tar_bytes = Vec::new();
+    limited
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if tar_bytes.len() as u64 > MAX_UNCOMPRESSED {
+        return Err(HostError::new(
+            "invalid_package",
+            "archive exceeds the uncompressed size limit",
+        ));
+    }
+    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+    let mut files = BTreeMap::new();
+    let mut last_path: Option<String> = None;
+    let mut entries = 0usize;
+    for entry in archive
+        .entries()
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+    {
+        let mut entry = entry.map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(HostError::new(
+                "invalid_package",
+                "archive exceeds the entry limit",
+            ));
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_symlink()
+            || kind.is_hard_link()
+            || kind.is_character_special()
+            || kind.is_block_special()
+            || kind.is_fifo()
+        {
+            return Err(HostError::new(
+                "invalid_package",
+                "archive entries must be regular files",
+            ));
+        }
+        if !kind.is_file() {
+            return Err(HostError::new(
+                "invalid_package",
+                "archive entries must be regular files",
+            ));
+        }
+        let path = entry
+            .path()
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        check_archive_path(&path)?;
+        if last_path
+            .as_ref()
+            .is_some_and(|prev| path.as_str() <= prev.as_str())
+        {
+            return Err(HostError::new(
+                "invalid_package",
+                "archive paths must be sorted",
+            ));
+        }
+        last_path = Some(path.clone());
+        let size = entry.size();
+        if path == "component.wasm" && size > MAX_COMPONENT {
+            return Err(HostError::new(
+                "invalid_package",
+                "component exceeds the size limit",
+            ));
+        }
+        let mut data = Vec::new();
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        files.insert(path, data);
+    }
+    let checksums = files
+        .remove("CHECKSUMS")
+        .ok_or_else(|| HostError::new("invalid_package", "CHECKSUMS is required"))?;
+    let signature = match files.remove("SIGNATURE") {
+        Some(raw) => Some(
+            serde_json::from_slice(&raw)
+                .map_err(|e| HostError::new("bad_signature", e.to_string()))?,
+        ),
+        None => None,
+    };
+    verify_checksums(&files, &checksums)?;
+    Ok(OpenedArchive {
+        digest: digest_hex(&checksums),
+        files,
+        signature,
+    })
+}
+
+fn check_archive_path(path: &str) -> Result<(), HostError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(HostError::new(
+            "invalid_package",
+            "archive path is not a safe relative path",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_checksums(files: &BTreeMap<String, Vec<u8>>, checksums: &[u8]) -> Result<(), HostError> {
+    let text = std::str::from_utf8(checksums)
+        .map_err(|_| HostError::new("invalid_package", "CHECKSUMS is not UTF-8"))?;
+    let mut listed = BTreeMap::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (hash, path) = line.split_once("  ").ok_or_else(|| {
+            HostError::new(
+                "invalid_package",
+                "CHECKSUMS line must be '<sha256>  <path>'",
+            )
+        })?;
+        if listed.insert(path.to_string(), hash.to_string()).is_some() {
+            return Err(HostError::new(
+                "invalid_package",
+                "CHECKSUMS lists a path twice",
+            ));
+        }
+    }
+    if listed.len() != files.len() {
+        return Err(HostError::new(
+            "invalid_package",
+            "CHECKSUMS does not match the archive files",
+        ));
+    }
+    for (path, data) in files {
+        let expected = listed.get(path).ok_or_else(|| {
+            HostError::new("invalid_package", format!("CHECKSUMS is missing {path}"))
+        })?;
+        if digest_hex(data) != *expected {
+            return Err(HostError::new(
+                "invalid_package",
+                format!("checksum mismatch for {path}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct PublisherKey {
+    publisher: String,
+    bytes: Vec<u8>,
+}
+
+async fn active_publisher_key(pool: &Pool, key_id: &str) -> Result<PublisherKey, HostError> {
+    let tx = pool.begin_global().await?;
+    let (backend, sql) = match pool.dialect() {
+        ecom_db::Dialect::Postgres => (
+            DatabaseBackend::Postgres,
+            "SELECT publisher, public_key, status, \
+             (expires_at IS NOT NULL AND expires_at <= now()) AS expired \
+             FROM plugin_publisher_keys WHERE key_id = $1",
+        ),
+        ecom_db::Dialect::Sqlite => (
+            DatabaseBackend::Sqlite,
+            "SELECT publisher, public_key, status, \
+             CASE WHEN expires_at IS NOT NULL AND expires_at <= datetime('now') THEN 1 ELSE 0 END AS expired \
+             FROM plugin_publisher_keys WHERE key_id = ?",
+        ),
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [key_id.into()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    tx.rollback().await?;
+    let Some(row) = row else {
+        return Err(HostError::new(
+            "untrusted_publisher",
+            format!("unknown publisher key {key_id}"),
+        ));
+    };
+    let status: String = row
+        .try_get("", "status")
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if status != "active" {
+        return Err(HostError::new(
+            "untrusted_publisher",
+            "publisher key is not active",
+        ));
+    }
+    let expired = match pool.dialect() {
+        ecom_db::Dialect::Sqlite => {
+            row.try_get::<i32>("", "expired")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+                != 0
+        }
+        ecom_db::Dialect::Postgres => row
+            .try_get::<bool>("", "expired")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+    };
+    if expired {
+        return Err(HostError::new(
+            "untrusted_publisher",
+            "publisher key has expired",
+        ));
+    }
+    Ok(PublisherKey {
+        publisher: row
+            .try_get("", "publisher")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        bytes: row
+            .try_get("", "public_key")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+    })
+}
+
+async fn require_same_publisher(
+    pool: &Pool,
+    plugin_id: &str,
+    publisher: &str,
+) -> Result<(), HostError> {
+    let tx = pool.begin_global().await?;
+    let (backend, sql) = match pool.dialect() {
+        ecom_db::Dialect::Postgres => (
+            DatabaseBackend::Postgres,
+            "SELECT publisher FROM plugin_installations WHERE key = $1",
+        ),
+        ecom_db::Dialect::Sqlite => (
+            DatabaseBackend::Sqlite,
+            "SELECT publisher FROM plugin_installations WHERE key = ?",
+        ),
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [plugin_id.into()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    tx.rollback().await?;
+    if let Some(row) = row {
+        let installed: String = row
+            .try_get("", "publisher")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        if installed != publisher {
+            return Err(HostError::new(
+                "untrusted_publisher",
+                "upgrade must keep the installed publisher",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn upsert_publisher_key(pool: &Pool, key: &TrustedKey) -> Result<(), HostError> {
+    let tx = pool.begin_global().await?;
+    let id = Uuid::now_v7();
+    match pool.dialect() {
+        ecom_db::Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO plugin_publisher_keys \
+                     (id, publisher, key_id, public_key, status, added_by, created_at, updated_at) \
+                     VALUES ($1::uuid, $2, $3, $4, 'active', 'startup', now(), now()) \
+                     ON CONFLICT (key_id) DO UPDATE SET publisher = EXCLUDED.publisher, \
+                     public_key = EXCLUDED.public_key, status = 'active', updated_at = now()",
+                    [
+                        id.to_string().into(),
+                        key.publisher.clone().into(),
+                        key.key_id.clone().into(),
+                        key.public_key.clone().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        }
+        ecom_db::Dialect::Sqlite => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO plugin_publisher_keys \
+                     (id, publisher, key_id, public_key, status, added_by, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'active', 'startup', datetime('now'), datetime('now')) \
+                     ON CONFLICT(key_id) DO UPDATE SET publisher = excluded.publisher, \
+                     public_key = excluded.public_key, status = 'active', updated_at = datetime('now')",
+                    [
+                        id.as_bytes().to_vec().into(),
+                        key.publisher.clone().into(),
+                        key.key_id.clone().into(),
+                        key.public_key.clone().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn fetch_https(url: &str) -> Result<Vec<u8>, HostError> {
+    let parsed =
+        Url::parse(url).map_err(|_| HostError::new("invalid_package", "package URL is invalid"))?;
+    if parsed.scheme() != "https" {
+        return Err(HostError::new(
+            "invalid_package",
+            "package URL must use HTTPS",
+        ));
+    }
+    let (client, request_url) = fetch_client(&parsed).await?;
+    let response = client
+        .get(request_url)
+        .send()
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(HostError::new(
+            "invalid_package",
+            format!("package URL returned {}", response.status()),
+        ));
+    }
+    read_limited(response).await
+}
+
+async fn fetch_oci(reference: &str) -> Result<(Vec<u8>, String), HostError> {
+    let (registry, name, tag) = parse_oci(reference)?;
+    let manifest_url = format!("https://{registry}/v2/{name}/manifests/{tag}");
+    let parsed = Url::parse(&manifest_url)
+        .map_err(|_| HostError::new("invalid_package", "OCI reference is invalid"))?;
+    let (client, request_url) = fetch_client(&parsed).await?;
+    let response = client
+        .get(request_url)
+        .header(
+            "Accept",
+            "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+        )
+        .send()
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(HostError::new(
+            "invalid_package",
+            format!("OCI manifest returned {}", response.status()),
+        ));
+    }
+    let header_digest = response
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let manifest_bytes = read_limited(response).await?;
+    let digest = header_digest.unwrap_or_else(|| format!("sha256:{}", digest_hex(&manifest_bytes)));
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let artifact = manifest
+        .get("artifactType")
+        .and_then(|value| value.as_str())
+        .or_else(|| {
+            manifest
+                .pointer("/config/mediaType")
+                .and_then(|value| value.as_str())
+        });
+    if artifact != Some(OCI_ARTIFACT) {
+        return Err(HostError::new(
+            "invalid_package",
+            "OCI artifact type must be application/vnd.ecom.plugin.v1",
+        ));
+    }
+    let layers = manifest
+        .get("layers")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| HostError::new("invalid_package", "OCI manifest has no layers"))?;
+    if layers.len() != 1 {
+        return Err(HostError::new(
+            "invalid_package",
+            "OCI plugin manifest must have one layer",
+        ));
+    }
+    let layer = &layers[0];
+    if layer.get("mediaType").and_then(|value| value.as_str()) != Some(OCI_LAYER) {
+        return Err(HostError::new(
+            "invalid_package",
+            "OCI layer type must be application/vnd.ecom.plugin.package.v1+tar+zstd",
+        ));
+    }
+    let blob = layer
+        .get("digest")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| HostError::new("invalid_package", "OCI layer has no digest"))?;
+    let blob_url = format!("https://{registry}/v2/{name}/blobs/{blob}");
+    let blob_parsed = Url::parse(&blob_url)
+        .map_err(|_| HostError::new("invalid_package", "OCI blob URL is invalid"))?;
+    let (client, request_url) = fetch_client(&blob_parsed).await?;
+    let response = client
+        .get(request_url)
+        .send()
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(HostError::new(
+            "invalid_package",
+            format!("OCI blob returned {}", response.status()),
+        ));
+    }
+    Ok((read_limited(response).await?, digest))
+}
+
+fn parse_oci(reference: &str) -> Result<(String, String, String), HostError> {
+    let (name, tag) = reference
+        .rsplit_once(':')
+        .ok_or_else(|| HostError::new("invalid_package", "OCI reference needs a tag"))?;
+    let (registry, repo) = name
+        .split_once('/')
+        .ok_or_else(|| HostError::new("invalid_package", "OCI reference needs a repository"))?;
+    if registry.is_empty() || repo.is_empty() || tag.is_empty() || tag.contains('/') {
+        return Err(HostError::new(
+            "invalid_package",
+            "OCI reference is invalid",
+        ));
+    }
+    Ok((registry.to_string(), repo.to_string(), tag.to_string()))
+}
+
+async fn fetch_client(url: &Url) -> Result<(reqwest::Client, Url), HostError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| HostError::new("invalid_package", "package URL needs a host"))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = match host.parse() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| HostError::new("invalid_package", "package host could not be resolved"))?
+            .collect(),
+    };
+    if addrs.is_empty() {
+        return Err(HostError::new(
+            "invalid_package",
+            "package host could not be resolved",
+        ));
+    }
+    let permit = FETCH_PERMIT.lock().expect("package fetch permit");
+    let loopback_ok = permit.loopback && addrs.iter().all(|addr| addr.ip().is_loopback());
+    if !loopback_ok && addrs.iter().any(|addr| !is_public(addr.ip())) {
+        return Err(HostError::new(
+            "invalid_package",
+            "package host resolved to a private address",
+        ));
+    }
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addrs);
+    for pem in &permit.roots {
+        let cert = reqwest::Certificate::from_pem(pem)
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    drop(permit);
+    let client = builder
+        .build()
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    Ok((client, url.clone()))
+}
+
+async fn read_limited(response: reqwest::Response) -> Result<Vec<u8>, HostError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_COMPRESSED)
+    {
+        return Err(HostError::new(
+            "invalid_package",
+            "archive exceeds the compressed size limit",
+        ));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if bytes.len() as u64 > MAX_COMPRESSED {
+        return Err(HostError::new(
+            "invalid_package",
+            "archive exceeds the compressed size limit",
+        ));
+    }
+    Ok(bytes.to_vec())
 }

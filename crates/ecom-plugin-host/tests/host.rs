@@ -230,6 +230,9 @@ fn probe_package(id: &str, capabilities: &str) -> Package {
         source_kind: "file",
         source_ref: "probe".into(),
         bundled: false,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
     }
 }
 
@@ -445,6 +448,9 @@ async fn smtp_send_uses_the_relay_or_the_development_sink() {
         source_kind: "file",
         source_ref: "email".into(),
         bundled: false,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
     })
     .await
     .expect("install email probe");
@@ -543,6 +549,9 @@ async fn nested_bindings_must_match_the_call() {
         source_kind: "file",
         source_ref: "delivery".into(),
         bundled: false,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
     })
     .await
     .expect("install delivery probe");
@@ -630,4 +639,263 @@ async fn tax_guest_estimates_rate() {
     assert_eq!(out[0]["lines"][0]["amount"], usd("1.82"));
     assert_eq!(out[0]["lines"][0]["included"], true);
     assert_eq!(out[0]["pre_tax_amount"], usd("18.18"));
+}
+
+use base64::Engine;
+use ecom_plugin_host::{TrustedKey, digest_hex, load_trusted_keys, verify_signed_archive};
+use ed25519_dalek::{Signer, SigningKey};
+use std::collections::BTreeMap;
+use std::io::Read;
+
+fn fixture_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[7u8; 32])
+}
+
+fn signed_manifest(host_api: &str) -> String {
+    format!(
+        "id = \"acme.fixture\"\nversion = \"1.0.0\"\nhost_api = \"{host_api}\"\nname = \"Fixture\"\ncomponent = \"component.wasm\"\n"
+    )
+}
+
+fn checksum_text(files: &BTreeMap<String, Vec<u8>>) -> String {
+    files
+        .iter()
+        .map(|(path, data)| format!("{}  {path}\n", digest_hex(data)))
+        .collect()
+}
+
+fn sign_envelope(key: &SigningKey, publisher: &str, key_id: &str, checksums: &str) -> Vec<u8> {
+    let digest = format!("sha256:{}", digest_hex(checksums.as_bytes()));
+    let message = format!("ecom-plugin-v1\n{publisher}\n{key_id}\n{digest}");
+    let signature = key.sign(message.as_bytes());
+    serde_json::json!({
+        "alg": "ed25519",
+        "key_id": key_id,
+        "publisher": publisher,
+        "digest": digest,
+        "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn ustar_header(name: &str, size: usize, typeflag: u8) -> [u8; 512] {
+    let mut header = [0u8; 512];
+    header[..name.len().min(100)].copy_from_slice(&name.as_bytes()[..name.len().min(100)]);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_field = format!("{size:011o}\0");
+    header[124..136].copy_from_slice(size_field.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(chk.as_bytes());
+    header
+}
+
+fn pack_ustar(entries: &[(String, u8, Vec<u8>)]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    for (name, kind, data) in entries {
+        tar.extend_from_slice(&ustar_header(name, data.len(), *kind));
+        tar.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        tar.extend(std::iter::repeat(0).take(pad));
+    }
+    tar.extend_from_slice(&[0u8; 1024]);
+    zstd::encode_all(tar.as_slice(), 0).expect("zstd")
+}
+
+fn signed_archive(
+    host_api: &str,
+    key: &SigningKey,
+    mutate: impl FnOnce(&mut BTreeMap<String, Vec<u8>>),
+) -> Vec<u8> {
+    let mut files = BTreeMap::new();
+    files.insert("component.wasm".into(), BUNDLED_TAX_WASM.to_vec());
+    files.insert(
+        "manifest.toml".into(),
+        signed_manifest(host_api).into_bytes(),
+    );
+    mutate(&mut files);
+    let checksums = checksum_text(&files);
+    let signature = sign_envelope(key, "acme", "acme-2026-01", &checksums);
+    let mut entries: Vec<(String, u8, Vec<u8>)> = files
+        .into_iter()
+        .map(|(name, data)| (name, b'0', data))
+        .collect();
+    entries.push(("CHECKSUMS".into(), b'0', checksums.into_bytes()));
+    entries.push(("SIGNATURE".into(), b'0', signature));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    pack_ustar(&entries)
+}
+
+async fn trust_fixture_key(db: &TestDb, key: &SigningKey) {
+    load_trusted_keys(
+        db.db(),
+        &[TrustedKey {
+            publisher: "acme".into(),
+            key_id: "acme-2026-01".into(),
+            public_key: key.verifying_key().to_bytes().to_vec(),
+        }],
+    )
+    .await
+    .expect("trust fixture key");
+}
+
+fn write_archive(bytes: &[u8]) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "ecom-signed-{}-{}.ecompkg",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    fs::write(&path, bytes).expect("write archive");
+    path
+}
+
+#[tokio::test]
+async fn signed_package_verifies() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    let bytes = signed_archive("^1.0", &key, |_| {});
+    let package = verify_signed_archive(db.db(), &bytes, "file", "fixture.ecompkg".into())
+        .await
+        .expect("signed package");
+    let checksums = {
+        let decoder = zstd::stream::read::Decoder::new(bytes.as_slice()).unwrap();
+        let mut archive = tar::Archive::new(decoder);
+        let mut found = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap().as_os_str() == "CHECKSUMS" {
+                entry.read_to_end(&mut found).unwrap();
+            }
+        }
+        found
+    };
+    assert_eq!(
+        package.digest.as_deref(),
+        Some(digest_hex(&checksums).as_str())
+    );
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(package).await.expect("install signed");
+    let backend = db.db().conn().get_database_backend();
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT digest FROM plugin_versions WHERE digest IS NOT NULL",
+        ))
+        .await
+        .unwrap()
+        .expect("version");
+    let digest: String = row.try_get("", "digest").unwrap();
+    assert_eq!(digest, digest_hex(&checksums));
+}
+
+#[tokio::test]
+async fn bad_signature_refused() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    let other = SigningKey::from_bytes(&[9u8; 32]);
+    let bytes = signed_archive("^1.0", &other, |_| {});
+    let err = verify_signed_archive(db.db(), &bytes, "file", "bad.ecompkg".into())
+        .await
+        .expect_err("bad signature");
+    assert_eq!(err.code, "bad_signature");
+}
+
+#[tokio::test]
+async fn unknown_publisher_refused() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    let bytes = signed_archive("^1.0", &key, |_| {});
+    let err = verify_signed_archive(db.db(), &bytes, "file", "unknown.ecompkg".into())
+        .await
+        .expect_err("unknown publisher");
+    assert_eq!(err.code, "untrusted_publisher");
+}
+
+#[tokio::test]
+async fn checksum_mismatch_refused() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    // Sign the original checksums, then replace the component so the archive no longer matches.
+    let mut files = BTreeMap::new();
+    files.insert("component.wasm".into(), BUNDLED_TAX_WASM.to_vec());
+    files.insert("manifest.toml".into(), signed_manifest("^1.0").into_bytes());
+    let checksums = checksum_text(&files);
+    files.insert("component.wasm".into(), b"tampered-component".to_vec());
+    let signature = sign_envelope(&key, "acme", "acme-2026-01", &checksums);
+    let mut entries: Vec<(String, u8, Vec<u8>)> = files
+        .into_iter()
+        .map(|(name, data)| (name, b'0', data))
+        .collect();
+    entries.push(("CHECKSUMS".into(), b'0', checksums.into_bytes()));
+    entries.push(("SIGNATURE".into(), b'0', signature));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let tampered = pack_ustar(&entries);
+    let err = verify_signed_archive(db.db(), &tampered, "file", "mismatch.ecompkg".into())
+        .await
+        .expect_err("checksum mismatch");
+    assert_eq!(err.code, "invalid_package");
+}
+
+#[tokio::test]
+async fn incompatible_host_api_refused() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    let bytes = signed_archive("^2.0", &key, |_| {});
+    let package = verify_signed_archive(db.db(), &bytes, "file", "api.ecompkg".into())
+        .await
+        .expect("signature still verifies");
+    let host = Host::new(db.db().clone()).expect("host");
+    let err = host
+        .install_package(package)
+        .await
+        .expect_err("incompatible host_api");
+    assert_eq!(err.code, "incompatible_host_api");
+}
+
+#[tokio::test]
+async fn path_traversal_refused() {
+    let bytes = pack_ustar(&[("../escape".into(), b'0', b"nope".to_vec())]);
+    let err = ecom_plugin_host::archive_is_signed(&bytes).expect_err("path traversal");
+    assert_eq!(err.code, "invalid_package");
+}
+
+#[tokio::test]
+async fn symlink_entry_refused() {
+    let bytes = pack_ustar(&[("component.wasm".into(), b'2', Vec::new())]);
+    let err = ecom_plugin_host::archive_is_signed(&bytes).expect_err("symlink");
+    assert_eq!(err.code, "invalid_package");
+}
+
+#[tokio::test]
+async fn oversized_archive_refused() {
+    let path = write_archive(&vec![0u8; 64 * 1024 * 1024 + 1]);
+    let err = ecom_plugin_host::read_archive_file(&path).expect_err("oversized");
+    assert_eq!(err.code, "invalid_package");
+    let err = ecom_plugin_host::archive_is_signed(&vec![0u8; 64 * 1024 * 1024 + 1])
+        .expect_err("oversized bytes");
+    assert_eq!(err.code, "invalid_package");
+    let _ = fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn bundled_install_still_works() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.tax")
+        .await
+        .expect("bundled install");
 }
