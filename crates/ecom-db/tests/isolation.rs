@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 87] = [
+const TENANT_TABLES: [&str; 90] = [
     "channels",
     "markets",
     "outbox_events",
@@ -91,6 +91,9 @@ const TENANT_TABLES: [&str; 87] = [
     "imports",
     "import_rows",
     "exports",
+    "custom_field_definitions",
+    "custom_field_choices",
+    "custom_fields",
 ];
 
 fn require_postgres_isolation() {
@@ -583,6 +586,18 @@ async fn seed_commerce_rows(
             "INSERT INTO return_line_items (id, store_id, return_id, fulfillment_item_id, line_item_id, variant_id, quantity, created_at, updated_at) \
              VALUES ('{order_id}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, '{order_id}'::uuid, '{variant_id}'::uuid, 1, now(), now())"
         ),
+        format!(
+            "INSERT INTO custom_field_definitions (id, store_id, resource_type, namespace, key, label, field_type, created_at, updated_at) \
+             VALUES ('{file_id}'::uuid, '{store}'::uuid, 'product', 'custom', 'note_{tag}', 'Note', 'short_text', now(), now())"
+        ),
+        format!(
+            "INSERT INTO custom_field_choices (id, store_id, definition_id, value, label, position, created_at, updated_at) \
+             VALUES ('{file_id}'::uuid, '{store}'::uuid, '{file_id}'::uuid, 'a', 'A', 0, now(), now())"
+        ),
+        format!(
+            "INSERT INTO custom_fields (id, store_id, definition_id, resource_type, resource_id, value, created_at, updated_at) \
+             VALUES ('{product_id}'::uuid, '{store}'::uuid, '{file_id}'::uuid, 'product', '{product_id}'::uuid, '\"soft\"'::jsonb, now(), now())"
+        ),
     ];
 
     for sql in inserts {
@@ -881,4 +896,131 @@ async fn stock_movements_isolated() {
         .await;
     assert!(forged.is_err(), "store B must not write store A movements");
     b.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_tables_and_custom_fields_force_rls() {
+    require_postgres_isolation();
+    let db = TestDb::new().await;
+    ecom_db::assert_app_role(db.db())
+        .await
+        .expect("isolation connects as ecom_app");
+    let owner = ecom_db::connect(db.owner_url())
+        .await
+        .expect("owner connect");
+    let sql = ecom_db::schema::declarative::render(
+        Dialect::Postgres,
+        "p_acme_reviews",
+        &[ecom_db::schema::declarative::Operation::CreateTable {
+            table: "reviews".into(),
+            columns: vec![ecom_db::schema::declarative::ColumnDef {
+                name: "body".into(),
+                ty: "text".into(),
+                nullable: false,
+                max_length: None,
+                values: vec![],
+                default: None,
+                check_min: None,
+                check_max: None,
+                resource: None,
+            }],
+            indexes: vec![],
+            soft_delete: false,
+        }],
+    )
+    .expect("render plugin table");
+    for stmt in sql {
+        owner
+            .conn()
+            .execute_unprepared(&stmt)
+            .await
+            .unwrap_or_else(|err| panic!("{stmt}: {err}"));
+    }
+    let physical = "plg_p_acme_reviews__reviews";
+    for table in [
+        physical,
+        "custom_field_definitions",
+        "custom_field_choices",
+        "custom_fields",
+    ] {
+        let row = db
+            .db()
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT c.relrowsecurity, c.relforcerowsecurity \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'public' AND c.relname = $1",
+                [table.into()],
+            ))
+            .await
+            .expect("catalog query")
+            .unwrap_or_else(|| panic!("{table} table exists"));
+        let enabled: bool = row.try_get("", "relrowsecurity").expect("relrowsecurity");
+        let forced: bool = row
+            .try_get("", "relforcerowsecurity")
+            .expect("relforcerowsecurity");
+        assert!(enabled, "{table} must ENABLE ROW LEVEL SECURITY");
+        assert!(forced, "{table} must FORCE ROW LEVEL SECURITY");
+    }
+
+    let seeded = seed_two_stores(db.db()).await.expect("seed two stores");
+    let txn = owner.conn().begin().await.expect("owner seed");
+    for (store, tag) in [(seeded.store_a, "a"), (seeded.store_b, "b")] {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT set_config('app.store_id', $1, true)",
+            [store.to_string().into()],
+        ))
+        .await
+        .expect("set store for plugin seed");
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &format!(
+                "INSERT INTO {physical} (id, store_id, body, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, $3, now(), now())"
+            ),
+            [
+                Uuid::now_v7().to_string().into(),
+                store.to_string().into(),
+                format!("review-{tag}").into(),
+            ],
+        ))
+        .await
+        .expect("seed plugin row");
+    }
+    txn.commit().await.expect("commit plugin seed");
+
+    let missing = count_sql(
+        db.db().conn(),
+        &format!("SELECT count(*)::bigint AS n FROM {physical}"),
+        None,
+    )
+    .await;
+    assert_eq!(missing, 0, "missing app.store_id must return no plugin rows");
+
+    let txn = db.db().conn().begin().await.expect("begin isolation");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT set_config('app.store_id', $1, true)",
+        [seeded.store_a.to_string().into()],
+    ))
+    .await
+    .expect("set store A");
+    let own = count_sql(
+        &txn,
+        &format!("SELECT count(*)::bigint AS n FROM {physical} WHERE store_id = $1::uuid"),
+        Some(seeded.store_a),
+    )
+    .await;
+    assert_eq!(own, 1);
+    let foreign = count_sql(
+        &txn,
+        &format!("SELECT count(*)::bigint AS n FROM {physical} WHERE store_id = $1::uuid"),
+        Some(seeded.store_b),
+    )
+    .await;
+    assert_eq!(foreign, 0, "store A must not read store B plugin rows");
+    txn.commit().await.expect("commit isolation");
 }

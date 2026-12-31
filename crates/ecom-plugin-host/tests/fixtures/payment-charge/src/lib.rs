@@ -199,14 +199,14 @@ ecom_plugin_sdk::export_plugin!(FixturePayment);
 
 mod probe {
     use ecom_plugin_sdk::ecom::plugin::core_services::{self, SmtpMessage};
-    use ecom_plugin_sdk::ecom::plugin::{config, context, crypto, data, http};
+    use ecom_plugin_sdk::ecom::plugin::{config, context, crypto, data, http, storage};
     use ecom_plugin_sdk::prelude::*;
 
     fn show<T: core::fmt::Debug>(result: Result<T, HostError>) -> String {
         match result {
             Ok(value) => format!("ok:{value:?}"),
             Err(HostError::Denied(_)) => "denied".into(),
-            Err(HostError::Unavailable(_)) => "unavailable".into(),
+            Err(HostError::Unavailable(message)) => format!("unavailable:{message}"),
             Err(other) => format!("{other:?}"),
         }
     }
@@ -269,6 +269,24 @@ mod probe {
             })),
             "data" => show(data::get("orders", "1")),
             "config" => show(config::secret("secret_key")),
+            "storage-insert" => show(storage::insert(
+                "reviews",
+                &[vec![("body".into(), storage::Value::Text(arg.into()))]],
+            )),
+            "storage-select" => show(storage::select(&storage::SelectQuery {
+                table: arg.into(),
+                columns: vec!["body".into()],
+                filter: vec![],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
+            "custom-set" => {
+                let (id, value) = arg.split_once(' ').unwrap_or((arg, ""));
+                let encoded = format!("\"{value}\"");
+                show(data::set_custom_field("product", id, "note", Some(&encoded)))
+            }
+            "custom-get" => show(data::get_custom_fields("product", &[arg.into()])),
             _ => return None,
         })
     }

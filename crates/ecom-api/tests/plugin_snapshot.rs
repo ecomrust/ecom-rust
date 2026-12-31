@@ -64,6 +64,7 @@ impl SwapHost {
                     digest: None,
                     archive: None,
                     publisher_key_id: None,
+                    migrations: Vec::new(),
                 })
                 .await
                 .expect("swap payments");

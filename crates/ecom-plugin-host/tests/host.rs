@@ -233,6 +233,7 @@ fn probe_package(id: &str, capabilities: &str) -> Package {
         digest: None,
         archive: None,
         publisher_key_id: None,
+        migrations: Vec::new(),
     }
 }
 
@@ -454,6 +455,7 @@ async fn smtp_send_uses_the_relay_or_the_development_sink() {
         digest: None,
         archive: None,
         publisher_key_id: None,
+        migrations: Vec::new(),
     })
     .await
     .expect("install email probe");
@@ -558,6 +560,7 @@ async fn nested_bindings_must_match_the_call() {
         digest: None,
         archive: None,
         publisher_key_id: None,
+        migrations: Vec::new(),
     })
     .await
     .expect("install delivery probe");
@@ -967,6 +970,7 @@ fn capability_package(id: &str, version: &str, digest: &str, capabilities: &str)
         digest: None,
         archive: None,
         publisher_key_id: None,
+        migrations: Vec::new(),
     }
 }
 
@@ -1420,6 +1424,7 @@ fn swap_package(id: &str, version: &str, component: Vec<u8>) -> Package {
         digest: None,
         archive: None,
         publisher_key_id: None,
+        migrations: Vec::new(),
     }
 }
 
@@ -2601,4 +2606,348 @@ async fn reload_uses_stored_non_bundled_package() {
         "offline-pay_s"
     );
     let _ = fs::remove_dir_all(&cache);
+}
+
+const REVIEW_MIGRATION: &str = r#"
+[[operations]]
+op = "create_table"
+table = "reviews"
+columns = [
+  { name = "body", type = "text", nullable = false },
+]
+"#;
+
+const DROP_MIGRATION: &str = r#"
+[[operations]]
+op = "drop_table"
+table = "reviews"
+"#;
+
+fn data_package(id: &str, version: &str, migration: &str) -> (PathBuf, Package) {
+    data_package_files(id, version, &[("0001_reviews.toml", migration)])
+}
+
+fn data_package_files(id: &str, version: &str, migrations: &[(&str, &str)]) -> (PathBuf, Package) {
+    let dir = std::env::temp_dir().join(format!(
+        "ecom-plugin-data-{id}-{version}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("migrations")).expect("migration dir");
+    let manifest = format!(
+        "id = \"{id}\"\nversion = \"{version}\"\nhost_api = \"^1.0\"\nname = \"Data\"\n\
+         [capabilities]\nstorage = true\ncustom_fields = true\n\
+         [[custom_fields]]\nresource = \"product\"\nkey = \"note\"\ntype = \"short_text\"\nlabel = \"Note\"\n\
+         [[providers]]\ncontract = \"payment\"\nkey = \"offline\"\n"
+    );
+    fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    fs::write(
+        dir.join("component.wasm"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm")),
+    )
+    .unwrap();
+    for (name, source) in migrations {
+        fs::write(dir.join("migrations").join(name), source).unwrap();
+    }
+    let package = read_package_dir(&dir).expect("data package");
+    (dir, package)
+}
+
+async fn table_exists(db: &TestDb, name: &str) -> bool {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT 1 AS n FROM information_schema.tables WHERE table_name = $1"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?"
+        }
+    };
+    db.db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend, sql, [name.into()]))
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn table_prefix(db: &TestDb, plugin: &str) -> String {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => "SELECT table_prefix FROM plugin_installations WHERE key = $1",
+        ecom_db::Dialect::Sqlite => "SELECT table_prefix FROM plugin_installations WHERE key = ?",
+    };
+    db.db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+        .await
+        .unwrap()
+        .expect("prefix")
+        .try_get("", "table_prefix")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn plugin_table_created() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.reviews", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let prefix = table_prefix(&db, "acme.reviews").await;
+    let physical = format!("plg_{prefix}__reviews");
+    assert!(table_exists(&db, &physical).await, "{physical}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_migration_recorded() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.recorded", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let backend = db.db().conn().get_database_backend();
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT sequence, name, checksum FROM plugin_migrations",
+        ))
+        .await
+        .unwrap()
+        .expect("migration row");
+    let sequence: i32 = row.try_get("", "sequence").unwrap();
+    let name: String = row.try_get("", "name").unwrap();
+    let checksum: String = row.try_get("", "checksum").unwrap();
+    assert_eq!(sequence, 1);
+    assert_eq!(name, "0001_reviews.toml");
+    assert_eq!(checksum.len(), 64);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn destructive_plugin_migration_refused() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.drop", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate v1");
+    let (dir2, mut next) = data_package_files(
+        "acme.drop",
+        "2.0.0",
+        &[
+            ("0001_reviews.toml", REVIEW_MIGRATION),
+            ("0002_drop.toml", DROP_MIGRATION),
+        ],
+    );
+    next.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge-alt/component.wasm")).to_vec();
+    let err = host
+        .install_package_approved(next)
+        .await
+        .expect_err("drop refused");
+    assert!(err.message.contains("destructive"), "{}", err.message);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir2);
+}
+
+#[tokio::test]
+async fn plugin_storage_round_trip() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.store", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let inserted = probe(&host, &tenant, "acme.store", "storage-insert hello").await;
+    assert!(inserted.starts_with("ok:"), "{inserted}");
+    let selected = probe(&host, &tenant, "acme.store", "storage-select reviews").await;
+    assert!(selected.contains("hello"), "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_isolates_stores() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.iso", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let a = TenantContext::new(stores.store_a, "test");
+    let b = TenantContext::new(stores.store_b, "test");
+    probe(&host, &a, "acme.iso", "storage-insert only-a").await;
+    let seen = probe(&host, &b, "acme.iso", "storage-select reviews").await;
+    assert!(!seen.contains("only-a"), "{seen}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_rejects_other_plugin() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir_a, a) = data_package("acme.one", "1.0.0", REVIEW_MIGRATION);
+    let (dir_b, b) = data_package(
+        "acme.two",
+        "1.0.0",
+        "[[operations]]\nop = \"create_table\"\ntable = \"notes\"\ncolumns = [{ name = \"body\", type = \"text\", nullable = false }]\n",
+    );
+    host.install_package_approved(a).await.expect("a");
+    host.install_package_approved(b).await.expect("b");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let denied = probe(&host, &tenant, "acme.two", "storage-select reviews").await;
+    assert_eq!(denied, "denied");
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
+}
+
+#[tokio::test]
+async fn plugin_storage_rejects_core_table() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.core", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let denied = probe(&host, &tenant, "acme.core", "storage-select products").await;
+    assert_eq!(denied, "denied");
+    let _ = fs::remove_dir_all(dir);
+}
+
+async fn seed_product(db: &TestDb, store_id: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "INSERT INTO products (id, store_id, name, slug, status, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, 'Tee', 'tee', 'active', now(), now())"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "INSERT INTO products (id, store_id, name, slug, status, created_at, updated_at) \
+             VALUES (?, ?, 'Tee', 'tee', 'active', datetime('now'), datetime('now'))"
+        }
+    };
+    let store = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => store_id.to_string().into(),
+        ecom_db::Dialect::Sqlite => store_id.as_bytes().to_vec().into(),
+    };
+    let product = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => id.to_string().into(),
+        ecom_db::Dialect::Sqlite => id.as_bytes().to_vec().into(),
+    };
+    let tx = db
+        .db()
+        .begin_tenant(store_id, "test", false)
+        .await
+        .expect("tenant");
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [product, store],
+        ))
+        .await
+        .expect("product");
+    tx.commit().await.expect("commit product");
+    id
+}
+
+#[tokio::test]
+async fn custom_field_on_core_record() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let product = seed_product(&db, stores.store_a).await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.fields", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    host.enable_for_store(&tenant, "acme.fields")
+        .await
+        .expect("enable");
+    let written = probe(
+        &host,
+        &tenant,
+        "acme.fields",
+        &format!("custom-set {product} soft"),
+    )
+    .await;
+    assert!(written.starts_with("ok:"), "{written}");
+    let extensions = host
+        .record_extensions(&tenant, "product", product)
+        .await
+        .expect("extensions");
+    assert_eq!(extensions["acme.fields"]["note"], "soft");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn custom_field_requires_grant() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let product = seed_product(&db, stores.store_a).await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.nogrant", "1.0.0", REVIEW_MIGRATION);
+    host.install_package(package).await.expect("install");
+    host.grant_capability("acme.nogrant", "1.0.0", "storage", "")
+        .await
+        .expect("grant storage");
+    host.deny_capability("acme.nogrant", "1.0.0", "custom_fields", "")
+        .await
+        .expect("deny custom fields");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    host.enable_for_store(&tenant, "acme.nogrant")
+        .await
+        .expect("enable");
+    let denied = probe(
+        &host,
+        &tenant,
+        "acme.nogrant",
+        &format!("custom-set {product} soft"),
+    )
+    .await;
+    assert_eq!(denied, "denied");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn custom_field_isolates_stores() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let product = seed_product(&db, stores.store_a).await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.cfiso", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("activate");
+    let a = TenantContext::new(stores.store_a, "test");
+    let b = TenantContext::new(stores.store_b, "test");
+    host.enable_for_store(&a, "acme.cfiso")
+        .await
+        .expect("enable a");
+    probe(
+        &host,
+        &a,
+        "acme.cfiso",
+        &format!("custom-set {product} soft"),
+    )
+    .await;
+    let extensions = host
+        .record_extensions(&b, "product", product)
+        .await
+        .expect("store b");
+    assert!(extensions.get("acme.cfiso").is_none(), "{extensions}");
+    let _ = fs::remove_dir_all(dir);
 }

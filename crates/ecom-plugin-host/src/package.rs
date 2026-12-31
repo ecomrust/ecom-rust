@@ -49,6 +49,8 @@ pub struct Package {
     pub digest: Option<String>,
     pub archive: Option<Vec<u8>>,
     pub publisher_key_id: Option<String>,
+    /// Numbered TOML migrations shipped with the package, in apply order.
+    pub migrations: Vec<(String, String)>,
 }
 
 /// One plugin compiled into this binary.
@@ -120,13 +122,51 @@ pub fn read_package_dir(dir: &Path) -> Result<Package, HostError> {
         .unwrap_or_else(|| "component.wasm".into());
     let component = fs::read(dir.join(&component_name))
         .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-    package_from_parts(
+    let mut package = package_from_parts(
         &manifest_toml,
         component,
         "file",
         dir.display().to_string(),
         false,
-    )
+    )?;
+    package.migrations = read_migration_dir(dir)?;
+    Ok(package)
+}
+
+fn read_migration_dir(dir: &Path) -> Result<Vec<(String, String)>, HostError> {
+    let migrations = dir.join("migrations");
+    if !migrations.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&migrations).map_err(|e| HostError::new("invalid_package", e.to_string()))? {
+        let entry = entry.map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".toml") {
+            let source = fs::read_to_string(entry.path())
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            files.push((name, source));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn migrations_from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(String, String)>, HostError> {
+    let mut out = Vec::new();
+    for (path, bytes) in files {
+        let Some(name) = path.strip_prefix("migrations/") else {
+            continue;
+        };
+        if name.contains('/') || !name.ends_with(".toml") {
+            continue;
+        }
+        let source = String::from_utf8(bytes.clone())
+            .map_err(|_| HostError::new("invalid_package", "plugin migration is not UTF-8"))?;
+        out.push((name.to_string(), source));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 pub fn package_from_parts(
@@ -150,6 +190,7 @@ pub fn package_from_parts(
         digest: None,
         archive: None,
         publisher_key_id: None,
+        migrations: Vec::new(),
     })
 }
 
@@ -470,6 +511,7 @@ fn package_from_archive(
     if component.is_empty() {
         return Err(HostError::new("invalid_package", "component.wasm is empty"));
     }
+    let migrations = migrations_from_files(&opened.files)?;
     Ok(Package {
         manifest,
         manifest_toml,
@@ -480,6 +522,7 @@ fn package_from_archive(
         digest: Some(opened.digest),
         archive: Some(bytes.to_vec()),
         publisher_key_id,
+        migrations,
     })
 }
 

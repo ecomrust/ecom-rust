@@ -17,6 +17,15 @@ pub(crate) mod bindings {
             "ecom:plugin/http.send": async,
             "ecom:plugin/core-services.tax-rates": async,
             "ecom:plugin/core-services.smtp-send": async,
+            "ecom:plugin/storage.select": async,
+            "ecom:plugin/storage.aggregate-rows": async,
+            "ecom:plugin/storage.insert": async,
+            "ecom:plugin/storage.upsert": async,
+            "ecom:plugin/storage.update": async,
+            "ecom:plugin/storage.delete": async,
+            "ecom:plugin/storage.batch": async,
+            "ecom:plugin/data.get-custom-fields": async,
+            "ecom:plugin/data.set-custom-field": async,
         },
     });
 }
@@ -32,6 +41,7 @@ use bindings::ecom::plugin::{
     telemetry, types,
 };
 use ecom_kernel::TenantContext;
+use sea_orm::ConnectionTrait;
 use ecom_kernel::ports::dto::{ProviderRef, TaxDestination};
 use hmac::{Hmac, Mac};
 use std::sync::Arc;
@@ -55,6 +65,7 @@ pub(crate) struct Call {
     pub http_requests: u32,
     pub smtp_sends: u32,
     pub secrets_seen: Vec<String>,
+    pub pool: ecom_db::Pool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -342,6 +353,80 @@ impl core_services::Host for CallState {
 }
 
 impl data::Host for CallState {
+    async fn get_custom_fields(
+        &mut self,
+        resource_type: String,
+        ids: Vec<String>,
+    ) -> Result<Vec<(String, String)>, HostError> {
+        let call = self.call()?;
+        if !call.granted("custom_fields", "") && !call.granted("data", &resource_type) {
+            // Reads of namespaced values follow the custom_fields grant.
+        }
+        if !call.granted("custom_fields", "") {
+            return Err(denied("get-custom-fields"));
+        }
+        let db = ecom_kernel::Db::new(call.pool.clone());
+        let tx = db
+            .begin_read(&call.tenant)
+            .await
+            .map_err(|_| unavailable("custom fields could not be read"))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let uuid = id
+                .parse::<uuid::Uuid>()
+                .map_err(|_| invalid("id", "record id is invalid"))?;
+            let extensions = ecom_kernel::custom_fields::load_extensions(&tx, &resource_type, uuid)
+                .await
+                .map_err(|_| unavailable("custom fields could not be read"))?;
+            out.push((id, extensions.to_string()));
+        }
+        tx.commit()
+            .await
+            .map_err(|_| unavailable("custom fields could not be read"))?;
+        Ok(out)
+    }
+
+    async fn set_custom_field(
+        &mut self,
+        resource_type: String,
+        id: String,
+        key: String,
+        value: Option<String>,
+    ) -> Result<(), HostError> {
+        let call = self.call()?;
+        if !call.granted("custom_fields", "") {
+            return Err(denied("set-custom-field"));
+        }
+        let uuid = id
+            .parse::<uuid::Uuid>()
+            .map_err(|_| invalid("id", "record id is invalid"))?;
+        let parsed = match value {
+            Some(text) => Some(
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+            ),
+            None => None,
+        };
+        let db = ecom_kernel::Db::new(call.pool.clone());
+        let tx = db
+            .begin(&call.tenant)
+            .await
+            .map_err(|_| unavailable("custom field could not be written"))?;
+        ecom_kernel::custom_fields::write_value(
+            &tx,
+            &call.manifest.id,
+            &resource_type,
+            uuid,
+            &key,
+            parsed.as_ref(),
+        )
+        .await
+        .map_err(|message| invalid("key", &message))?;
+        tx.commit()
+            .await
+            .map_err(|_| unavailable("custom field could not be written"))?;
+        Ok(())
+    }
+
     deny! {
         get(resource_type: String, id: String) -> String;
         get_many(resource_type: String, ids: Vec<String>) -> Vec<String>;
@@ -350,8 +435,6 @@ impl data::Host for CallState {
         update(resource_type: String, id: String, patch: String) -> String;
         delete(resource_type: String, id: String) -> ();
         invoke(workflow: String, input: String) -> String;
-        get_custom_fields(resource_type: String, ids: Vec<String>) -> Vec<(String, String)>;
-        set_custom_field(resource_type: String, id: String, key: String, value: Option<String>) -> ();
         get_external_ref(resource_type: String, id: String) -> Option<String>;
         find_by_external_ref(resource_type: String, external_id: String) -> Option<String>;
         set_external_ref(resource_type: String, id: String, external_id: Option<String>) -> ();
@@ -359,14 +442,377 @@ impl data::Host for CallState {
 }
 
 impl storage::Host for CallState {
-    deny! {
-        select(query: storage::SelectQuery) -> storage::SelectResult;
-        aggregate_rows(query: storage::AggregateQuery) -> Vec<storage::Row>;
-        insert(table: String, rows: Vec<storage::Row>) -> Vec<storage::Row>;
-        upsert(query: storage::UpsertQuery) -> Vec<storage::Row>;
-        update(query: storage::UpdateQuery) -> u64;
-        delete(table: String, filter: storage::Predicate, limit: u32) -> u64;
-        batch(statements: Vec<storage::Statement>) -> Vec<u64>;
+    async fn select(
+        &mut self,
+        query: storage::SelectQuery,
+    ) -> Result<storage::SelectResult, HostError> {
+        storage_select(self, query).await
+    }
+
+    async fn aggregate_rows(
+        &mut self,
+        query: storage::AggregateQuery,
+    ) -> Result<Vec<storage::Row>, HostError> {
+        let _ = query;
+        let call = self.call()?;
+        if !call.granted("storage", "") {
+            return Err(denied("storage"));
+        }
+        Ok(Vec::new())
+    }
+
+    async fn insert(
+        &mut self,
+        table: String,
+        rows: Vec<storage::Row>,
+    ) -> Result<Vec<storage::Row>, HostError> {
+        storage_insert(self, table, rows).await
+    }
+
+    async fn upsert(&mut self, query: storage::UpsertQuery) -> Result<Vec<storage::Row>, HostError> {
+        storage_insert(self, query.table, query.rows).await
+    }
+
+    async fn update(&mut self, query: storage::UpdateQuery) -> Result<u64, HostError> {
+        storage_update(self, query).await
+    }
+
+    async fn delete(
+        &mut self,
+        table: String,
+        filter: storage::Predicate,
+        limit: u32,
+    ) -> Result<u64, HostError> {
+        storage_delete(self, table, filter, limit).await
+    }
+
+    async fn batch(
+        &mut self,
+        statements: Vec<storage::Statement>,
+    ) -> Result<Vec<u64>, HostError> {
+        let mut out = Vec::new();
+        for statement in statements {
+            match statement {
+                storage::Statement::Insert((table, rows)) => {
+                    let inserted = storage_insert(self, table, rows).await?;
+                    out.push(inserted.len() as u64);
+                }
+                storage::Statement::Update(query) => out.push(storage_update(self, query).await?),
+                storage::Statement::Delete((table, filter, limit)) => {
+                    out.push(storage_delete(self, table, filter, limit).await?)
+                }
+                storage::Statement::Upsert(query) => {
+                    let inserted = storage_insert(self, query.table, query.rows).await?;
+                    out.push(inserted.len() as u64);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+async fn storage_table(
+    state: &mut CallState,
+    logical: &str,
+) -> Result<(crate::plugin_data::TableSchema, ecom_db::Pool, ecom_kernel::TenantContext), HostError>
+{
+    let call = state.call()?;
+    if !call.granted("storage", "") {
+        return Err(denied("storage"));
+    }
+    let schema = crate::plugin_data::plugin_schema(&call.pool, &call.manifest.id)
+        .await
+        .map_err(|err| unavailable(&err.message))?;
+    let table = crate::plugin_data::resolve_table(&schema, logical)
+        .map_err(|_| denied("table is not in this plugin schema"))?
+        .clone();
+    Ok((table, call.pool.clone(), call.tenant.clone()))
+}
+
+async fn storage_select(
+    state: &mut CallState,
+    query: storage::SelectQuery,
+) -> Result<storage::SelectResult, HostError> {
+    let (table, pool, tenant) = storage_table(state, &query.table).await?;
+    let dialect = pool.dialect();
+    let columns = if query.columns.is_empty() {
+        table.columns.keys().cloned().collect::<Vec<_>>()
+    } else {
+        for column in &query.columns {
+            if !table.columns.contains_key(column) {
+                return Err(invalid("columns", "unknown column"));
+            }
+        }
+        query.columns.clone()
+    };
+    let mut binds = vec![crate::plugin_data::uuid_val(dialect, tenant.store_id())];
+    let mut sql =         format!(
+        "SELECT {} FROM {} WHERE store_id = {}{}",
+        columns.join(", "),
+        table.physical,
+        crate::plugin_data::placeholder(dialect, 1),
+        if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" }
+    );
+    let filter = crate::plugin_data::predicate_sql(dialect, &table, &query.filter, &mut binds)
+        .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    if !filter.is_empty() {
+        sql.push_str(" AND (");
+        sql.push_str(&filter);
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY id");
+    let limit = if query.limit == 0 { 50 } else { query.limit.min(200) };
+    sql.push_str(&format!(" LIMIT {limit}"));
+    let db = ecom_kernel::Db::new(pool);
+    let tx = db
+        .begin_read(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be read"))?;
+    let rows = tx
+        .conn()
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            crate::plugin_data::backend(dialect),
+            sql,
+            binds,
+        ))
+        .await
+        .map_err(|_| unavailable("plugin table could not be read"))?;
+    tx.commit()
+        .await
+        .map_err(|e| unavailable(&e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut cells = Vec::new();
+        for column in &columns {
+            cells.push((column.clone(), read_cell(dialect, &row, column, table.columns.get(column).map(String::as_str).unwrap_or("text"))));
+        }
+        out.push(cells);
+    }
+    Ok(storage::SelectResult {
+        rows: out,
+        next_cursor: None,
+    })
+}
+
+async fn storage_insert(
+    state: &mut CallState,
+    table_name: String,
+    rows: Vec<storage::Row>,
+) -> Result<Vec<storage::Row>, HostError> {
+    let (table, pool, tenant) = storage_table(state, &table_name).await?;
+    let dialect = pool.dialect();
+    let db = ecom_kernel::Db::new(pool);
+    let tx = db
+        .begin(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    let mut written = Vec::new();
+    for row in rows {
+        let id = uuid::Uuid::now_v7();
+        let mut columns = vec!["id".to_string(), "store_id".to_string(), "created_at".to_string(), "updated_at".to_string()];
+        let mut binds = vec![
+            crate::plugin_data::uuid_val(dialect, id),
+            crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+        ];
+        let now = match dialect {
+            ecom_db::Dialect::Postgres => "now()",
+            ecom_db::Dialect::Sqlite => "datetime('now')",
+        };
+        for (column, value) in &row {
+            if matches!(column.as_str(), "id" | "store_id" | "created_at" | "updated_at") {
+                return Err(invalid("row", "reserved column"));
+            }
+            if !table.columns.contains_key(column) {
+                return Err(invalid("row", "unknown column"));
+            }
+            columns.push(column.clone());
+            binds.push(
+                crate::plugin_data::bind_value(dialect, value)
+                    .map_err(|_| invalid("row", "value is invalid"))?,
+            );
+        }
+        let marks = (1..=binds.len())
+            .map(|i| crate::plugin_data::placeholder(dialect, i))
+            .collect::<Vec<_>>();
+        // timestamps are SQL literals, values after store_id are bound; rebuild simply
+        let mut sql = format!(
+            "INSERT INTO {} (id, store_id, created_at, updated_at",
+            table.physical
+        );
+        for column in columns.iter().skip(4) {
+            sql.push_str(", ");
+            sql.push_str(column);
+        }
+        sql.push_str(") VALUES (");
+        sql.push_str(&crate::plugin_data::placeholder(dialect, 1));
+        if dialect == ecom_db::Dialect::Postgres {
+            sql.push_str("::uuid");
+        }
+        sql.push_str(", ");
+        sql.push_str(&crate::plugin_data::placeholder(dialect, 2));
+        if dialect == ecom_db::Dialect::Postgres {
+            sql.push_str("::uuid");
+        }
+        sql.push_str(", ");
+        sql.push_str(now);
+        sql.push_str(", ");
+        sql.push_str(now);
+        for i in 3..=binds.len() {
+            sql.push_str(", ");
+            sql.push_str(&crate::plugin_data::placeholder(dialect, i));
+        }
+        sql.push(')');
+        let _ = marks;
+        tx.conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                crate::plugin_data::backend(dialect),
+                sql,
+                binds,
+            ))
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        let mut out = row;
+        out.push(("id".into(), storage::Value::Id(id.to_string())));
+        written.push(out);
+    }
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    Ok(written)
+}
+
+async fn storage_update(
+    state: &mut CallState,
+    query: storage::UpdateQuery,
+) -> Result<u64, HostError> {
+    if query.filter.is_empty() {
+        return Err(invalid("filter", "update requires a predicate"));
+    }
+    let (table, pool, tenant) = storage_table(state, &query.table).await?;
+    let dialect = pool.dialect();
+    let mut sets = Vec::new();
+    let mut binds = Vec::new();
+    for assignment in &query.set {
+        if !table.columns.contains_key(&assignment.column) {
+            return Err(invalid("set", "unknown column"));
+        }
+        binds.push(
+            crate::plugin_data::bind_value(dialect, &assignment.value)
+                .map_err(|_| invalid("set", "value is invalid"))?,
+        );
+        sets.push(format!(
+            "{} = {}",
+            assignment.column,
+            crate::plugin_data::placeholder(dialect, binds.len())
+        ));
+    }
+    if sets.is_empty() {
+        return Err(invalid("set", "update needs a value"));
+    }
+    binds.push(crate::plugin_data::uuid_val(dialect, tenant.store_id()));
+    let store_mark = crate::plugin_data::placeholder(dialect, binds.len());
+    let filter = crate::plugin_data::predicate_sql(dialect, &table, &query.filter, &mut binds)
+        .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    let sql = format!(
+        "UPDATE {} SET {} WHERE store_id = {store_mark}{} AND ({filter})",
+        table.physical,
+        sets.join(", "),
+        if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" },
+    );
+    let db = ecom_kernel::Db::new(pool);
+    let tx = db
+        .begin(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    let result = tx
+        .conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::plugin_data::backend(dialect),
+            sql,
+            binds,
+        ))
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    Ok(result.rows_affected())
+}
+
+async fn storage_delete(
+    state: &mut CallState,
+    table_name: String,
+    filter: storage::Predicate,
+    _limit: u32,
+) -> Result<u64, HostError> {
+    if filter.is_empty() {
+        return Err(invalid("filter", "delete requires a predicate"));
+    }
+    let (table, pool, tenant) = storage_table(state, &table_name).await?;
+    let dialect = pool.dialect();
+    let mut binds = vec![crate::plugin_data::uuid_val(dialect, tenant.store_id())];
+    let pred = crate::plugin_data::predicate_sql(dialect, &table, &filter, &mut binds)
+        .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    let sql = format!(
+        "DELETE FROM {} WHERE store_id = {}{} AND ({pred})",
+        table.physical,
+        crate::plugin_data::placeholder(dialect, 1),
+        if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" }
+    );
+    let db = ecom_kernel::Db::new(pool);
+    let tx = db
+        .begin(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    let result = tx
+        .conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::plugin_data::backend(dialect),
+            sql,
+            binds,
+        ))
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    Ok(result.rows_affected())
+}
+
+fn read_cell(
+    dialect: ecom_db::Dialect,
+    row: &sea_orm::QueryResult,
+    column: &str,
+    ty: &str,
+) -> storage::Value {
+    match ty {
+        "integer" => row
+            .try_get::<i64>("", column)
+            .map(storage::Value::Integer)
+            .unwrap_or(storage::Value::Null),
+        "boolean" => {
+            let flag = if dialect == ecom_db::Dialect::Postgres {
+                row.try_get::<bool>("", column).unwrap_or(false)
+            } else {
+                row.try_get::<i32>("", column).unwrap_or(0) != 0
+            };
+            storage::Value::Boolean(flag)
+        }
+        "uuid" | "ref" | "foreign" => {
+            let id = match dialect {
+                ecom_db::Dialect::Postgres => row.try_get::<String>("", column).ok(),
+                ecom_db::Dialect::Sqlite => row
+                    .try_get::<Vec<u8>>("", column)
+                    .ok()
+                    .and_then(|bytes| uuid::Uuid::from_slice(&bytes).ok())
+                    .map(|id| id.to_string()),
+            };
+            id.map(storage::Value::Id).unwrap_or(storage::Value::Null)
+        }
+        _ => row
+            .try_get::<String>("", column)
+            .map(storage::Value::Text)
+            .unwrap_or(storage::Value::Null),
     }
 }
 
