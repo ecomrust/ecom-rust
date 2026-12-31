@@ -91,6 +91,9 @@ pub fn tenant_sql_is_scoped(sql: &str) -> bool {
         "imports",
         "import_rows",
         "exports",
+        "custom_field_definitions",
+        "custom_field_choices",
+        "custom_fields",
     ];
     let touches_tenant = TABLES.iter().any(|table| {
         lower.contains(&format!(" {table} "))

@@ -27,6 +27,30 @@ pub struct Manifest {
     pub providers: Vec<Provider>,
     #[serde(default)]
     pub capabilities: Capabilities,
+    #[serde(default)]
+    pub custom_fields: Vec<CustomFieldDecl>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustomFieldDecl {
+    pub resource: String,
+    pub key: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub storefront_visible: bool,
+    #[serde(default)]
+    pub storefront_writable: bool,
+    #[serde(default)]
+    pub seller_writable: bool,
+    #[serde(default)]
+    pub searchable: bool,
+    #[serde(default)]
+    pub sortable: bool,
+    #[serde(default)]
+    pub readonly: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

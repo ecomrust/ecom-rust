@@ -238,8 +238,12 @@ pub async fn product_show(
     let types = ecom_catalog::product_option_types(&tx, &product)
         .await
         .map_err(ApiError::from_workflow)?;
+    let extensions = ecom_kernel::custom_fields::load_storefront_extensions(&tx, "product", product.id)
+        .await
+        .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     let mut body = store_product_json(&state, &product);
+    body["extensions"] = extensions;
     body["variants"] = product
         .variants
         .iter()
@@ -320,17 +324,6 @@ async fn store_scope(
     Ok(tx)
 }
 
-fn list_body(state: &crate::state::AppState, page: ecom_catalog::StoreProductPage) -> serde_json::Value {
-    serde_json::json!({
-        "data": page.products.iter().map(|p| store_product_json(state, p)).collect::<Vec<_>>(),
-        "meta": {
-            "next_cursor": page.next_cursor.map(|id| id.to_string()),
-            "has_more": page.has_more,
-            "total_count": page.total_count,
-        }
-    })
-}
-
 async fn list_query(
     state: &crate::state::AppState,
     store_id: Uuid,
@@ -391,8 +384,23 @@ pub async fn products_index(
     let page = ecom_catalog::store_products(&tx, &state.kernel.ports, channel, query)
         .await
         .map_err(ApiError::from_workflow)?;
+    let mut data = Vec::new();
+    for product in &page.products {
+        let mut body = store_product_json(&state, product);
+        body["extensions"] = ecom_kernel::custom_fields::load_storefront_extensions(&tx, "product", product.id)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        data.push(body);
+    }
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(list_body(&state, page)))
+    Ok(Json(serde_json::json!({
+        "data": data,
+        "meta": {
+            "next_cursor": page.next_cursor.map(|id| id.to_string()),
+            "has_more": page.has_more,
+            "total_count": page.total_count,
+        }
+    })))
 }
 
 #[utoipa::path(

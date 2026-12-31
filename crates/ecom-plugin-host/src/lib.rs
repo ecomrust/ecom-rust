@@ -5,6 +5,7 @@ mod lifecycle;
 mod manifest;
 mod outbound;
 mod package;
+mod plugin_data;
 mod runtime;
 
 use ecom_db::Pool;
@@ -26,6 +27,7 @@ pub use package::{
     fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
     resolve_source, store_archive, verify_signed_archive,
 };
+pub use plugin_data::{apply_storage_timeout, sqlite_storage_deadline};
 pub use runtime::Runtime;
 
 #[derive(Clone)]
@@ -123,6 +125,43 @@ impl Host {
         self.inner.reload_installed().await
     }
 
+    pub async fn enable_for_store(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<(), HostError> {
+        self.inner.enable_for_store(tenant, plugin).await
+    }
+
+    pub async fn disable_for_store(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<(), HostError> {
+        self.inner.disable_for_store(tenant, plugin).await
+    }
+
+    pub async fn record_extensions(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        resource_id: uuid::Uuid,
+    ) -> Result<serde_json::Value, HostError> {
+        let db = ecom_kernel::Db::new(self.inner.pool.clone());
+        let tx = db
+            .begin_read(tenant)
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        let extensions =
+            ecom_kernel::custom_fields::load_extensions(&tx, resource_type, resource_id)
+                .await
+                .map_err(|e| HostError::new("invalid_package", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        Ok(extensions)
+    }
+
     /// Installs every bundled plugin whose manifest enables it by default.
     pub async fn ensure_default_bundled(&self) -> Result<(), HostError> {
         for plugin in BUNDLED_PLUGINS {
@@ -213,6 +252,7 @@ impl PluginHost for Host {
                 &key,
                 tenant,
                 call,
+                self.inner.pool.clone(),
             )
             .await
             .map_err(|err| PluginInvokeError {

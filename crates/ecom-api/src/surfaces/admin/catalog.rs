@@ -103,6 +103,7 @@ pub struct ProductBody {
     pub thumbnail_url: Option<String>,
     pub media: Vec<MediaBody>,
     pub variants: Vec<VariantBody>,
+    pub extensions: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -181,7 +182,20 @@ fn product_body(view: ecom_catalog::ProductView) -> ProductBody {
         created_at: view.created_at,
         updated_at: view.updated_at,
         variants: view.variants.into_iter().map(variant_body).collect(),
+        extensions: serde_json::json!({}),
     }
+}
+
+async fn product_body_with_fields(
+    tx: &ecom_kernel::Tx,
+    view: ecom_catalog::ProductView,
+) -> Result<ProductBody, ApiError> {
+    let id = view.id;
+    let mut body = product_body(view);
+    body.extensions = ecom_kernel::custom_fields::load_extensions(tx, "product", id)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(body)
 }
 
 fn money_body(price: ecom_kernel::ports::dto::BasePrice) -> MoneyBody {
@@ -262,10 +276,12 @@ pub async fn products_index(
     let rows = list_products(&tx, &state.kernel.ports, search)
         .await
         .map_err(ApiError::from_workflow)?;
+    let mut data = Vec::new();
+    for row in rows {
+        data.push(product_body_with_fields(&tx, row).await?);
+    }
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(ListBody {
-        data: rows.into_iter().map(product_body).collect(),
-    }))
+    Ok(Json(ListBody { data }))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products", responses((status = 201, description = "Product created")), tag = "admin")]
@@ -293,8 +309,9 @@ pub async fn products_create(
     )
     .await
     .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, created).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok((StatusCode::CREATED, Json(product_body(created))))
+    Ok((StatusCode::CREATED, Json(body)))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/products/{id}", responses((status = 200, description = "Product")), tag = "admin")]
@@ -312,8 +329,9 @@ pub async fn products_show(
     let product = get_product(&tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(patch, path = "/api/v1/admin/products/{id}", responses((status = 200, description = "Product updated")), tag = "admin")]
@@ -343,8 +361,9 @@ pub async fn products_update(
     )
     .await
     .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products/{id}/variants", responses((status = 201, description = "Variant created")), tag = "admin")]
@@ -421,8 +440,9 @@ pub async fn products_activate(
     let product = activate_product(&mut tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products/{id}/archive", responses((status = 200, description = "Product archived")), tag = "admin")]
@@ -434,8 +454,9 @@ pub async fn products_archive(
     let ctx = tenant(&req)?;
     let mut tx = begin(&state, &ctx).await?;
     let product = archive_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     commit(tx).await?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products/{id}/draft", responses((status = 200, description = "Product drafted")), tag = "admin")]
@@ -447,8 +468,9 @@ pub async fn products_draft(
     let ctx = tenant(&req)?;
     let mut tx = begin(&state, &ctx).await?;
     let product = draft_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     commit(tx).await?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(delete, path = "/api/v1/admin/products/{id}", responses((status = 204, description = "Product deleted")), tag = "admin")]

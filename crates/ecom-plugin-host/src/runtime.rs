@@ -203,6 +203,7 @@ impl Runtime {
         provider: &str,
         tenant: &TenantContext,
         request: ProviderCall,
+        pool: ecom_db::Pool,
     ) -> Result<Value, HostError> {
         let limit = budget(contract);
         let operation = request.operation.replace('_', "-");
@@ -244,6 +245,7 @@ impl Runtime {
             http_requests: 0,
             smtp_sends: 0,
             secrets_seen: Vec::new(),
+            pool,
         });
 
         let instance = pre

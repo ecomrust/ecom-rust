@@ -199,14 +199,14 @@ ecom_plugin_sdk::export_plugin!(FixturePayment);
 
 mod probe {
     use ecom_plugin_sdk::ecom::plugin::core_services::{self, SmtpMessage};
-    use ecom_plugin_sdk::ecom::plugin::{config, context, crypto, data, http};
+    use ecom_plugin_sdk::ecom::plugin::{config, context, crypto, data, http, storage};
     use ecom_plugin_sdk::prelude::*;
 
     fn show<T: core::fmt::Debug>(result: Result<T, HostError>) -> String {
         match result {
             Ok(value) => format!("ok:{value:?}"),
             Err(HostError::Denied(_)) => "denied".into(),
-            Err(HostError::Unavailable(_)) => "unavailable".into(),
+            Err(HostError::Unavailable(message)) => format!("unavailable:{message}"),
             Err(other) => format!("{other:?}"),
         }
     }
@@ -269,6 +269,200 @@ mod probe {
             })),
             "data" => show(data::get("orders", "1")),
             "config" => show(config::secret("secret_key")),
+            "storage-insert" => show(storage::insert(
+                "reviews",
+                &[vec![("body".into(), storage::Value::Text(arg.into()))]],
+            )),
+            "storage-select" => show(storage::select(&storage::SelectQuery {
+                table: arg.into(),
+                columns: vec!["body".into()],
+                filter: vec![],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
+            "custom-set" => {
+                let (id, value) = arg.split_once(' ').unwrap_or((arg, ""));
+                let encoded = format!("\"{value}\"");
+                show(data::set_custom_field("product", id, "note", Some(&encoded)))
+            }
+            "custom-get" => show(data::get_custom_fields("product", &[arg.into()])),
+            "storage-upsert" => show(storage::upsert(&storage::UpsertQuery {
+                table: "reviews".into(),
+                conflict: vec!["body".into()],
+                rows: vec![vec![("body".into(), storage::Value::Text(arg.into()))]],
+                update: vec!["body".into()],
+            })),
+            "storage-count" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Count,
+                    column: None,
+                    alias: "n".into(),
+                }],
+                limit: 10,
+            })),
+            "storage-batch-fail" => show(storage::batch(&[
+                storage::Statement::Insert((
+                    "reviews".into(),
+                    vec![vec![("body".into(), storage::Value::Text("leftover".into()))]],
+                )),
+                storage::Statement::Update(storage::UpdateQuery {
+                    table: "reviews".into(),
+                    filter: vec![],
+                    set: vec![storage::Assignment {
+                        column: "body".into(),
+                        value: storage::Value::Text("x".into()),
+                    }],
+                    add: vec![],
+                    limit: 1,
+                }),
+            ])),
+            "storage-update-limit" => show(storage::update(&storage::UpdateQuery {
+                table: "reviews".into(),
+                filter: vec![vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::Eq,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                set: vec![storage::Assignment {
+                    column: "body".into(),
+                    value: storage::Value::Text("updated".into()),
+                }],
+                add: vec![],
+                limit: 1,
+            })),
+            "storage-delete-limit" => show(storage::delete(
+                "reviews",
+                &[vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::Eq,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                1,
+            )),
+            "storage-alias" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Count,
+                    column: None,
+                    alias: arg.into(),
+                }],
+                limit: 10,
+            })),
+            "storage-add" => show(storage::update(&storage::UpdateQuery {
+                table: "reviews".into(),
+                filter: vec![vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::Eq,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                set: vec![],
+                add: vec![storage::Increment {
+                    column: "rating".into(),
+                    by: storage::Value::Integer(2),
+                }],
+                limit: 1,
+            })),
+            "storage-insert-rating" => show(storage::insert(
+                "reviews",
+                &[vec![
+                    ("body".into(), storage::Value::Text(arg.into())),
+                    ("rating".into(), storage::Value::Integer(1)),
+                ]],
+            )),
+            "storage-select-rating" => show(storage::select(&storage::SelectQuery {
+                table: "reviews".into(),
+                columns: vec!["rating".into()],
+                filter: vec![],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
+            "storage-page" => {
+                let (limit, cursor) = arg.split_once(' ').unwrap_or((arg, ""));
+                show(storage::select(&storage::SelectQuery {
+                    table: "reviews".into(),
+                    columns: vec!["body".into()],
+                    filter: vec![],
+                    order: vec![],
+                    limit: limit.parse().unwrap_or(1),
+                    cursor: if cursor.is_empty() {
+                        None
+                    } else {
+                        Some(cursor.into())
+                    },
+                }))
+            }
+            "storage-order-desc" => show(storage::select(&storage::SelectQuery {
+                table: "reviews".into(),
+                columns: vec!["body".into()],
+                filter: vec![],
+                order: vec![storage::OrderBy {
+                    column: "body".into(),
+                    descending: true,
+                }],
+                limit: 20,
+                cursor: None,
+            })),
+            "storage-sum" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Sum,
+                    column: Some("rating".into()),
+                    alias: "total".into(),
+                }],
+                limit: 10,
+            })),
+            "storage-avg" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Avg,
+                    column: Some("rating".into()),
+                    alias: "mean".into(),
+                }],
+                limit: 10,
+            })),
+            "storage-insert-typed" => show(storage::insert(
+                "items",
+                &[vec![
+                    ("product_id".into(), storage::Value::Id(arg.into())),
+                    ("amount".into(), storage::Value::Decimal("1.5".into())),
+                    ("payload".into(), storage::Value::Json("{\"a\":1}".into())),
+                ]],
+            )),
+            "storage-select-typed" => show(storage::select(&storage::SelectQuery {
+                table: "items".into(),
+                columns: vec!["product_id".into(), "amount".into(), "payload".into()],
+                filter: vec![],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
+            "storage-prefix" => show(storage::select(&storage::SelectQuery {
+                table: "reviews".into(),
+                columns: vec!["body".into()],
+                filter: vec![vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::StartsWith,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
             _ => return None,
         })
     }

@@ -29,6 +29,7 @@ impl From<String> for DbError {
 pub struct Pool {
     conn: DatabaseConnection,
     dialect: Dialect,
+    url: String,
 }
 
 impl Pool {
@@ -38,6 +39,10 @@ impl Pool {
 
     pub fn conn(&self) -> &DatabaseConnection {
         &self.conn
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
     }
 }
 
@@ -63,7 +68,11 @@ pub async fn connect(url: &str) -> Result<Pool, DbError> {
             conn.execute_unprepared(pragma).await?;
         }
     }
-    Ok(Pool { conn, dialect })
+    Ok(Pool {
+        conn,
+        dialect,
+        url: url.to_owned(),
+    })
 }
 
 pub async fn migrate(url: &str) -> Result<(), DbError> {

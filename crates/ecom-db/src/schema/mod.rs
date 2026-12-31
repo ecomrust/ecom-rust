@@ -3,6 +3,8 @@ use crate::rls::{enable_force_rls_sql, store_predicate, tenant_predicate};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr};
 use sea_orm_migration::SchemaManager;
 
+pub mod declarative;
+
 #[derive(Clone, Copy)]
 pub struct TenantOpts {
     pub deleted_at: bool,
