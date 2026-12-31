@@ -1,3 +1,5 @@
+use ecom_identity::{AuthKeys, SetupInput, consume_setup, issue_setup_token};
+use ecom_kernel::Db;
 use ecom_plugin_host::{BUNDLED_PAYMENTS_WASM, FIXTURE_PAYMENT_WASM, Host};
 use ecom_test_support::{TestDb, seed_two_stores};
 use sea_orm::{ConnectionTrait, Statement};
@@ -175,6 +177,43 @@ async fn cli_bundled_default_uninstall_refused_while_selected() {
         "{err}"
     );
     let _ = fs::remove_dir_all(&selected_cache);
+}
+
+#[tokio::test]
+async fn cli_bundled_defaults_uninstall_refused_after_setup() {
+    let db = TestDb::new().await;
+    let cache = configure(&db);
+    let kernel_db = Db::new(db.db().clone());
+    let keys = AuthKeys::generate().expect("keys");
+    let token = issue_setup_token(&kernel_db, &keys).await.expect("issue");
+    consume_setup(
+        &kernel_db,
+        &keys,
+        SetupInput {
+            setup_token: token,
+            email: "owner@example.com".into(),
+            password: "correct-horse".into(),
+            first_name: "Store".into(),
+            last_name: "Owner".into(),
+            store_name: "Setup Store".into(),
+            country_code: "US".into(),
+        },
+    )
+    .await
+    .expect("setup");
+    for plugin in ["ecom.tax", "ecom.shipping", "ecom.email", "ecom.payments"] {
+        ecom_app::plugin_install(&format!("bundled:{plugin}"))
+            .await
+            .unwrap_or_else(|err| panic!("install {plugin}: {err}"));
+        let err = ecom_app::plugin_uninstall(plugin)
+            .await
+            .expect_err("setup store still uses the bundled default");
+        assert!(
+            err.to_string().contains("plugin_in_use") || err.to_string().contains("selected"),
+            "{plugin}: {err}"
+        );
+    }
+    let _ = fs::remove_dir_all(&cache);
 }
 
 async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {

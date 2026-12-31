@@ -659,37 +659,36 @@ async fn persist_install(
                 tx.rollback().await?;
                 return Ok(true);
             }
-            if replacing.is_some() {
-                let reactivated = tx
-                    .conn()
-                    .query_one_raw(Statement::from_sql_and_values(
-                        DatabaseBackend::Postgres,
-                        "UPDATE plugin_versions SET version = $1, host_api = $2, status = 'pending_approval', \
-                         storage_key = $3, source_kind = $4, source_ref = $5, manifest = $6::jsonb, \
-                         installed_by = $7, approved_by = NULL, approved_at = NULL, activated_at = NULL, \
-                         updated_at = now() WHERE plugin_id = $8::uuid AND digest = $9 RETURNING id::text AS id",
-                        [
-                            package.manifest.version.clone().into(),
-                            package.manifest.host_api.clone().into(),
-                            storage_key.clone().into(),
-                            package.source_kind.to_string().into(),
-                            package.source_ref.clone().into(),
-                            manifest_json.clone().into(),
-                            installed_by.to_string().into(),
-                            stored_id.clone().into(),
-                            digest.clone().into(),
-                        ],
-                    ))
-                    .await
+            let reactivated = tx
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE plugin_versions SET version = $1, host_api = $2, status = 'pending_approval', \
+                     storage_key = $3, source_kind = $4, source_ref = $5, manifest = $6::jsonb, \
+                     installed_by = $7, approved_by = NULL, approved_at = NULL, activated_at = NULL, \
+                     updated_at = now() WHERE plugin_id = $8::uuid AND (digest = $9 OR version = $1) \
+                     RETURNING id::text AS id",
+                    [
+                        package.manifest.version.clone().into(),
+                        package.manifest.host_api.clone().into(),
+                        storage_key.clone().into(),
+                        package.source_kind.to_string().into(),
+                        package.source_ref.clone().into(),
+                        manifest_json.clone().into(),
+                        installed_by.to_string().into(),
+                        stored_id.clone().into(),
+                        digest.clone().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            if let Some(row) = reactivated {
+                let id: String = row
+                    .try_get("", "id")
                     .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                if let Some(row) = reactivated {
-                    let id: String = row
-                        .try_get("", "id")
-                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                    version_id = Uuid::parse_str(&id)
-                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                    reused = true;
-                }
+                version_id = Uuid::parse_str(&id)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                reused = true;
             }
             if !reused {
                 tx.conn()
@@ -784,38 +783,37 @@ async fn persist_install(
                 tx.rollback().await?;
                 return Ok(true);
             }
-            if replacing.is_some() {
-                let reactivated = tx
-                    .conn()
-                    .query_one_raw(Statement::from_sql_and_values(
-                        DatabaseBackend::Sqlite,
-                        "UPDATE plugin_versions SET version = ?, host_api = ?, status = 'pending_approval', \
-                         storage_key = ?, source_kind = ?, source_ref = ?, manifest = ?, \
-                         installed_by = ?, approved_by = NULL, approved_at = NULL, \
-                         activated_at = NULL, updated_at = datetime('now') \
-                         WHERE plugin_id = ? AND digest = ? RETURNING id",
-                        [
-                            package.manifest.version.clone().into(),
-                            package.manifest.host_api.clone().into(),
-                            storage_key.clone().into(),
-                            package.source_kind.to_string().into(),
-                            package.source_ref.clone().into(),
-                            manifest_json.clone().into(),
-                            installed_by.to_string().into(),
-                            stored_id.clone().into(),
-                            digest.clone().into(),
-                        ],
-                    ))
-                    .await
+            let reactivated = tx
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE plugin_versions SET version = ?, host_api = ?, status = 'pending_approval', \
+                     storage_key = ?, source_kind = ?, source_ref = ?, manifest = ?, \
+                     installed_by = ?, approved_by = NULL, approved_at = NULL, \
+                     activated_at = NULL, updated_at = datetime('now') \
+                     WHERE plugin_id = ? AND (digest = ? OR version = ?) RETURNING id",
+                    [
+                        package.manifest.version.clone().into(),
+                        package.manifest.host_api.clone().into(),
+                        storage_key.clone().into(),
+                        package.source_kind.to_string().into(),
+                        package.source_ref.clone().into(),
+                        manifest_json.clone().into(),
+                        installed_by.to_string().into(),
+                        stored_id.clone().into(),
+                        digest.clone().into(),
+                        package.manifest.version.clone().into(),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            if let Some(row) = reactivated {
+                let id: Vec<u8> = row
+                    .try_get("", "id")
                     .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                if let Some(row) = reactivated {
-                    let id: Vec<u8> = row
-                        .try_get("", "id")
-                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                    version_id = Uuid::from_slice(&id)
-                        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                    reused = true;
-                }
+                version_id = Uuid::from_slice(&id)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+                reused = true;
             }
             if !reused {
                 tx.conn()
@@ -1975,6 +1973,45 @@ async fn purge_plugin(host: &HostInner, plugin: &str) -> Result<(), HostError> {
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         }
     }
+    let clear_sql = if backend == DatabaseBackend::Postgres {
+        "UPDATE plugin_installations SET active_version_id = NULL, previous_version_id = NULL, updated_at = now() WHERE key = $1"
+    } else {
+        "UPDATE plugin_installations SET active_version_id = NULL, previous_version_id = NULL, updated_at = datetime('now') WHERE key = ?"
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            clear_sql,
+            [plugin.into()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let capability_sql = if backend == DatabaseBackend::Postgres {
+        "DELETE FROM plugin_capabilities WHERE plugin_version_id IN (SELECT id FROM plugin_versions WHERE plugin_id = $1::uuid)"
+    } else {
+        "DELETE FROM plugin_capabilities WHERE plugin_version_id IN (SELECT id FROM plugin_versions WHERE plugin_id = ?)"
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            capability_sql,
+            [installation.clone()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let version_sql = if backend == DatabaseBackend::Postgres {
+        "DELETE FROM plugin_versions WHERE plugin_id = $1::uuid"
+    } else {
+        "DELETE FROM plugin_versions WHERE plugin_id = ?"
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            version_sql,
+            [installation],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
     tx.commit().await?;
     let dir = host.cache_root().join("plugins").join(plugin);
     let _ = fs::remove_dir_all(dir);
@@ -2074,7 +2111,18 @@ async fn store_selects_bundled_default(host: &HostInner, plugin: &str) -> Result
         }
     };
     let dialect = host.pool.dialect();
-    for store_id in visible_store_ids(tx.conn(), dialect).await? {
+    let stores = visible_store_ids(tx.conn(), dialect).await?;
+    let platform_default = package.manifest.providers.iter().any(|provider| {
+        matches!(
+            contract_name(&provider.contract),
+            Some("tax" | "delivery-rate" | "email-delivery")
+        )
+    });
+    if platform_default && !stores.is_empty() {
+        tx.rollback().await?;
+        return Ok(true);
+    }
+    for store_id in stores {
         if dialect == ecom_db::Dialect::Postgres {
             tx.conn()
                 .execute_raw(Statement::from_sql_and_values(

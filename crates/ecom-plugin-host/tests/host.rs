@@ -1716,6 +1716,62 @@ async fn bundled_default_uninstall_refused_while_selected() {
     assert_eq!(err.code, "plugin_in_use");
 }
 
+#[tokio::test]
+async fn bundled_platform_defaults_uninstall_refused_while_store_live() {
+    let db = TestDb::new().await;
+    ecom_test_support::seed_two_stores(db.db())
+        .await
+        .expect("stores");
+    let host = Host::new(db.db().clone()).expect("host");
+    host.ensure_default_bundled()
+        .await
+        .expect("bundled defaults");
+    for plugin in ["ecom.tax", "ecom.shipping", "ecom.email"] {
+        let err = host
+            .uninstall(plugin)
+            .await
+            .expect_err("live store still uses the bundled default");
+        assert_eq!(err.code, "plugin_in_use", "{plugin}");
+    }
+    host.uninstall("ecom.payments")
+        .await
+        .expect("payments stays uninstallable until a store selects it");
+}
+
+#[tokio::test]
+async fn uninstall_then_reinstall_same_package_serves_again() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let package = swap_package("probe.reup", "1.0.0", payments_v1());
+    host.install_package(package.clone())
+        .await
+        .expect("install");
+    host.uninstall("probe.reup").await.expect("uninstall");
+    host.install_package(package)
+        .await
+        .expect("reinstall same package");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.reup", "pay_re").await,
+        "offline-pay_re"
+    );
+    host.uninstall("probe.reup")
+        .await
+        .expect("uninstall after reinstall");
+    host.purge("probe.reup").await.expect("purge");
+    let backend = db.db().conn().get_database_backend();
+    let kept = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT 1 FROM plugin_versions v JOIN plugin_installations i ON i.id = v.plugin_id WHERE i.key = 'probe.reup'",
+        ))
+        .await
+        .unwrap();
+    assert!(kept.is_none(), "purge must remove kept version rows");
+}
+
 async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
     let backend = db.db().conn().get_database_backend();
     let plugin_sql = match db.db().dialect() {
