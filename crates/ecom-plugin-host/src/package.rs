@@ -882,12 +882,17 @@ async fn fetch_oci(reference: &str) -> Result<(Vec<u8>, String), HostError> {
         .headers()
         .get("docker-content-digest")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
+        .map(str::to_string)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            HostError::new(
+                "invalid_package",
+                "OCI manifest response omitted Docker-Content-Digest",
+            )
+        })?;
     let manifest_bytes = read_limited(response).await?;
     let manifest_digest = format!("sha256:{}", digest_hex(&manifest_bytes));
-    if let Some(header) = header_digest.as_deref()
-        && header != manifest_digest
-    {
+    if header_digest != manifest_digest {
         return Err(HostError::new(
             "invalid_package",
             "OCI manifest digest does not match the manifest body",
@@ -953,7 +958,7 @@ async fn fetch_oci(reference: &str) -> Result<(Vec<u8>, String), HostError> {
             "OCI blob digest does not match the layer digest",
         ));
     }
-    Ok((bytes, blob_digest))
+    Ok((bytes, manifest_digest))
 }
 
 fn parse_oci(reference: &str) -> Result<(String, String, String), HostError> {

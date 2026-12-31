@@ -180,6 +180,16 @@ async fn https_server_with(
     blob_mismatch: bool,
     oversized_stream: bool,
 ) -> TlsServer {
+    https_server_opts(archive, oci, blob_mismatch, oversized_stream, false).await
+}
+
+async fn https_server_opts(
+    archive: Vec<u8>,
+    oci: bool,
+    blob_mismatch: bool,
+    oversized_stream: bool,
+    omit_digest_header: bool,
+) -> TlsServer {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
@@ -242,13 +252,14 @@ async fn https_server_with(
                     .to_string()
                     .into_bytes();
                     let digest = format!("sha256:{}", digest_hex(&manifest));
-                    (
-                        "200 OK",
+                    let headers = if omit_digest_header {
+                        "Content-Type: application/vnd.oci.image.manifest.v1+json\r\n".to_string()
+                    } else {
                         format!(
                             "Docker-Content-Digest: {digest}\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\n"
-                        ),
-                        manifest,
-                    )
+                        )
+                    };
+                    ("200 OK", headers, manifest)
                 } else if oci && path.contains("/blobs/") {
                     let body = if blob_mismatch {
                         b"not-the-declared-blob".to_vec()
@@ -376,8 +387,52 @@ async fn oci_install_signed() {
         .expect("production OCI install");
     assert_eq!(installed_version(&db).await, "1.0.0");
     let digest = oci_digest(&db).await;
+    assert!(digest.starts_with("sha256:"), "{digest}");
+}
+
+#[tokio::test]
+async fn oci_records_manifest_digest() {
+    let db = TestDb::new().await;
+    configure(&db, "production", false);
     let archive = signed_ecompkg();
-    assert_eq!(digest, format!("sha256:{}", digest_hex(&archive)));
+    let blob_digest = format!("sha256:{}", digest_hex(&archive));
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "artifactType": "application/vnd.ecom.plugin.v1",
+        "layers": [{
+            "mediaType": "application/vnd.ecom.plugin.package.v1+tar+zstd",
+            "digest": blob_digest,
+            "size": archive.len(),
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let manifest_digest = format!("sha256:{}", digest_hex(&manifest));
+    let server = https_server(archive, true).await;
+    permit_loopback_package_fetch(server.cert_pem.as_bytes());
+    let source = format!("oci://127.0.0.1:{}/acme/fixture:1.0.0", server.port);
+    ecom_app::plugin_install(&source)
+        .await
+        .expect("production OCI install");
+    let recorded = oci_digest(&db).await;
+    assert_eq!(recorded, manifest_digest);
+    assert_ne!(recorded, blob_digest);
+}
+
+#[tokio::test]
+async fn oci_manifest_digest_header_required() {
+    let db = TestDb::new().await;
+    configure(&db, "production", false);
+    let server = https_server_opts(signed_ecompkg(), true, false, false, true).await;
+    permit_loopback_package_fetch(server.cert_pem.as_bytes());
+    let source = format!("oci://127.0.0.1:{}/acme/fixture:1.0.0", server.port);
+    let err = ecom_app::plugin_install(&source)
+        .await
+        .expect_err("missing Docker-Content-Digest");
+    assert!(
+        err.to_string().contains("Docker-Content-Digest"),
+        "OCI manifest without Docker-Content-Digest must be refused: {err}"
+    );
 }
 
 #[tokio::test]
