@@ -77,7 +77,7 @@ jobs:
         with:
           name: nextest-archive
       - name: Unit tests
-        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace --lib --profile ci
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --profile ci -E 'kind(lib)'
 
   postgres:
     needs: build
@@ -133,7 +133,7 @@ jobs:
         with:
           name: nextest-archive
       - name: PostgreSQL integration tests
-        run: ECOM_TEST_DB=postgres cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace --profile ci -E 'not binary(isolation)'
+        run: ECOM_TEST_DB=postgres cargo-nextest nextest run --archive-file nextest-archive.tar.zst --profile ci -E 'not binary(isolation)'
 
   sqlite:
     needs: build
@@ -151,7 +151,7 @@ jobs:
         with:
           name: nextest-archive
       - name: SQLite integration tests
-        run: ECOM_TEST_DB=sqlite cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace --profile ci -E 'not binary(isolation)'
+        run: ECOM_TEST_DB=sqlite cargo-nextest nextest run --archive-file nextest-archive.tar.zst --profile ci -E 'not binary(isolation)'
 
   isolation:
     needs: build
@@ -207,4 +207,4 @@ jobs:
         with:
           name: nextest-archive
       - name: Tenant isolation tests
-        run: ECOM_TEST_DB=postgres cargo-nextest nextest run --archive-file nextest-archive.tar.zst -p ecom-db --test isolation --profile ci
+        run: ECOM_TEST_DB=postgres cargo-nextest nextest run --archive-file nextest-archive.tar.zst --profile ci -E 'binary(isolation)'
