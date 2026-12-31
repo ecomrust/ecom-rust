@@ -17,12 +17,14 @@ use std::sync::Arc;
 pub use error::HostError;
 pub use manifest::{HOST_API_VERSION, host_api_matches, parse_manifest};
 pub use outbound::{HostConfig, SmtpRelay, override_target};
+#[cfg(feature = "test-fetch")]
+pub use package::permit_loopback_package_fetch;
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
     BUNDLED_TAX_WASM, BundledPlugin, FetchedSource, Package, TrustedKey, archive_is_signed,
     bundled_package, bundled_source, digest_hex, fetch_source, load_trusted_keys,
-    open_unsigned_archive, permit_loopback_package_fetch, read_archive_file, read_package_dir,
-    resolve_source, store_archive, verify_signed_archive,
+    open_unsigned_archive, read_archive_file, read_package_dir, resolve_source, store_archive,
+    verify_signed_archive,
 };
 pub use runtime::Runtime;
 

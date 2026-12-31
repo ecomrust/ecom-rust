@@ -899,3 +899,47 @@ async fn bundled_install_still_works() {
         .await
         .expect("bundled install");
 }
+
+#[tokio::test]
+async fn cache_path_traversal_id_refused() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    let bytes = signed_archive("^1.0", &key, |_| {});
+    let mut package = verify_signed_archive(db.db(), &bytes, "file", "fixture.ecompkg".into())
+        .await
+        .expect("signed package");
+    package.manifest.id = "acme.x/../../../plugin-install-probe-escape/pwn".into();
+    let cache = std::env::temp_dir().join(format!("ecom-cache-{}", Uuid::now_v7()));
+    let escape = std::env::temp_dir().join("plugin-install-probe-escape");
+    let _ = fs::remove_dir_all(&escape);
+    let err = ecom_plugin_host::store_archive(&package, Some(&cache)).expect_err("traversal id");
+    assert_eq!(err.code, "invalid_manifest");
+    assert!(!escape.exists(), "traversal id wrote outside the cache");
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn named_component_size_limit_refused() {
+    let key = fixture_signing_key();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "manifest.toml".into(),
+        b"id = \"acme.fixture\"\nversion = \"1.0.0\"\nhost_api = \"^1.0\"\nname = \"Fixture\"\ncomponent = \"payload.wasm\"\n"
+            .to_vec(),
+    );
+    files.insert("payload.wasm".into(), vec![0u8; 32 * 1024 * 1024 + 1]);
+    let checksums = checksum_text(&files);
+    let signature = sign_envelope(&key, "acme", "acme-2026-01", &checksums);
+    let mut entries: Vec<(String, u8, Vec<u8>)> = files
+        .into_iter()
+        .map(|(name, data)| (name, b'0', data))
+        .collect();
+    entries.push(("CHECKSUMS".into(), b'0', checksums.into_bytes()));
+    entries.push(("SIGNATURE".into(), b'0', signature));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let bytes = pack_ustar(&entries);
+    let err = ecom_plugin_host::archive_is_signed(&bytes).expect_err("named component limit");
+    assert_eq!(err.code, "invalid_package");
+    assert!(err.message.contains("component exceeds"));
+}

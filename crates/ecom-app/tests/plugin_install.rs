@@ -171,6 +171,15 @@ struct TlsServer {
 }
 
 async fn https_server(archive: Vec<u8>, oci: bool) -> TlsServer {
+    https_server_with(archive, oci, false, false).await
+}
+
+async fn https_server_with(
+    archive: Vec<u8>,
+    oci: bool,
+    blob_mismatch: bool,
+    oversized_stream: bool,
+) -> TlsServer {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
@@ -207,6 +216,19 @@ async fn https_server(archive: Vec<u8>, oci: bool) -> TlsServer {
                 let n = tls.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
+                if oversized_stream {
+                    let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = tls.write_all(header.as_bytes()).await;
+                    let chunk = vec![b'x'; 1024 * 1024];
+                    for _ in 0..65 {
+                        let frame = format!("{:x}\r\n", chunk.len());
+                        let _ = tls.write_all(frame.as_bytes()).await;
+                        let _ = tls.write_all(&chunk).await;
+                        let _ = tls.write_all(b"\r\n").await;
+                    }
+                    let _ = tls.write_all(b"0\r\n\r\n").await;
+                    return;
+                }
                 let (status, headers, body) = if oci && path.contains("/manifests/") {
                     let manifest = serde_json::json!({
                         "schemaVersion": 2,
@@ -228,10 +250,15 @@ async fn https_server(archive: Vec<u8>, oci: bool) -> TlsServer {
                         manifest,
                     )
                 } else if oci && path.contains("/blobs/") {
+                    let body = if blob_mismatch {
+                        b"not-the-declared-blob".to_vec()
+                    } else {
+                        archive
+                    };
                     (
                         "200 OK",
                         "Content-Type: application/octet-stream\r\n".into(),
-                        archive,
+                        body,
                     )
                 } else {
                     (
@@ -349,7 +376,55 @@ async fn oci_install_signed() {
         .expect("production OCI install");
     assert_eq!(installed_version(&db).await, "1.0.0");
     let digest = oci_digest(&db).await;
-    assert!(digest.starts_with("sha256:"), "{digest}");
+    let archive = signed_ecompkg();
+    assert_eq!(digest, format!("sha256:{}", digest_hex(&archive)));
+}
+
+#[tokio::test]
+async fn production_loopback_fetch_refused() {
+    let db = TestDb::new().await;
+    configure(&db, "production", false);
+    let server = https_server(signed_ecompkg(), false).await;
+    let url = format!("https://127.0.0.1:{}/pkg.ecompkg", server.port);
+    let err = ecom_app::plugin_install(&url)
+        .await
+        .expect_err("production loopback");
+    assert!(
+        err.to_string().contains("private"),
+        "production loopback fetch must stay refused: {err}"
+    );
+}
+
+#[tokio::test]
+async fn oci_blob_digest_mismatch_refused() {
+    let db = TestDb::new().await;
+    configure(&db, "production", false);
+    let server = https_server_with(signed_ecompkg(), true, true, false).await;
+    permit_loopback_package_fetch(server.cert_pem.as_bytes());
+    let source = format!("oci://127.0.0.1:{}/acme/fixture:1.0.0", server.port);
+    let err = ecom_app::plugin_install(&source)
+        .await
+        .expect_err("blob digest mismatch");
+    assert!(
+        err.to_string().contains("blob digest"),
+        "OCI blob digest mismatch must be refused: {err}"
+    );
+}
+
+#[tokio::test]
+async fn url_stream_exceeds_compressed_limit_refused() {
+    let db = TestDb::new().await;
+    configure(&db, "production", false);
+    let server = https_server_with(Vec::new(), false, false, true).await;
+    permit_loopback_package_fetch(server.cert_pem.as_bytes());
+    let url = format!("https://127.0.0.1:{}/pkg.ecompkg", server.port);
+    let err = ecom_app::plugin_install(&url)
+        .await
+        .expect_err("streamed oversized body");
+    assert!(
+        err.to_string().contains("compressed size limit"),
+        "streamed URL body must honor the compressed limit: {err}"
+    );
 }
 
 #[tokio::test]

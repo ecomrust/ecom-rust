@@ -206,16 +206,22 @@ struct SignatureEnvelope {
 }
 
 struct FetchPermit {
+    #[cfg(feature = "test-fetch")]
     loopback: bool,
+    #[cfg(feature = "test-fetch")]
     roots: Vec<Vec<u8>>,
 }
 
 static FETCH_PERMIT: Mutex<FetchPermit> = Mutex::new(FetchPermit {
+    #[cfg(feature = "test-fetch")]
     loopback: false,
+    #[cfg(feature = "test-fetch")]
     roots: Vec::new(),
 });
 
-/// Lets a test process fetch a package from a loopback HTTPS server.
+/// Test-only: lets a test process fetch a package from a loopback HTTPS server.
+/// Production builds omit this function.
+#[cfg(feature = "test-fetch")]
 pub fn permit_loopback_package_fetch(root_pem: &[u8]) {
     let mut permit = FETCH_PERMIT.lock().expect("package fetch permit");
     permit.loopback = true;
@@ -385,14 +391,35 @@ pub fn store_archive(package: &Package, cache_dir: Option<&Path>) -> Result<(), 
     else {
         return Ok(());
     };
-    let path = dir
+    require_plugin_id(&package.manifest.id)?;
+    if package.manifest.version.contains(['/', '\\'])
+        || package.manifest.version.split('.').any(|part| part == "..")
+        || !digest.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(HostError::new(
+            "invalid_package",
+            "cache path contains an unsafe segment",
+        ));
+    }
+    fs::create_dir_all(dir).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let root = dir
+        .canonicalize()
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let parent = root
         .join("plugins")
         .join(&package.manifest.id)
-        .join(&package.manifest.version)
-        .join(format!("{digest}.ecompkg"));
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        .join(&package.manifest.version);
+    fs::create_dir_all(&parent).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let parent = parent
+        .canonicalize()
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    if !parent.starts_with(&root) {
+        return Err(HostError::new(
+            "invalid_package",
+            "cache path leaves plugins.cache_dir",
+        ));
     }
+    let path = parent.join(format!("{digest}.ecompkg"));
     fs::write(path, archive).map_err(|e| HostError::new("invalid_package", e.to_string()))
 }
 
@@ -507,13 +534,6 @@ fn open_archive(bytes: &[u8]) -> Result<OpenedArchive, HostError> {
             ));
         }
         last_path = Some(path.clone());
-        let size = entry.size();
-        if path == "component.wasm" && size > MAX_COMPONENT {
-            return Err(HostError::new(
-                "invalid_package",
-                "component exceeds the size limit",
-            ));
-        }
         let mut data = Vec::new();
         entry
             .read_to_end(&mut data)
@@ -531,11 +551,70 @@ fn open_archive(bytes: &[u8]) -> Result<OpenedArchive, HostError> {
         None => None,
     };
     verify_checksums(&files, &checksums)?;
-    Ok(OpenedArchive {
+    let opened = OpenedArchive {
         digest: digest_hex(&checksums),
         files,
         signature,
-    })
+    };
+    check_named_component(&opened)?;
+    Ok(opened)
+}
+
+fn check_named_component(opened: &OpenedArchive) -> Result<(), HostError> {
+    let Some(manifest_toml) = opened.files.get("manifest.toml") else {
+        return Ok(());
+    };
+    let Ok(text) = std::str::from_utf8(manifest_toml) else {
+        return Ok(());
+    };
+    let Ok(manifest) = parse_manifest(text) else {
+        return Ok(());
+    };
+    require_plugin_id(&manifest.id)?;
+    let component_name = manifest
+        .component
+        .clone()
+        .unwrap_or_else(|| "component.wasm".into());
+    if let Some(component) = opened.files.get(&component_name)
+        && component.len() as u64 > MAX_COMPONENT
+    {
+        return Err(HostError::new(
+            "invalid_package",
+            "component exceeds the size limit",
+        ));
+    }
+    Ok(())
+}
+
+fn require_plugin_id(id: &str) -> Result<(), HostError> {
+    let Some((publisher, name)) = id.split_once('.') else {
+        return Err(HostError::new(
+            "invalid_manifest",
+            "plugin id must be publisher.name",
+        ));
+    };
+    if name.contains('.') || !id_segment(publisher) || !id_segment(name) {
+        return Err(HostError::new(
+            "invalid_manifest",
+            "plugin id must match the design pattern",
+        ));
+    }
+    Ok(())
+}
+
+fn id_segment(part: &str) -> bool {
+    let mut chars = part.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let rest: Vec<char> = chars.collect();
+    (1..=30).contains(&rest.len())
+        && rest
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
 }
 
 fn check_archive_path(path: &str) -> Result<(), HostError> {
@@ -805,7 +884,15 @@ async fn fetch_oci(reference: &str) -> Result<(Vec<u8>, String), HostError> {
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let manifest_bytes = read_limited(response).await?;
-    let digest = header_digest.unwrap_or_else(|| format!("sha256:{}", digest_hex(&manifest_bytes)));
+    let manifest_digest = format!("sha256:{}", digest_hex(&manifest_bytes));
+    if let Some(header) = header_digest.as_deref()
+        && header != manifest_digest
+    {
+        return Err(HostError::new(
+            "invalid_package",
+            "OCI manifest digest does not match the manifest body",
+        ));
+    }
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
     let artifact = manifest
@@ -858,7 +945,15 @@ async fn fetch_oci(reference: &str) -> Result<(Vec<u8>, String), HostError> {
             format!("OCI blob returned {}", response.status()),
         ));
     }
-    Ok((read_limited(response).await?, digest))
+    let bytes = read_limited(response).await?;
+    let blob_digest = format!("sha256:{}", digest_hex(&bytes));
+    if blob_digest != blob {
+        return Err(HostError::new(
+            "invalid_package",
+            "OCI blob digest does not match the layer digest",
+        ));
+    }
+    Ok((bytes, blob_digest))
 }
 
 fn parse_oci(reference: &str) -> Result<(String, String, String), HostError> {
@@ -896,17 +991,23 @@ async fn fetch_client(url: &Url) -> Result<(reqwest::Client, Url), HostError> {
         ));
     }
     let permit = FETCH_PERMIT.lock().expect("package fetch permit");
+    #[cfg(feature = "test-fetch")]
     let loopback_ok = permit.loopback && addrs.iter().all(|addr| addr.ip().is_loopback());
+    #[cfg(not(feature = "test-fetch"))]
+    let loopback_ok = false;
     if !loopback_ok && addrs.iter().any(|addr| !is_public(addr.ip())) {
         return Err(HostError::new(
             "invalid_package",
             "package host resolved to a private address",
         ));
     }
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addrs);
+    #[cfg(feature = "test-fetch")]
+    let mut builder = builder;
+    #[cfg(feature = "test-fetch")]
     for pem in &permit.roots {
         let cert = reqwest::Certificate::from_pem(pem)
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
@@ -919,7 +1020,7 @@ async fn fetch_client(url: &Url) -> Result<(reqwest::Client, Url), HostError> {
     Ok((client, url.clone()))
 }
 
-async fn read_limited(response: reqwest::Response) -> Result<Vec<u8>, HostError> {
+async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>, HostError> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_COMPRESSED)
@@ -929,15 +1030,20 @@ async fn read_limited(response: reqwest::Response) -> Result<Vec<u8>, HostError>
             "archive exceeds the compressed size limit",
         ));
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-    if bytes.len() as u64 > MAX_COMPRESSED {
-        return Err(HostError::new(
-            "invalid_package",
-            "archive exceeds the compressed size limit",
-        ));
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+    {
+        let next = bytes.len() as u64 + chunk.len() as u64;
+        if next > MAX_COMPRESSED {
+            return Err(HostError::new(
+                "invalid_package",
+                "archive exceeds the compressed size limit",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

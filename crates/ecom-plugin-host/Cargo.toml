@@ -9,6 +9,9 @@ publish.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+test-fetch = []
+
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }

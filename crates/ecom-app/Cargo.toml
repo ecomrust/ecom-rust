@@ -42,6 +42,7 @@ tower = { workspace = true }
 uuid = { workspace = true }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-types = { path = "../ecom-types" }
+ecom-plugin-host = { path = "../ecom-plugin-host", features = ["test-fetch"] }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
