@@ -1638,6 +1638,11 @@ impl HostInner {
         let activated = if has_requested(tx.conn(), backend, &version_id).await? {
             false
         } else {
+            if let Err(err) = check_version_package(self, tx.conn(), backend, plugin, version).await
+            {
+                tx.rollback().await?;
+                return Err(err);
+            }
             activate_version(
                 self,
                 tx.conn(),
@@ -1683,6 +1688,10 @@ impl HostInner {
         };
         let tx = self.pool.begin_global().await?;
         let (plugin_id, version_id) = pending_ids(tx.conn(), backend, plugin, version).await?;
+        if let Err(err) = check_version_package(self, tx.conn(), backend, plugin, version).await {
+            tx.rollback().await?;
+            return Err(err);
+        }
         grant_requested(tx.conn(), backend, &version_id, decided_by).await?;
         activate_version(
             self,
@@ -1842,6 +1851,76 @@ async fn pending_ids(
     }
 }
 
+async fn check_version_package(
+    host: &HostInner,
+    conn: &impl ConnectionTrait,
+    backend: DatabaseBackend,
+    plugin: &str,
+    version: &str,
+) -> Result<(), HostError> {
+    let row = load_version_row(conn, backend, plugin, version).await?;
+    if row.bundled || row.source_kind == "bundled" {
+        return Ok(());
+    }
+    load_stored_package(host, &row)?;
+    Ok(())
+}
+
+async fn load_version_row(
+    conn: &impl ConnectionTrait,
+    backend: DatabaseBackend,
+    plugin: &str,
+    version: &str,
+) -> Result<InstalledRow, HostError> {
+    let sql = if backend == DatabaseBackend::Postgres {
+        "SELECT v.version AS version, v.digest AS digest, v.source_kind AS source_kind, v.source_ref AS source_ref, i.bundled AS bundled \
+         FROM plugin_installations i \
+         JOIN plugin_versions v ON v.plugin_id = i.id \
+         WHERE i.key = $1 AND v.version = $2"
+    } else {
+        "SELECT v.version AS version, v.digest AS digest, v.source_kind AS source_kind, v.source_ref AS source_ref, i.bundled AS bundled \
+         FROM plugin_installations i \
+         JOIN plugin_versions v ON v.plugin_id = i.id \
+         WHERE i.key = ? AND v.version = ?"
+    };
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [plugin.into(), version.into()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+        .ok_or_else(|| HostError::new("invalid_package", "plugin version was not found"))?;
+    let bundled = match backend {
+        DatabaseBackend::Postgres => row
+            .try_get::<bool>("", "bundled")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        _ => {
+            row.try_get::<i32>("", "bundled")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+                != 0
+        }
+    };
+    let installed = InstalledRow {
+        key: plugin.to_string(),
+        version: row
+            .try_get("", "version")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        digest: row
+            .try_get("", "digest")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        source_kind: row
+            .try_get("", "source_kind")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        source_ref: row
+            .try_get("", "source_ref")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        bundled,
+    };
+    Ok(installed)
+}
+
 fn stored_package_dir(host: &HostInner, id: &str, version: &str) -> PathBuf {
     host.cache_root().join("plugins").join(id).join(version)
 }
@@ -1978,13 +2057,13 @@ async fn rollback_plugin(host: &HostInner, plugin: &str) -> Result<(), HostError
     };
     let tx = host.pool.begin_global().await?;
     let sql = if backend == DatabaseBackend::Postgres {
-        "SELECT i.id::text AS plugin_id, a.id::text AS active_id, s.id::text AS standby_id \
+        "SELECT i.id::text AS plugin_id, a.id::text AS active_id, s.id::text AS standby_id, s.version AS standby_version \
          FROM plugin_installations i \
          JOIN plugin_versions a ON a.id = i.active_version_id \
          JOIN plugin_versions s ON s.plugin_id = i.id AND s.status = 'standby' \
          WHERE i.key = $1 AND i.status = 'installed'"
     } else {
-        "SELECT i.id AS plugin_id, a.id AS active_id, s.id AS standby_id \
+        "SELECT i.id AS plugin_id, a.id AS active_id, s.id AS standby_id, s.version AS standby_version \
          FROM plugin_installations i \
          JOIN plugin_versions a ON a.id = i.active_version_id \
          JOIN plugin_versions s ON s.plugin_id = i.id AND s.status = 'standby' \
@@ -2000,42 +2079,57 @@ async fn rollback_plugin(host: &HostInner, plugin: &str) -> Result<(), HostError
         .await
         .map_err(|e| HostError::new("invalid_package", e.to_string()))?
         .ok_or_else(|| HostError::new("no_previous_version", "no standby version to restore"))?;
-    let (_plugin_id, active_id, standby_id) = if backend == DatabaseBackend::Postgres {
-        let _plugin_id: String = row
-            .try_get("", "plugin_id")
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        let active_id: String = row
-            .try_get("", "active_id")
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        let standby_id: String = row
-            .try_get("", "standby_id")
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        (
-            _plugin_id,
-            Uuid::parse_str(&active_id)
-                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
-            Uuid::parse_str(&standby_id)
-                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
-        )
-    } else {
-        let plugin_id: Vec<u8> = row
-            .try_get("", "plugin_id")
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        let active_id: Vec<u8> = row
-            .try_get("", "active_id")
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        let standby_id: Vec<u8> = row
-            .try_get("", "standby_id")
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        let _ = plugin_id;
-        (
-            String::new(),
-            Uuid::from_slice(&active_id)
-                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
-            Uuid::from_slice(&standby_id)
-                .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
-        )
-    };
+    let (_plugin_id, active_id, standby_id, standby_version) =
+        if backend == DatabaseBackend::Postgres {
+            let _plugin_id: String = row
+                .try_get("", "plugin_id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let active_id: String = row
+                .try_get("", "active_id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let standby_id: String = row
+                .try_get("", "standby_id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let standby_version: String = row
+                .try_get("", "standby_version")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            (
+                _plugin_id,
+                Uuid::parse_str(&active_id)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+                Uuid::parse_str(&standby_id)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+                standby_version,
+            )
+        } else {
+            let plugin_id: Vec<u8> = row
+                .try_get("", "plugin_id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let active_id: Vec<u8> = row
+                .try_get("", "active_id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let standby_id: Vec<u8> = row
+                .try_get("", "standby_id")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let standby_version: String = row
+                .try_get("", "standby_version")
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let _ = plugin_id;
+            (
+                String::new(),
+                Uuid::from_slice(&active_id)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+                Uuid::from_slice(&standby_id)
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+                standby_version,
+            )
+        };
+    if let Err(err) =
+        check_version_package(host, tx.conn(), backend, plugin, &standby_version).await
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
     if backend == DatabaseBackend::Postgres {
         tx.conn()
             .execute_raw(Statement::from_sql_and_values(

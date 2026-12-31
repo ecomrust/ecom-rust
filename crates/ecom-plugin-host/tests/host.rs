@@ -2180,6 +2180,8 @@ async fn rollback_refuses_replaced_standby_component() {
         charge_ref(&fresh, &tenant, "probe.uroll", "pay_keep").await,
         "fixture-charge-pay_keep"
     );
+    assert_eq!(version_status(&db, "probe.uroll", "2.0.0").await, "active");
+    assert_eq!(version_status(&db, "probe.uroll", "1.0.0").await, "standby");
     let _ = fs::remove_dir_all(&cache);
 }
 
@@ -2220,6 +2222,8 @@ async fn signed_rollback_refuses_replaced_standby_component() {
         charge_ref(&fresh, &tenant, "acme.roll", "pay_keep").await,
         "fixture-charge-pay_keep"
     );
+    assert_eq!(version_status(&db, "acme.roll", "2.0.0").await, "active");
+    assert_eq!(version_status(&db, "acme.roll", "1.0.0").await, "standby");
     let _ = fs::remove_dir_all(&cache);
 }
 
@@ -2268,6 +2272,69 @@ async fn approve_refuses_replaced_pending_component() {
     assert_eq!(
         charge_ref(&fresh, &tenant, "probe.pend", "pay_keep").await,
         "fixture-charge-pay_keep"
+    );
+    assert_eq!(version_status(&db, "probe.pend", "1.0.0").await, "active");
+    assert_eq!(
+        version_status(&db, "probe.pend", "2.0.0").await,
+        "pending_approval"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn last_capability_decision_refuses_replaced_pending_component() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-decide-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.decide", "1.0.0", payments_v2()))
+        .await
+        .expect("install active");
+    let mut pending_package = capability_package(
+        "probe.decide",
+        "2.0.0",
+        "digest-decide-2",
+        "http = [\"api.stripe.com\"]",
+    );
+    pending_package.component = payments_v1();
+    host.install_package(pending_package)
+        .await
+        .expect("install pending");
+    let pending = cache
+        .join("plugins")
+        .join("probe.decide")
+        .join("2.0.0")
+        .join("component.wasm");
+    fs::write(
+        &pending,
+        include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm")),
+    )
+    .expect("replace pending");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh.reload_installed().await.expect("reload active");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.decide", "pay_decide").await,
+        "fixture-charge-pay_decide"
+    );
+    let err = fresh
+        .deny_capability("probe.decide", "2.0.0", "http", "api.stripe.com")
+        .await
+        .expect_err("replaced pending component");
+    assert_eq!(err.code, "invalid_package");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.decide", "pay_keep").await,
+        "fixture-charge-pay_keep"
+    );
+    assert_eq!(version_status(&db, "probe.decide", "1.0.0").await, "active");
+    assert_eq!(
+        version_status(&db, "probe.decide", "2.0.0").await,
+        "pending_approval"
+    );
+    assert_eq!(
+        capability_rows(&db, "probe.decide", "2.0.0").await,
+        [("http".into(), "api.stripe.com".into(), "requested".into())]
     );
     let _ = fs::remove_dir_all(&cache);
 }
