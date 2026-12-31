@@ -345,6 +345,62 @@ mod probe {
                 }]],
                 1,
             )),
+            "storage-alias" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Count,
+                    column: None,
+                    alias: arg.into(),
+                }],
+                limit: 10,
+            })),
+            "storage-add" => show(storage::update(&storage::UpdateQuery {
+                table: "reviews".into(),
+                filter: vec![vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::Eq,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                set: vec![],
+                add: vec![storage::Increment {
+                    column: "rating".into(),
+                    by: storage::Value::Integer(2),
+                }],
+                limit: 1,
+            })),
+            "storage-insert-rating" => show(storage::insert(
+                "reviews",
+                &[vec![
+                    ("body".into(), storage::Value::Text(arg.into())),
+                    ("rating".into(), storage::Value::Integer(1)),
+                ]],
+            )),
+            "storage-select-rating" => show(storage::select(&storage::SelectQuery {
+                table: "reviews".into(),
+                columns: vec!["rating".into()],
+                filter: vec![],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
+            "storage-page" => {
+                let (limit, cursor) = arg.split_once(' ').unwrap_or((arg, ""));
+                show(storage::select(&storage::SelectQuery {
+                    table: "reviews".into(),
+                    columns: vec!["body".into()],
+                    filter: vec![],
+                    order: vec![],
+                    limit: limit.parse().unwrap_or(1),
+                    cursor: if cursor.is_empty() {
+                        None
+                    } else {
+                        Some(cursor.into())
+                    },
+                }))
+            }
             "storage-prefix" => show(storage::select(&storage::SelectQuery {
                 table: "reviews".into(),
                 columns: vec!["body".into()],

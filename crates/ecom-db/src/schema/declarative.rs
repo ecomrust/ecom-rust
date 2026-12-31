@@ -2,6 +2,7 @@
 
 use crate::dialect::Dialect;
 use crate::rls::{enable_force_rls_sql, tenant_predicate};
+use sha2::{Digest, Sha256};
 
 const RESERVED: &[&str] = &["id", "store_id", "created_at", "updated_at", "deleted_at"];
 
@@ -107,13 +108,44 @@ pub fn physical_table(prefix: &str, logical: &str) -> Result<String, String> {
         return Err(format!("plugin table name {logical} is invalid"));
     }
     if prefix.is_empty()
+        || prefix.len() > 20
         || !prefix
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Err("plugin table prefix is invalid".into());
     }
-    Ok(format!("plg_{prefix}__{logical}"))
+    let name = format!("plg_{prefix}__{logical}");
+    if name.len() > 63 {
+        return Err("plugin table name exceeds 63 characters".into());
+    }
+    Ok(name)
+}
+
+/// Plugin id with `.` replaced by `_`, shortened with a hash when longer than 20 characters.
+pub fn table_prefix(plugin_id: &str) -> String {
+    let raw: String = plugin_id
+        .chars()
+        .map(|c| if c == '.' { '_' } else { c })
+        .collect();
+    if raw.len() <= 20 {
+        return raw;
+    }
+    let hash = short_hash(&raw);
+    format!("{}_{}", &raw[..11], hash)
+}
+
+fn short_hash(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+fn fit_ident(name: String) -> String {
+    if name.len() <= 63 {
+        return name;
+    }
+    let hash = short_hash(&name);
+    format!("{}_{}", &name[..63 - 1 - hash.len()], hash)
 }
 
 pub fn render(
@@ -149,13 +181,13 @@ fn render_one(dialect: Dialect, prefix: &str, operation: &Operation) -> Result<V
             unique,
         } => {
             let physical = physical_table(prefix, table)?;
-            Ok(vec![index_sql(&physical, columns, *unique)?])
+            Ok(vec![index_sql(&physical, columns, *unique, false)?])
         }
         Operation::DropIndex { table, columns } => {
             let physical = physical_table(prefix, table)?;
             Ok(vec![format!(
                 "DROP INDEX IF EXISTS {}",
-                index_name(&physical, columns)
+                fit_ident(index_name(&physical, columns))
             )])
         }
         Operation::WidenColumn {
@@ -191,7 +223,7 @@ fn render_one(dialect: Dialect, prefix: &str, operation: &Operation) -> Result<V
                     "ALTER TABLE {physical} ALTER COLUMN {column} SET NOT NULL"
                 )])
             } else {
-                Ok(Vec::new())
+                Err("set_not_null is not available on sqlite".into())
             }
         }
     }
@@ -232,10 +264,11 @@ fn create_table(
     cols.push("PRIMARY KEY (store_id, id)".into());
     let mut sql = vec![format!("CREATE TABLE {physical} ({})", cols.join(", "))];
     sql.push(format!(
-        "CREATE UNIQUE INDEX {physical}_store_id_id ON {physical} (store_id, id)"
+        "CREATE UNIQUE INDEX {} ON {physical} (store_id, id)",
+        fit_ident(format!("{physical}_store_id_id"))
     ));
     for index in indexes {
-        sql.push(index_sql(&physical, &index.columns, index.unique)?);
+        sql.push(index_sql(&physical, &index.columns, index.unique, false)?);
     }
     if dialect == Dialect::Postgres {
         for column in &checks {
@@ -289,8 +322,9 @@ fn check_sql(physical: &str, column: &ColumnDef) -> Result<Vec<String>, String> 
     let mut sql = Vec::new();
     if let Some(max) = column.max_length {
         sql.push(format!(
-            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{}_len CHECK (length({}) <= {max})",
-            column.name, column.name
+            "ALTER TABLE {physical} ADD CONSTRAINT {} CHECK (length({}) <= {max})",
+            fit_ident(format!("{physical}_{}_len", column.name)),
+            column.name
         ));
     }
     if !column.values.is_empty() {
@@ -301,8 +335,9 @@ fn check_sql(physical: &str, column: &ColumnDef) -> Result<Vec<String>, String> 
             .collect::<Vec<_>>()
             .join(", ");
         sql.push(format!(
-            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{}_enum CHECK ({} IN ({list}))",
-            column.name, column.name
+            "ALTER TABLE {physical} ADD CONSTRAINT {} CHECK ({} IN ({list}))",
+            fit_ident(format!("{physical}_{}_enum", column.name)),
+            column.name
         ));
     }
     Ok(sql)
@@ -328,17 +363,20 @@ fn widen_column(
     if let Some(max) = max_length {
         if dialect == Dialect::Postgres {
             sql.push(format!(
-                "ALTER TABLE {physical} DROP CONSTRAINT IF EXISTS {physical}_{column}_len"
+                "ALTER TABLE {physical} DROP CONSTRAINT IF EXISTS {}",
+                fit_ident(format!("{physical}_{column}_len"))
             ));
         }
         sql.push(format!(
-            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{column}_len CHECK (length({column}) <= {max})"
+            "ALTER TABLE {physical} ADD CONSTRAINT {} CHECK (length({column}) <= {max})",
+            fit_ident(format!("{physical}_{column}_len"))
         ));
     }
     if !values.is_empty() {
         if dialect == Dialect::Postgres {
             sql.push(format!(
-                "ALTER TABLE {physical} DROP CONSTRAINT IF EXISTS {physical}_{column}_enum"
+                "ALTER TABLE {physical} DROP CONSTRAINT IF EXISTS {}",
+                fit_ident(format!("{physical}_{column}_enum"))
             ));
         }
         let list = values
@@ -347,7 +385,8 @@ fn widen_column(
             .collect::<Vec<_>>()
             .join(", ");
         sql.push(format!(
-            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{column}_enum CHECK ({column} IN ({list}))"
+            "ALTER TABLE {physical} ADD CONSTRAINT {} CHECK ({column} IN ({list}))",
+            fit_ident(format!("{physical}_{column}_enum"))
         ));
     }
     let _ = dialect;
@@ -380,7 +419,12 @@ fn sql_type(dialect: Dialect, ty: &str) -> Result<&'static str, String> {
     })
 }
 
-fn index_sql(physical: &str, columns: &[String], unique: bool) -> Result<String, String> {
+fn index_sql(
+    physical: &str,
+    columns: &[String],
+    unique: bool,
+    concurrently: bool,
+) -> Result<String, String> {
     if columns.is_empty() {
         return Err("plugin index needs a column".into());
     }
@@ -390,11 +434,26 @@ fn index_sql(physical: &str, columns: &[String], unique: bool) -> Result<String,
     let mut cols = vec!["store_id".to_string()];
     cols.extend(columns.iter().cloned());
     let unique = if unique { "UNIQUE " } else { "" };
+    let concurrently = if concurrently {
+        "CONCURRENTLY IF NOT EXISTS "
+    } else {
+        ""
+    };
     Ok(format!(
-        "CREATE {unique}INDEX {} ON {physical} ({})",
-        index_name(physical, columns),
+        "CREATE {unique}INDEX {concurrently}{} ON {physical} ({})",
+        fit_ident(index_name(physical, columns)),
         cols.join(", ")
     ))
+}
+
+pub fn concurrent_index_sql(
+    prefix: &str,
+    table: &str,
+    columns: &[String],
+    unique: bool,
+) -> Result<String, String> {
+    let physical = physical_table(prefix, table)?;
+    index_sql(&physical, columns, unique, true)
 }
 
 fn index_name(physical: &str, columns: &[String]) -> String {

@@ -200,6 +200,23 @@ fn string_list(value: Option<&toml::Value>) -> Result<Vec<String>, HostError> {
         .collect()
 }
 
+fn check_migration_numbers(files: &[(String, String)]) -> Result<(), HostError> {
+    for (index, (name, _)) in files.iter().enumerate() {
+        let expected = format!("{:04}_", index + 1);
+        let numbered = name.len() > 9
+            && name.as_bytes().get(4) == Some(&b'_')
+            && name.ends_with(".toml")
+            && name.as_bytes()[..4].iter().all(u8::is_ascii_digit);
+        if !numbered || !name.starts_with(&expected) {
+            return Err(HostError::new(
+                "invalid_package",
+                "plugin migrations must be numbered without gaps",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn checksum(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -240,6 +257,7 @@ pub async fn apply_migrations(
     if package.migrations.is_empty() {
         return Ok(());
     }
+    check_migration_numbers(&package.migrations)?;
     for (index, (name, source)) in package.migrations.iter().enumerate() {
         let sequence = (index as i32) + 1;
         let digest = checksum(source.as_bytes());
@@ -266,54 +284,138 @@ pub async fn apply_migrations(
                 "destructive plugin migration refused while the previous version is installed",
             ));
         }
-        let sql = declarative::render(ddl.dialect(), &installation.1, &operations)
-            .map_err(|e| HostError::new("invalid_package", e))?;
-        let tx = ddl
-            .conn()
-            .begin()
-            .await
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        for stmt in sql {
-            tx.execute_unprepared(&stmt)
+        let mut planned = BTreeMap::new();
+        for applied_source in applied_sources(&ddl, installation.0).await? {
+            for operation in parse_migration("applied", &applied_source)? {
+                apply_schema(&mut planned, &installation.1, operation)?;
+            }
+        }
+        for operation in &operations {
+            apply_schema(&mut planned, &installation.1, operation.clone())?;
+        }
+        if planned.len() > 20 {
+            return Err(HostError::new(
+                "invalid_package",
+                "plugin schema exceeds the table limit",
+            ));
+        }
+        let concurrent = ddl.dialect() == ecom_db::Dialect::Postgres;
+        let mut sql = Vec::new();
+        let mut concurrent_sql = Vec::new();
+        for operation in &operations {
+            if concurrent {
+                if let Operation::AddIndex {
+                    table,
+                    columns,
+                    unique,
+                } = operation
+                {
+                    concurrent_sql.push(
+                        declarative::concurrent_index_sql(&installation.1, table, columns, *unique)
+                            .map_err(|e| HostError::new("invalid_package", e))?,
+                    );
+                    continue;
+                }
+            }
+            sql.extend(
+                declarative::render(ddl.dialect(), &installation.1, std::slice::from_ref(operation))
+                    .map_err(|e| HostError::new("invalid_package", e))?,
+            );
+        }
+        let operations_json = source;
+        if concurrent_sql.is_empty() {
+            let tx = ddl
+                .conn()
+                .begin()
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            for stmt in &sql {
+                tx.execute_unprepared(stmt)
+                    .await
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            }
+            record_migration(&tx, &ddl, backend, installation.0, version_id, sequence, name, &digest, operations_json, destructive).await?;
+            tx.commit()
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        } else {
+            let tx = ddl
+                .conn()
+                .begin()
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            for stmt in &sql {
+                tx.execute_unprepared(stmt)
+                    .await
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            for stmt in &concurrent_sql {
+                ddl.conn()
+                    .execute_unprepared(stmt)
+                    .await
+                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            }
+            let tx = ddl
+                .conn()
+                .begin()
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            record_migration(&tx, &ddl, backend, installation.0, version_id, sequence, name, &digest, operations_json, destructive).await?;
+            tx.commit()
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         }
-        let operations_json = source;
-        let insert = match ddl.dialect() {
-            ecom_db::Dialect::Postgres => {
-                "INSERT INTO plugin_migrations \
-                 (id, plugin_id, plugin_version_id, sequence, name, checksum, operations, destructive, created_at, updated_at) \
-                 VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::jsonb, $8, now(), now())"
-            }
-            ecom_db::Dialect::Sqlite => {
-                "INSERT INTO plugin_migrations \
-                 (id, plugin_id, plugin_version_id, sequence, name, checksum, operations, destructive, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
-            }
-        };
-        tx.execute_raw(Statement::from_sql_and_values(
-            backend,
-            insert,
-            [
-                uuid_val(ddl.dialect(), Uuid::now_v7()),
-                uuid_val(ddl.dialect(), installation.0),
-                uuid_val(ddl.dialect(), version_id),
-                sequence.into(),
-                name.clone().into(),
-                digest.clone().into(),
-                serde_json::to_string(operations_json)
-                    .unwrap_or_else(|_| "\"\"".into())
-                    .into(),
-                destructive_val(ddl.dialect(), destructive),
-            ],
-        ))
-        .await
-        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         applied.push((sequence, name.clone(), digest));
+        continue;
     }
+    Ok(())
+}
+
+async fn record_migration(
+    tx: &sea_orm::DatabaseTransaction,
+    ddl: &Pool,
+    backend: DatabaseBackend,
+    plugin_id: Uuid,
+    version_id: Uuid,
+    sequence: i32,
+    name: &str,
+    digest: &str,
+    operations_json: &str,
+    destructive: bool,
+) -> Result<(), HostError> {
+    let insert = match ddl.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "INSERT INTO plugin_migrations \
+             (id, plugin_id, plugin_version_id, sequence, name, checksum, operations, destructive, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::jsonb, $8, now(), now())"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "INSERT INTO plugin_migrations \
+             (id, plugin_id, plugin_version_id, sequence, name, checksum, operations, destructive, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
+        }
+    };
+    tx.execute_raw(Statement::from_sql_and_values(
+        backend,
+        insert,
+        [
+            uuid_val(ddl.dialect(), Uuid::now_v7()),
+            uuid_val(ddl.dialect(), plugin_id),
+            uuid_val(ddl.dialect(), version_id),
+            sequence.into(),
+            name.to_string().into(),
+            digest.to_string().into(),
+            serde_json::to_string(operations_json)
+                .unwrap_or_else(|_| "\"\"".into())
+                .into(),
+            destructive_val(ddl.dialect(), destructive),
+        ],
+    ))
+    .await
+    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
     Ok(())
 }
 
@@ -617,7 +719,7 @@ fn destructive_val(dialect: ecom_db::Dialect, value: bool) -> sea_orm::Value {
     }
 }
 
-fn read_uuid(
+pub(crate) fn read_uuid(
     dialect: ecom_db::Dialect,
     row: &sea_orm::QueryResult,
     col: &str,

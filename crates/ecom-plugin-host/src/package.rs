@@ -149,7 +149,25 @@ fn read_migration_dir(dir: &Path) -> Result<Vec<(String, String)>, HostError> {
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    check_migration_numbers(&files)?;
     Ok(files)
+}
+
+fn check_migration_numbers(files: &[(String, String)]) -> Result<(), HostError> {
+    for (index, (name, _)) in files.iter().enumerate() {
+        let expected = format!("{:04}_", index + 1);
+        let numbered = name.len() > 9
+            && name.as_bytes().get(4) == Some(&b'_')
+            && name.ends_with(".toml")
+            && name.as_bytes()[..4].iter().all(u8::is_ascii_digit);
+        if !numbered || !name.starts_with(&expected) {
+            return Err(HostError::new(
+                "invalid_package",
+                "plugin migrations must be numbered without gaps",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn migrations_from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(String, String)>, HostError> {
@@ -166,6 +184,7 @@ fn migrations_from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(Strin
         out.push((name.to_string(), source));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    check_migration_numbers(&out)?;
     Ok(out)
 }
 

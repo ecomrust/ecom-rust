@@ -727,15 +727,7 @@ async fn persist_install(
         .next()
         .unwrap_or("ecom")
         .to_string();
-    let table_prefix = format!(
-        "p_{}",
-        package
-            .manifest
-            .id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect::<String>()
-    );
+    let table_prefix = ecom_db::schema::declarative::table_prefix(&package.manifest.id);
     let manifest_json = serde_json::to_string(
         &toml::from_str::<toml::Value>(&package.manifest_toml)
             .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?,
@@ -2492,14 +2484,6 @@ async fn purge_plugin(host: &HostInner, plugin: &str) -> Result<(), HostError> {
     let installation = installation_id(tx.conn(), backend, plugin).await?;
     if backend == DatabaseBackend::Postgres {
         for store_id in visible_store_ids(tx.conn(), host.pool.dialect()).await? {
-            ecom_kernel::custom_fields::drop_plugin_definitions(
-                tx.conn(),
-                host.pool.dialect(),
-                store_id,
-                plugin,
-            )
-            .await
-            .map_err(|e| HostError::new("invalid_package", e))?;
             tx.conn()
                 .execute_raw(Statement::from_sql_and_values(
                     backend,
@@ -2508,6 +2492,14 @@ async fn purge_plugin(host: &HostInner, plugin: &str) -> Result<(), HostError> {
                 ))
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            ecom_kernel::custom_fields::drop_plugin_definitions(
+                tx.conn(),
+                host.pool.dialect(),
+                store_id,
+                plugin,
+            )
+            .await
+            .map_err(|e| HostError::new("invalid_package", e))?;
             for sql in [
                 "DELETE FROM store_plugin_secrets WHERE store_plugin_id IN (SELECT id FROM store_plugins WHERE plugin_id = $1::uuid)",
                 "DELETE FROM plugin_webhook_endpoints WHERE store_plugin_id IN (SELECT id FROM store_plugins WHERE plugin_id = $1::uuid)",

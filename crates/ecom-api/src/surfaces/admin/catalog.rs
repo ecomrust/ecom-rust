@@ -440,8 +440,9 @@ pub async fn products_activate(
     let product = activate_product(&mut tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products/{id}/archive", responses((status = 200, description = "Product archived")), tag = "admin")]
@@ -453,8 +454,9 @@ pub async fn products_archive(
     let ctx = tenant(&req)?;
     let mut tx = begin(&state, &ctx).await?;
     let product = archive_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     commit(tx).await?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products/{id}/draft", responses((status = 200, description = "Product drafted")), tag = "admin")]
@@ -466,8 +468,9 @@ pub async fn products_draft(
     let ctx = tenant(&req)?;
     let mut tx = begin(&state, &ctx).await?;
     let product = draft_product(&mut tx, &state.kernel.ports, id).await.map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     commit(tx).await?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(delete, path = "/api/v1/admin/products/{id}", responses((status = 204, description = "Product deleted")), tag = "admin")]

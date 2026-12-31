@@ -3132,11 +3132,97 @@ async fn plugin_disable_hides_custom_fields_and_purge_drops_them() {
         .await
         .expect("hidden");
     assert!(hidden.get("acme.purgecf").is_none(), "{hidden}");
+    let definition = definition_id(&db, stores.store_a, "acme.purgecf").await;
+    insert_choice(&db, stores.store_a, definition).await;
+    assert_eq!(choice_count(&db, stores.store_a, definition).await, 1);
     host.uninstall("acme.purgecf").await.expect("uninstall");
     host.purge("acme.purgecf").await.expect("purge");
     let prefix = table_prefix(&db, "acme.purgecf").await;
     assert!(!table_exists(&db, &format!("plg_{prefix}__reviews")).await);
+    assert_eq!(choice_count(&db, stores.store_a, definition).await, 0);
     let _ = fs::remove_dir_all(dir);
+}
+
+async fn definition_id(db: &TestDb, store_id: Uuid, plugin: &str) -> Uuid {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id::text AS id FROM custom_field_definitions WHERE store_id = $1::uuid AND plugin_id = $2"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT id FROM custom_field_definitions WHERE store_id = ? AND plugin_id = ?"
+        }
+    };
+    let store = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => store_id.to_string().into(),
+        ecom_db::Dialect::Sqlite => store_id.as_bytes().to_vec().into(),
+    };
+    let tx = db.db().begin_tenant(store_id, "test", false).await.expect("tenant");
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend, sql, [store, plugin.into()]))
+        .await
+        .unwrap()
+        .expect("definition");
+    tx.commit().await.unwrap();
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => row.try_get::<String>("", "id").unwrap().parse().unwrap(),
+        ecom_db::Dialect::Sqlite => Uuid::from_slice(&row.try_get::<Vec<u8>>("", "id").unwrap()).unwrap(),
+    }
+}
+
+async fn insert_choice(db: &TestDb, store_id: Uuid, definition: Uuid) {
+    let id = Uuid::now_v7();
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "INSERT INTO custom_field_choices (id, store_id, definition_id, value, label, position, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, 'a', 'A', 0, now(), now())"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "INSERT INTO custom_field_choices (id, store_id, definition_id, value, label, position, created_at, updated_at) \
+             VALUES (?, ?, ?, 'a', 'A', 0, datetime('now'), datetime('now'))"
+        }
+    };
+    let vals: Vec<sea_orm::Value> = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => vec![id.to_string().into(), store_id.to_string().into(), definition.to_string().into()],
+        ecom_db::Dialect::Sqlite => vec![
+            id.as_bytes().to_vec().into(),
+            store_id.as_bytes().to_vec().into(),
+            definition.as_bytes().to_vec().into(),
+        ],
+    };
+    let tx = db.db().begin_tenant(store_id, "test", false).await.expect("tenant");
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(backend, sql, vals))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn choice_count(db: &TestDb, store_id: Uuid, definition: Uuid) -> i64 {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT COUNT(*) AS n FROM custom_field_choices WHERE store_id = $1::uuid AND definition_id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT COUNT(*) AS n FROM custom_field_choices WHERE store_id = ? AND definition_id = ?"
+        }
+    };
+    let vals: Vec<sea_orm::Value> = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => vec![store_id.to_string().into(), definition.to_string().into()],
+        ecom_db::Dialect::Sqlite => vec![store_id.as_bytes().to_vec().into(), definition.as_bytes().to_vec().into()],
+    };
+    let tx = db.db().begin_tenant(store_id, "test", true).await.expect("tenant");
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend, sql, vals))
+        .await
+        .unwrap()
+        .expect("count");
+    tx.commit().await.unwrap();
+    row.try_get::<i64>("", "n").unwrap()
 }
 
 #[tokio::test]
@@ -3166,4 +3252,263 @@ async fn cached_migration_tamper_refuses_approve() {
     assert!(err.message.contains("no longer match"), "{}", err.message);
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(cache);
+}
+
+const RATING_TABLE: &str = r#"
+[[operations]]
+op = "create_table"
+table = "reviews"
+columns = [
+  { name = "body", type = "text", nullable = false },
+  { name = "rating", type = "integer", nullable = true },
+]
+"#;
+
+const NOT_NULL_CREATE: &str = r#"
+[[operations]]
+op = "create_table"
+table = "reviews"
+columns = [
+  { name = "body", type = "text", nullable = true },
+]
+"#;
+
+const NOT_NULL_SET: &str = r#"
+[[operations]]
+op = "set_not_null"
+table = "reviews"
+column = "body"
+"#;
+
+const ADD_BODY_INDEX: &str = r#"
+[[operations]]
+op = "add_index"
+table = "reviews"
+columns = ["body"]
+"#;
+
+#[tokio::test]
+async fn plugin_storage_refuses_unsafe_aggregate_alias() {
+    let (_db, host, tenant, dir) = storage_case("acme.alias", &["storage-insert hello"]).await;
+    let refused = probe(&host, &tenant, "acme.alias", "storage-alias n FROM products --").await;
+    assert!(!refused.starts_with("ok:"), "{refused}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_long_id_creates_table() {
+    let db = TestDb::new().await;
+    if db.db().dialect() != ecom_db::Dialect::Postgres {
+        return;
+    }
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(id.len(), 63);
+    let (dir, package) = data_package(id, "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package)
+        .await
+        .expect("long plugin id");
+    let prefix = table_prefix(&db, id).await;
+    assert!(prefix.len() <= 20, "{prefix}");
+    let physical = format!("plg_{prefix}__reviews");
+    assert!(physical.len() <= 63, "{physical}");
+    assert!(table_exists(&db, &physical).await, "{physical}");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let selected = probe(&host, &tenant, id, "storage-select reviews").await;
+    assert!(selected.starts_with("ok:"), "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_set_not_null_is_enforced_or_refused() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package_files(
+        "acme.notnull",
+        "1.0.0",
+        &[
+            ("0001_reviews.toml", NOT_NULL_CREATE),
+            ("0002_required.toml", NOT_NULL_SET),
+        ],
+    );
+    let installed = host.install_package_approved(package).await;
+    if db.db().dialect() == ecom_db::Dialect::Sqlite {
+        let err = installed.expect_err("sqlite refuses set_not_null");
+        assert!(err.message.contains("set_not_null"), "{}", err.message);
+        let recorded = migration_count(&db, "acme.notnull").await;
+        assert_eq!(recorded, 1);
+    } else {
+        installed.expect("postgres set_not_null");
+        let prefix = table_prefix(&db, "acme.notnull").await;
+        let physical = format!("plg_{prefix}__reviews");
+        let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+        let failed = insert_null_body(&db, stores.store_a, &physical).await;
+        assert!(failed, "postgres must reject NULL");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_add_increments_rating() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.add", "1.0.0", RATING_TABLE);
+    host.install_package_approved(package).await.expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let inserted = probe(&host, &tenant, "acme.add", "storage-insert-rating alpha").await;
+    assert!(inserted.starts_with("ok:"), "{inserted}");
+    let updated = probe(&host, &tenant, "acme.add", "storage-add alpha").await;
+    assert!(updated.contains('1'), "{updated}");
+    let selected = probe(&host, &tenant, "acme.add", "storage-select-rating").await;
+    assert!(selected.contains('3'), "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_select_pages_with_cursor() {
+    let (_db, host, tenant, dir) = storage_case(
+        "acme.page",
+        &["storage-insert alpha", "storage-insert beta"],
+    )
+    .await;
+    let first = probe(&host, &tenant, "acme.page", "storage-page 1").await;
+    let cursor = first
+        .split("next-cursor: Some(\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_string();
+    assert!(!cursor.is_empty(), "{first}");
+    let second = probe(&host, &tenant, "acme.page", &format!("storage-page 1 {cursor}")).await;
+    assert_ne!(
+        first.contains("alpha"),
+        second.contains("alpha"),
+        "{first} / {second}"
+    );
+    assert!(
+        first.contains("beta") || second.contains("beta"),
+        "{first} / {second}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_migration_gap_refused() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let dir = std::env::temp_dir().join(format!("ecom-plugin-gap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("migrations")).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        "id = \"acme.gap\"\nversion = \"1.0.0\"\nhost_api = \"^1.0\"\nname = \"Data\"\n[capabilities]\nstorage = true\n[[providers]]\ncontract = \"payment\"\nkey = \"offline\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("component.wasm"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm")),
+    )
+    .unwrap();
+    fs::write(dir.join("migrations").join("0001_reviews.toml"), REVIEW_MIGRATION).unwrap();
+    fs::write(dir.join("migrations").join("0003_rating.toml"), RATING_MIGRATION).unwrap();
+    let err = read_package_dir(&dir).expect_err("gap");
+    assert!(err.message.contains("without gaps"), "{}", err.message);
+    let _ = host;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_table_limit_refused() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let mut migration = String::new();
+    for index in 0..21 {
+        migration.push_str(&format!(
+            "[[operations]]\nop = \"create_table\"\ntable = \"t{index}\"\ncolumns = [{{ name = \"body\", type = \"text\", nullable = false }}]\n"
+        ));
+    }
+    let (dir, package) = data_package("acme.many", "1.0.0", &migration);
+    let err = host
+        .install_package_approved(package)
+        .await
+        .expect_err("table limit");
+    assert!(err.message.contains("table limit"), "{}", err.message);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_add_index_on_existing_table() {
+    let db = TestDb::new().await;
+    if db.db().dialect() != ecom_db::Dialect::Postgres {
+        return;
+    }
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.idx", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package).await.expect("v1");
+    let (dir2, mut next) = data_package_files(
+        "acme.idx",
+        "2.0.0",
+        &[
+            ("0001_reviews.toml", REVIEW_MIGRATION),
+            ("0002_index.toml", ADD_BODY_INDEX),
+        ],
+    );
+    next.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge-alt/component.wasm")).to_vec();
+    host.install_package_approved(next).await.expect("index");
+    let prefix = table_prefix(&db, "acme.idx").await;
+    let index = format!("plg_{prefix}__reviews_body_idx");
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 AS n FROM pg_indexes WHERE indexname = $1",
+            [index.clone().into()],
+        ))
+        .await
+        .unwrap();
+    assert!(row.is_some(), "{index}");
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir2);
+}
+
+async fn migration_count(db: &TestDb, plugin: &str) -> i64 {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT COUNT(*) AS n FROM plugin_migrations m JOIN plugin_installations i ON i.id = m.plugin_id WHERE i.key = $1"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT COUNT(*) AS n FROM plugin_migrations m JOIN plugin_installations i ON i.id = m.plugin_id WHERE i.key = ?"
+        }
+    };
+    db.db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+        .await
+        .unwrap()
+        .expect("count")
+        .try_get("", "n")
+        .unwrap()
+}
+
+async fn insert_null_body(db: &TestDb, store_id: Uuid, physical: &str) -> bool {
+    let id = Uuid::now_v7();
+    let sql = format!(
+        "INSERT INTO {physical} (id, store_id, body, created_at, updated_at) VALUES ($1::uuid, $2::uuid, NULL, now(), now())"
+    );
+    let tx = db.db().begin_tenant(store_id, "test", false).await.expect("tenant");
+    let result = tx
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [id.to_string().into(), store_id.to_string().into()],
+        ))
+        .await;
+    let _ = tx.rollback().await;
+    result.is_err()
 }

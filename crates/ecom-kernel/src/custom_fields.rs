@@ -186,33 +186,62 @@ pub async fn load_extensions(
     resource_type: &str,
     resource_id: Uuid,
 ) -> Result<Value, String> {
+    load_extensions_filtered(tx, resource_type, resource_id, false).await
+}
+
+pub async fn load_storefront_extensions(
+    tx: &Tx,
+    resource_type: &str,
+    resource_id: Uuid,
+) -> Result<Value, String> {
+    load_extensions_filtered(tx, resource_type, resource_id, true).await
+}
+
+async fn load_extensions_filtered(
+    tx: &Tx,
+    resource_type: &str,
+    resource_id: Uuid,
+    storefront_only: bool,
+) -> Result<Value, String> {
     let dialect = tx.dialect();
     let backend = backend(dialect);
+    let visible = if storefront_only {
+        match dialect {
+            ecom_db::Dialect::Postgres => " AND d.storefront_visible = TRUE",
+            ecom_db::Dialect::Sqlite => " AND d.storefront_visible = 1",
+        }
+    } else {
+        ""
+    };
     let sql = match dialect {
         ecom_db::Dialect::Postgres => {
-            "SELECT d.namespace AS namespace, d.key AS key, f.value::text AS value \
+            format!(
+                "SELECT d.namespace AS namespace, d.key AS key, f.value::text AS value \
              FROM custom_fields f \
              JOIN custom_field_definitions d ON d.store_id = f.store_id AND d.id = f.definition_id \
              WHERE f.store_id = $1::uuid AND f.resource_type = $2 AND f.resource_id = $3::uuid \
              AND (d.plugin_id IS NULL OR EXISTS ( \
                SELECT 1 FROM store_plugins p JOIN plugin_installations i ON i.id = p.plugin_id \
-               WHERE p.store_id = f.store_id AND i.key = d.plugin_id AND p.status = 'enabled'))"
+               WHERE p.store_id = f.store_id AND i.key = d.plugin_id AND p.status = 'enabled')){visible}"
+            )
         }
         ecom_db::Dialect::Sqlite => {
-            "SELECT d.namespace AS namespace, d.key AS key, f.value AS value \
+            format!(
+                "SELECT d.namespace AS namespace, d.key AS key, f.value AS value \
              FROM custom_fields f \
              JOIN custom_field_definitions d ON d.store_id = f.store_id AND d.id = f.definition_id \
              WHERE f.store_id = ? AND f.resource_type = ? AND f.resource_id = ? \
              AND (d.plugin_id IS NULL OR EXISTS ( \
                SELECT 1 FROM store_plugins p JOIN plugin_installations i ON i.id = p.plugin_id \
-               WHERE p.store_id = f.store_id AND i.key = d.plugin_id AND p.status = 'enabled'))"
+               WHERE p.store_id = f.store_id AND i.key = d.plugin_id AND p.status = 'enabled')){visible}"
+            )
         }
     };
     let rows = tx
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             backend,
-            sql,
+            sql.as_str(),
             [
                 uuid_val(dialect, tx.store_id()),
                 resource_type.into(),

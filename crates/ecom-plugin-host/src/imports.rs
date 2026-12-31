@@ -524,9 +524,20 @@ async fn storage_select(
         query.columns.clone()
     };
     let mut binds = vec![crate::plugin_data::uuid_val(dialect, tenant.store_id())];
-    let mut sql =         format!(
+    let id_select = if dialect == ecom_db::Dialect::Postgres {
+        "id::text AS id"
+    } else {
+        "id"
+    };
+    let mut selected = vec![id_select.to_string()];
+    for column in &columns {
+        if column != "id" {
+            selected.push(column.clone());
+        }
+    }
+    let mut sql = format!(
         "SELECT {} FROM {} WHERE store_id = {}{}",
-        columns.join(", "),
+        selected.join(", "),
         table.physical,
         crate::plugin_data::placeholder(dialect, 1),
         if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" }
@@ -538,9 +549,18 @@ async fn storage_select(
         sql.push_str(&filter);
         sql.push(')');
     }
+    if let Some(cursor) = &query.cursor {
+        let id = uuid::Uuid::parse_str(cursor).map_err(|_| invalid("cursor", "cursor is invalid"))?;
+        binds.push(crate::plugin_data::uuid_val(dialect, id));
+        sql.push_str(" AND id > ");
+        sql.push_str(&crate::plugin_data::placeholder(dialect, binds.len()));
+        if dialect == ecom_db::Dialect::Postgres {
+            sql.push_str("::uuid");
+        }
+    }
     sql.push_str(" ORDER BY id");
     let limit = if query.limit == 0 { 50 } else { query.limit.min(200) };
-    sql.push_str(&format!(" LIMIT {limit}"));
+    sql.push_str(&format!(" LIMIT {}", limit + 1));
     let db = ecom_kernel::Db::new(pool);
     let tx = db
         .begin_read(&tenant)
@@ -559,16 +579,39 @@ async fn storage_select(
         .await
         .map_err(|e| unavailable(&e.to_string()))?;
     let mut out = Vec::new();
+    let mut ids = Vec::new();
     for row in rows {
+        let id = crate::plugin_data::read_uuid(dialect, &row, "id")
+            .map_err(|_| unavailable("plugin table could not be read"))?;
+        ids.push(id);
         let mut cells = Vec::new();
         for column in &columns {
-            cells.push((column.clone(), read_cell(dialect, &row, column, table.columns.get(column).map(String::as_str).unwrap_or("text"))));
+            if column == "id" {
+                cells.push((column.clone(), storage::Value::Id(id.to_string())));
+            } else {
+                cells.push((
+                    column.clone(),
+                    read_cell(
+                        dialect,
+                        &row,
+                        column,
+                        table.columns.get(column).map(String::as_str).unwrap_or("text"),
+                    ),
+                ));
+            }
         }
         out.push(cells);
     }
+    let next_cursor = if out.len() as u32 > limit {
+        out.pop();
+        ids.pop();
+        ids.last().map(ToString::to_string)
+    } else {
+        None
+    };
     Ok(storage::SelectResult {
         rows: out,
-        next_cursor: None,
+        next_cursor,
     })
 }
 
@@ -692,6 +735,20 @@ async fn storage_update(
         sets.push(format!(
             "{} = {}",
             assignment.column,
+            crate::plugin_data::placeholder(dialect, binds.len())
+        ));
+    }
+    for increment in &query.add {
+        if !table.columns.contains_key(&increment.column) {
+            return Err(invalid("add", "unknown column"));
+        }
+        binds.push(
+            crate::plugin_data::bind_value(dialect, &increment.by)
+                .map_err(|_| invalid("add", "value is invalid"))?,
+        );
+        sets.push(format!(
+            "{0} = {0} + {1}",
+            increment.column,
             crate::plugin_data::placeholder(dialect, binds.len())
         ));
     }
@@ -940,6 +997,9 @@ async fn storage_aggregate(
             None if aggregate.function == storage::AggregateFn::Count => "COUNT(*)".into(),
             None => return Err(invalid("aggregates", "aggregate needs a column")),
         };
+        if !ecom_db::schema::declarative::logical_name_ok(&aggregate.alias) {
+            return Err(invalid("alias", "alias is invalid"));
+        }
         select.push(format!("{expr} AS {}", aggregate.alias));
     }
     let mut binds = vec![crate::plugin_data::uuid_val(dialect, tenant.store_id())];
@@ -1104,6 +1164,23 @@ async fn run_update(
             assignment.column,
             crate::plugin_data::placeholder(dialect, binds.len())
         ));
+    }
+    for increment in &query.add {
+        if !table.columns.contains_key(&increment.column) {
+            return Err(invalid("add", "unknown column"));
+        }
+        binds.push(
+            crate::plugin_data::bind_value(dialect, &increment.by)
+                .map_err(|_| invalid("add", "value is invalid"))?,
+        );
+        sets.push(format!(
+            "{0} = {0} + {1}",
+            increment.column,
+            crate::plugin_data::placeholder(dialect, binds.len())
+        ));
+    }
+    if sets.is_empty() {
+        return Err(invalid("set", "update needs a value"));
     }
     binds.push(crate::plugin_data::uuid_val(dialect, tenant.store_id()));
     let store_mark = crate::plugin_data::placeholder(dialect, binds.len());
