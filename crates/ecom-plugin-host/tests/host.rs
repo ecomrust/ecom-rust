@@ -2096,6 +2096,183 @@ async fn unsigned_reload_refuses_replaced_component() {
     let _ = fs::remove_dir_all(&cache);
 }
 
+fn signed_payment_archive(
+    id: &str,
+    version: &str,
+    component: Vec<u8>,
+    key: &SigningKey,
+) -> Vec<u8> {
+    let mut files = BTreeMap::new();
+    files.insert("component.wasm".into(), component);
+    files.insert(
+        "manifest.toml".into(),
+        format!(
+            "id = \"{id}\"\nversion = \"{version}\"\nhost_api = \"^1.0\"\nname = \"Roll\"\n\
+             component = \"component.wasm\"\n\
+             [[providers]]\ncontract = \"payment\"\nkey = \"offline\"\n"
+        )
+        .into_bytes(),
+    );
+    let checksums = checksum_text(&files);
+    let signature = sign_envelope(key, "acme", "acme-2026-01", &checksums);
+    let mut entries: Vec<(String, u8, Vec<u8>)> = files
+        .into_iter()
+        .map(|(name, data)| (name, b'0', data))
+        .collect();
+    entries.push(("CHECKSUMS".into(), b'0', checksums.into_bytes()));
+    entries.push(("SIGNATURE".into(), b'0', signature));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    pack_ustar(&entries)
+}
+
+async fn install_signed_payment(
+    db: &TestDb,
+    host: &Host,
+    id: &str,
+    version: &str,
+    component: Vec<u8>,
+    key: &SigningKey,
+) {
+    let bytes = signed_payment_archive(id, version, component, key);
+    let package = verify_signed_archive(db.db(), &bytes, "file", format!("{id}-{version}.ecompkg"))
+        .await
+        .expect("signed payment");
+    host.install_package(package)
+        .await
+        .unwrap_or_else(|err| panic!("install {id} {version}: {err}"));
+}
+
+#[tokio::test]
+async fn rollback_refuses_replaced_standby_component() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-uroll-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.uroll", "1.0.0", payments_v1()))
+        .await
+        .expect("install 1.0.0");
+    host.install_package(swap_package("probe.uroll", "2.0.0", payments_v2()))
+        .await
+        .expect("install 2.0.0");
+    let standby = cache
+        .join("plugins")
+        .join("probe.uroll")
+        .join("1.0.0")
+        .join("component.wasm");
+    fs::write(
+        &standby,
+        include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm")),
+    )
+    .expect("replace standby");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh.reload_installed().await.expect("reload active");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.uroll", "pay_uroll").await,
+        "fixture-charge-pay_uroll"
+    );
+    let err = fresh
+        .rollback("probe.uroll")
+        .await
+        .expect_err("replaced standby");
+    assert_eq!(err.code, "invalid_package");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.uroll", "pay_keep").await,
+        "fixture-charge-pay_keep"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn signed_rollback_refuses_replaced_standby_component() {
+    let db = TestDb::new().await;
+    let key = fixture_signing_key();
+    trust_fixture_key(&db, &key).await;
+    let cache = std::env::temp_dir().join(format!("ecom-sroll-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    install_signed_payment(&db, &host, "acme.roll", "1.0.0", payments_v1(), &key).await;
+    install_signed_payment(&db, &host, "acme.roll", "2.0.0", payments_v2(), &key).await;
+    let standby = cache
+        .join("plugins")
+        .join("acme.roll")
+        .join("1.0.0")
+        .join("component.wasm");
+    fs::write(
+        &standby,
+        include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm")),
+    )
+    .expect("replace standby");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh.reload_installed().await.expect("reload active");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "acme.roll", "pay_roll").await,
+        "fixture-charge-pay_roll"
+    );
+    let err = fresh
+        .rollback("acme.roll")
+        .await
+        .expect_err("replaced signed standby");
+    assert_eq!(err.code, "invalid_package");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "acme.roll", "pay_keep").await,
+        "fixture-charge-pay_keep"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn approve_refuses_replaced_pending_component() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-pend-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.pend", "1.0.0", payments_v2()))
+        .await
+        .expect("install active");
+    let mut pending_package = capability_package(
+        "probe.pend",
+        "2.0.0",
+        "digest-pend-2",
+        "http = [\"api.stripe.com\"]",
+    );
+    pending_package.component = payments_v1();
+    host.install_package(pending_package)
+        .await
+        .expect("install pending");
+    let pending = cache
+        .join("plugins")
+        .join("probe.pend")
+        .join("2.0.0")
+        .join("component.wasm");
+    fs::write(
+        &pending,
+        include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm")),
+    )
+    .expect("replace pending");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh.reload_installed().await.expect("reload active");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.pend", "pay_pend").await,
+        "fixture-charge-pay_pend"
+    );
+    let err = fresh
+        .approve("probe.pend", "2.0.0")
+        .await
+        .expect_err("replaced pending component");
+    assert_eq!(err.code, "invalid_package");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.pend", "pay_keep").await,
+        "fixture-charge-pay_keep"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}
+
 async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
     let backend = db.db().conn().get_database_backend();
     let plugin_sql = match db.db().dialect() {

@@ -1726,12 +1726,50 @@ impl HostInner {
 
     pub async fn rollback(&self, plugin: &str) -> Result<(), HostError> {
         let lock = self.lock_plugin(plugin).await?;
+        let previous = self
+            .plugins
+            .lock()
+            .expect("plugin cache")
+            .get(plugin)
+            .cloned();
+        let standby = self
+            .standby
+            .lock()
+            .expect("standby plugins")
+            .get(plugin)
+            .cloned();
         let result = rollback_plugin(self, plugin).await;
-        if result.is_ok() {
-            self.publish_db_active(plugin).await?;
+        let published = if result.is_ok() {
+            self.publish_db_active(plugin).await
+        } else {
+            Ok(())
+        };
+        if result.is_err() || published.is_err() {
+            {
+                let mut plugins = self.plugins.lock().expect("plugin cache");
+                let mut held = self.standby.lock().expect("standby plugins");
+                match previous {
+                    Some(plugin_entry) => {
+                        plugins.insert(plugin.to_string(), plugin_entry);
+                    }
+                    None => {
+                        plugins.remove(plugin);
+                    }
+                }
+                match standby {
+                    Some(plugin_entry) => {
+                        held.insert(plugin.to_string(), plugin_entry);
+                    }
+                    None => {
+                        held.remove(plugin);
+                    }
+                }
+            }
+            self.publish_registry();
         }
         lock.release().await?;
-        result
+        result?;
+        published
     }
 
     pub async fn uninstall(&self, plugin: &str) -> Result<(), HostError> {
@@ -1874,11 +1912,14 @@ fn load_stored_package(host: &HostInner, row: &InstalledRow) -> Result<Package, 
         };
         package.source_ref = row.source_ref.clone();
         package.bundled = row.bundled;
+        stored_component_matches(host, row, &package)?;
         return Ok(package);
     }
     let source = Path::new(&row.source_ref);
     if source.is_dir() {
-        return crate::package::read_package_dir(source);
+        let package = crate::package::read_package_dir(source)?;
+        stored_component_matches(host, row, &package)?;
+        return Ok(package);
     }
     Err(HostError::new(
         "invalid_package",
