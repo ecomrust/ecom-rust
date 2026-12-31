@@ -1863,8 +1863,12 @@ fn persist_stored_package(host: &HostInner, package: &Package) -> Result<(), Hos
         .unwrap_or_else(|| "component.wasm".into());
     fs::write(dir.join(component_name), &package.component)
         .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let archive_path = dir.join("package.ecompkg");
     if let Some(archive) = &package.archive {
-        fs::write(dir.join("package.ecompkg"), archive)
+        fs::write(&archive_path, archive)
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    } else if archive_path.exists() {
+        fs::remove_file(&archive_path)
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
     }
     Ok(())
