@@ -24,7 +24,7 @@ pub use package::permit_loopback_package_fetch;
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
     BUNDLED_TAX_WASM, BundledPlugin, DESK_MANIFEST, DESK_WASM, FIXTURE_EMAIL_WASM,
-    FIXTURE_EXTENSION_WASM, FIXTURE_PAYMENT_WASM, FetchedSource,
+    FIXTURE_EXTENSION_WASM, FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, FetchedSource,
     Package, TrustedKey, archive_is_signed, bundled_package, bundled_source, digest_hex,
     fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
     resolve_source, store_archive, verify_signed_archive,
@@ -410,6 +410,16 @@ impl PluginHost for Host {
         rest: &str,
     ) -> Option<String> {
         extensions::route_permission(&self.inner, plugin, surface, method, rest)
+    }
+
+    fn plugin_route_access(
+        &self,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+    ) -> Option<String> {
+        extensions::route_access(&self.inner, plugin, surface, method, rest)
     }
 }
 

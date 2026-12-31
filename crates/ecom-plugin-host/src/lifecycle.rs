@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
@@ -32,6 +33,18 @@ pub struct RegistrySnapshot {
     pub plugins: HashMap<String, CachedPlugin>,
     #[allow(dead_code)]
     pub standby: HashMap<String, CachedPlugin>,
+}
+
+fn sqlite_plugin_mutex(plugin: &str) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("sqlite plugin locks");
+    locks
+        .entry(plugin.to_string())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
 }
 
 pub struct HostInner {
@@ -72,7 +85,10 @@ impl HostInner {
     }
 
     async fn lock_plugin(&self, plugin: &str) -> Result<PluginLock, HostError> {
-        let mutex = {
+        let mutex = if self.pool.dialect() == ecom_db::Dialect::Sqlite {
+            // SQLite has no advisory lock, so every host in this process shares one mutex per plugin.
+            sqlite_plugin_mutex(plugin)
+        } else {
             let mut locks = self.plugin_locks.lock().expect("plugin locks");
             locks
                 .entry(plugin.to_string())

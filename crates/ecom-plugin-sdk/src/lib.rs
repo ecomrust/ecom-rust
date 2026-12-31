@@ -18,7 +18,12 @@ world!(
         feature = "payment",
         feature = "delivery-rate",
         feature = "email-delivery",
-        feature = "extension"
+        feature = "extension",
+        feature = "extension-hook",
+        feature = "extension-route",
+        feature = "extension-job",
+        feature = "extension-calculator",
+        feature = "extension-checkout"
     ))
 );
 world!("payment", any(ecom_plugin_payment, feature = "payment"));
@@ -53,6 +58,30 @@ world!(
     )
 );
 
+macro_rules! extension_world {
+    ($world:literal, $feature:literal) => {
+        world!(
+            $world,
+            all(
+                feature = $feature,
+                not(any(
+                    ecom_plugin_payment,
+                    feature = "payment",
+                    feature = "delivery-rate",
+                    feature = "email-delivery",
+                    feature = "extension"
+                ))
+            )
+        );
+    };
+}
+
+extension_world!("extension-hook", "extension-hook");
+extension_world!("extension-route", "extension-route");
+extension_world!("extension-job", "extension-job");
+extension_world!("extension-calculator", "extension-calculator");
+extension_world!("extension-checkout", "extension-checkout");
+
 pub mod prelude {
     pub use crate::Plugin;
     pub use crate::ecom::plugin::types::{Address, CallContext, HostError, Money, PluginError};
@@ -71,7 +100,7 @@ pub mod prelude {
         Attachment, Binding, Guest as EmailDeliveryProvider, Mailbox, Message, Receipt,
     };
     #[cfg(all(
-        feature = "extension",
+        any(feature = "extension", feature = "extension-calculator"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
@@ -83,7 +112,7 @@ pub mod prelude {
         Binding, CalcRequest, CalcResult, Guest as Calculator, Target,
     };
     #[cfg(all(
-        feature = "extension",
+        any(feature = "extension", feature = "extension-checkout"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
@@ -95,7 +124,7 @@ pub mod prelude {
         Binding as RequirementBinding, Guest as CheckoutRequirement, Requirement,
     };
     #[cfg(all(
-        feature = "extension",
+        any(feature = "extension", feature = "extension-hook"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
@@ -105,7 +134,7 @@ pub mod prelude {
     ))]
     pub use crate::exports::ecom::plugin::hook::{Guest as Hook, HookInput, HookKind, HookOutput};
     #[cfg(all(
-        feature = "extension",
+        any(feature = "extension", feature = "extension-job"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
@@ -115,7 +144,7 @@ pub mod prelude {
     ))]
     pub use crate::exports::ecom::plugin::job_runner::{Guest as JobRunner, Job, JobResult};
     #[cfg(all(
-        feature = "extension",
+        any(feature = "extension", feature = "extension-route"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
@@ -137,7 +166,12 @@ pub mod prelude {
         feature = "payment",
         feature = "delivery-rate",
         feature = "email-delivery",
-        feature = "extension"
+        feature = "extension",
+        feature = "extension-hook",
+        feature = "extension-route",
+        feature = "extension-job",
+        feature = "extension-calculator",
+        feature = "extension-checkout"
     )))]
     pub use crate::exports::ecom::plugin::tax_provider::{
         Binding, Filing, Guest as TaxProvider, ItemTax, RecordedLine, TaxCode, TaxRequest,
@@ -152,7 +186,12 @@ pub use exports::ecom::plugin::payment_provider::Guest as PaymentProvider;
     feature = "payment",
     feature = "delivery-rate",
     feature = "email-delivery",
-    feature = "extension"
+    feature = "extension",
+    feature = "extension-hook",
+    feature = "extension-route",
+    feature = "extension-job",
+    feature = "extension-calculator",
+    feature = "extension-checkout"
 )))]
 pub use exports::ecom::plugin::tax_provider::Guest as TaxProvider;
 

@@ -351,13 +351,14 @@ impl Runtime {
     ) -> Result<Value, HostError> {
         let limit = Duration::from_secs(2);
         let mut store = fresh_store(&self.engine, limit)?;
-        let context = call_context(
+        let mut context = call_context(
             &tenant.store_id().to_string(),
             "USD",
             interface,
             function,
             now_ms() + limit.as_millis() as i64,
         );
+        crate::imports::apply_plugin_call(&mut context);
         let ctx = context_val(&context);
         store.data_mut().call = Some(Call {
             tenant: tenant.clone(),
@@ -434,17 +435,50 @@ fn find_currency(value: &Value) -> Option<&str> {
     }
 }
 
+fn surface_name(surface: bindings::ecom::plugin::types::Surface) -> &'static str {
+    use bindings::ecom::plugin::types::Surface;
+    match surface {
+        Surface::Store => "store",
+        Surface::Admin => "admin",
+        Surface::Seller => "seller",
+        Surface::Webhook => "webhook",
+        Surface::Job => "job",
+        Surface::Cli => "cli",
+        Surface::Plugin => "plugin",
+    }
+}
+
+fn actor_name(kind: bindings::ecom::plugin::types::ActorKind) -> &'static str {
+    use bindings::ecom::plugin::types::ActorKind;
+    match kind {
+        ActorKind::Anonymous => "anonymous",
+        ActorKind::Guest => "guest",
+        ActorKind::Customer => "customer",
+        ActorKind::Staff => "staff",
+        ActorKind::SellerUser => "seller-user",
+        ActorKind::ApiKey => "api-key",
+        ActorKind::Plugin => "plugin",
+        ActorKind::System => "system",
+    }
+}
+
 fn context_val(ctx: &bindings::ecom::plugin::types::CallContext) -> Val {
     let none = || Val::Option(None);
     let text = |value: &str| Val::String(value.to_string());
     Val::Record(vec![
         ("store-id".into(), text(&ctx.store_id)),
-        ("surface".into(), Val::Enum("store".into())),
+        ("surface".into(), Val::Enum(surface_name(ctx.surface).into())),
         (
             "actor".into(),
             Val::Record(vec![
-                ("kind".into(), Val::Enum("guest".into())),
-                ("id".into(), none()),
+                ("kind".into(), Val::Enum(actor_name(ctx.actor.kind).into())),
+                (
+                    "id".into(),
+                    match &ctx.actor.id {
+                        Some(id) => Val::Option(Some(Box::new(text(id)))),
+                        None => none(),
+                    },
+                ),
                 ("seller-id".into(), none()),
                 ("company-id".into(), none()),
             ]),

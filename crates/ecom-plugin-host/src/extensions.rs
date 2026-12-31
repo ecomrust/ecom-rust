@@ -5,6 +5,56 @@ use crate::lifecycle::{CachedPlugin, HostInner, snapshot_plugins};
 use ecom_kernel::{PluginInvokeError, PluginSnapshot, TenantContext};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use uuid::Uuid;
+
+tokio::task_local! {
+    static ROUTE_TX: Arc<tokio::sync::Mutex<Option<ecom_kernel::Tx>>>;
+}
+
+/// Enqueues on the route transaction when a route call is running.
+pub(crate) async fn route_enqueue(payload: &Value) -> Option<Result<Uuid, HostError>> {
+    let slot = ROUTE_TX.try_with(Clone::clone).ok()?;
+    let mut guard = slot.lock().await;
+    let tx = guard.as_mut()?;
+    Some(enqueue_and_stamp(tx, payload).await)
+}
+
+async fn enqueue_and_stamp(tx: &mut ecom_kernel::Tx, payload: &Value) -> Result<Uuid, HostError> {
+    let id = tx
+        .enqueue("plugins.run_job", &payload.to_string())
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    let mut stamped = payload.clone();
+    stamped["id"] = json!(id.to_string());
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE outbox_events SET payload = $1::jsonb WHERE id = $2::uuid AND store_id = $3::uuid"
+        }
+        ecom_db::Dialect::Sqlite => "UPDATE outbox_events SET payload = ? WHERE id = ? AND store_id = ?",
+    };
+    let values = match tx.dialect() {
+        ecom_db::Dialect::Postgres => vec![
+            stamped.to_string().into(),
+            id.to_string().into(),
+            tx.store_id().to_string().into(),
+        ],
+        ecom_db::Dialect::Sqlite => vec![
+            stamped.to_string().into(),
+            id.as_bytes().to_vec().into(),
+            tx.store_id().as_bytes().to_vec().into(),
+        ],
+    };
+    let backend = match tx.dialect() {
+        ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
+        ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(backend, sql, values))
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    Ok(id)
+}
 
 fn invoke_err(err: HostError) -> PluginInvokeError {
     PluginInvokeError {
@@ -228,21 +278,40 @@ pub(crate) async fn handle_route(
         "headers": [],
         "body": body.map(|value| value.to_string()),
     });
-    let response = call_plugin(
-        host,
-        tenant,
-        &plugin,
-        "route-handler",
-        "handle",
-        &[request],
-    )
-    .await
-    .map_err(invoke_err)?;
+    let db = ecom_kernel::Db::new(host.pool.clone());
+    let tx = db.begin(tenant).await.map_err(|e| PluginInvokeError {
+        code: "plugin_unavailable",
+        message: e.to_string(),
+    })?;
+    let slot = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+    let called = ROUTE_TX
+        .scope(
+            slot.clone(),
+            call_plugin(host, tenant, &plugin, "route-handler", "handle", &[request]),
+        )
+        .await;
+    let tx = slot.lock().await.take().ok_or_else(|| PluginInvokeError {
+        code: "plugin_unavailable",
+        message: "plugin route transaction was lost".into(),
+    })?;
+    let response = match called {
+        Ok(response) => {
+            tx.commit().await.map_err(|e| PluginInvokeError {
+                code: "plugin_unavailable",
+                message: e.to_string(),
+            })?;
+            response
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(invoke_err(err));
+        }
+    };
     Ok(json!({
         "status": response.get("status").cloned().unwrap_or(json!(200)),
         "body": response.get("body").cloned().unwrap_or(Value::Null),
         "permission": route.permission,
-        "access": route.access,
+        "access": route.access.clone().unwrap_or_else(|| "customer".into()),
     }))
 }
 
@@ -275,8 +344,25 @@ pub(crate) async fn run_job(
             message: "job is not declared".into(),
         });
     }
+    if !store_enabled(host, tenant, plugin_id)
+        .await
+        .map_err(invoke_err)?
+    {
+        return Err(PluginInvokeError {
+            code: "plugin_unavailable",
+            message: "plugin is not enabled".into(),
+        });
+    }
+    let job_id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && *id != "job")
+        .ok_or_else(|| PluginInvokeError {
+            code: "invalid",
+            message: "plugin job is missing id".into(),
+        })?;
     let job = json!({
-        "id": payload.get("id").and_then(Value::as_str).unwrap_or("job"),
+        "id": job_id,
         "name": name,
         "payload": payload.get("payload").cloned().unwrap_or(json!({})).to_string(),
         "checkpoint": null,
@@ -308,7 +394,7 @@ pub(crate) async fn compute_calculator(
         });
     }
     let declared = plugin.manifest.extensions.iter().any(|ext| {
-        ext.point.starts_with("calculator:") && (ext.key == key || key == "default")
+        ext.point.starts_with("calculator:") && ext.key == key
     });
     if !declared {
         return Err(PluginInvokeError {
@@ -353,8 +439,13 @@ pub(crate) async fn checkout_requirements(
         .collect();
     plugins.sort_by(|a, b| a.0.cmp(&b.0));
     for (id, plugin) in plugins {
-        // Checkout already holds the cart transaction, so enablement is checked by the caller
-        // on that transaction. A second pool checkout deadlocks SQLite.
+        let enabled = match ecom_kernel::current_enabled_plugins() {
+            Some(enabled) => enabled.iter().any(|plugin| plugin == &id),
+            None => store_enabled(host, tenant, &id).await.map_err(invoke_err)?,
+        };
+        if !enabled {
+            continue;
+        }
         let binding = json!({ "key": "default", "config": "{}" });
         let rows = call_plugin(
             host,
@@ -421,4 +512,21 @@ pub(crate) fn route_permission(
 ) -> Option<String> {
     let plugin = plugin_of(host, plugin_id)?;
     match_route(&plugin, surface, method, rest).and_then(|route| route.permission.clone())
+}
+
+pub(crate) fn route_access(
+    host: &HostInner,
+    plugin_id: &str,
+    surface: &str,
+    method: &str,
+    rest: &str,
+) -> Option<String> {
+    let plugin = plugin_of(host, plugin_id)?;
+    let route = match_route(&plugin, surface, method, rest)?;
+    Some(
+        route
+            .access
+            .clone()
+            .unwrap_or_else(|| "customer".into()),
+    )
 }

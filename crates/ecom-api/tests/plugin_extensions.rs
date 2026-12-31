@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use ecom_api::{build_router, AppState};
-use ecom_identity::{consume_setup, issue_setup_token, AuthKeys, SetupInput};
+use ecom_identity::{consume_setup, hash_password, issue_setup_token, AuthKeys, SetupInput};
 use ecom_kernel::{Db, Plugins, TenantContext};
+use sea_orm::{ConnectionTrait, Statement};
 use ecom_plugin_host::{
     parse_manifest, Host, Package, DESK_MANIFEST, DESK_WASM, FIXTURE_EXTENSION_WASM,
 };
@@ -183,4 +184,350 @@ async fn checkout_requirement_adds_unsatisfied() {
         "{body}"
     );
     let _ = token;
+}
+
+async fn seed_staff(
+    db: &TestDb,
+    store_id: uuid::Uuid,
+    email: &str,
+    permissions: &str,
+) {
+    let user_id = uuid::Uuid::now_v7();
+    let role_id = uuid::Uuid::now_v7();
+    let assignment_id = uuid::Uuid::now_v7();
+    let password_hash = hash_password("correct-horse").expect("hash");
+    let kernel = Db::new(db.db().clone());
+    let global = kernel.begin_global().await.expect("global");
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            global
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO users (id, email, password_hash, first_name, last_name, status, failed_attempts, credential_version, created_at, updated_at) \
+                     VALUES ($1::uuid, $2, $3, 'Clerk', 'User', 'active', 0, 1, now(), now())",
+                    [
+                        user_id.to_string().into(),
+                        email.into(),
+                        password_hash.into(),
+                    ],
+                ))
+                .await
+                .expect("user");
+        }
+        ecom_db::Dialect::Sqlite => {
+            global
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "INSERT INTO users (id, email, password_hash, first_name, last_name, status, failed_attempts, credential_version, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'Clerk', 'User', 'active', 0, 1, datetime('now'), datetime('now'))",
+                    [
+                        user_id.as_bytes().to_vec().into(),
+                        email.into(),
+                        password_hash.into(),
+                    ],
+                ))
+                .await
+                .expect("user");
+        }
+    }
+    global.commit().await.expect("commit user");
+    let ctx = TenantContext::new(store_id, "system:test");
+    let tx = kernel.begin(&ctx).await.expect("tenant");
+    let perms = permissions.to_string();
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO roles (id, store_id, audience, name, permissions, is_owner, mutable, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, 'store', $3, $4::jsonb, false, true, now(), now())",
+                    [
+                        role_id.to_string().into(),
+                        store_id.to_string().into(),
+                        email.into(),
+                        perms.into(),
+                    ],
+                ))
+                .await
+                .expect("role");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO role_assignments (id, store_id, role_id, user_id, granted_by_type, granted_by_id, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'system', NULL, now(), now())",
+                    [
+                        assignment_id.to_string().into(),
+                        store_id.to_string().into(),
+                        role_id.to_string().into(),
+                        user_id.to_string().into(),
+                    ],
+                ))
+                .await
+                .expect("assign");
+        }
+        ecom_db::Dialect::Sqlite => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "INSERT INTO roles (id, store_id, audience, name, permissions, is_owner, mutable, created_at, updated_at) \
+                     VALUES (?, ?, 'store', ?, ?, 0, 1, datetime('now'), datetime('now'))",
+                    [
+                        role_id.as_bytes().to_vec().into(),
+                        store_id.as_bytes().to_vec().into(),
+                        email.into(),
+                        perms.into(),
+                    ],
+                ))
+                .await
+                .expect("role");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "INSERT INTO role_assignments (id, store_id, role_id, user_id, granted_by_type, granted_by_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'system', NULL, datetime('now'), datetime('now'))",
+                    [
+                        assignment_id.as_bytes().to_vec().into(),
+                        store_id.as_bytes().to_vec().into(),
+                        role_id.as_bytes().to_vec().into(),
+                        user_id.as_bytes().to_vec().into(),
+                    ],
+                ))
+                .await
+                .expect("assign");
+        }
+    }
+    tx.commit().await.expect("commit role");
+}
+
+async fn login(app: axum::Router, email: &str) -> String {
+    let (status, body) = call(
+        app,
+        "POST",
+        "/api/v1/admin/auth/login",
+        &[],
+        Some(serde_json::json!({"email": email, "password": "correct-horse"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body["access_token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn clerk_without_plugin_permission_is_refused() {
+    let (db, app, token, _publishable, store_id, host) = shop("owner-plugin@example.com").await;
+    host.install_package_approved(points_package())
+        .await
+        .expect("install");
+    let tenant = TenantContext::new(store_id, "test");
+    host.enable_for_store(&tenant, "acme.points")
+        .await
+        .expect("enable");
+    seed_staff(&db, store_id, "clerk@example.com", "[]").await;
+    seed_staff(
+        &db,
+        store_id,
+        "reader@example.com",
+        "[\"read_acme.points\"]",
+    )
+    .await;
+    let clerk = login(app.clone(), "clerk@example.com").await;
+    let clerk_headers = [
+        ("authorization", format!("Bearer {clerk}")),
+        ("x-ecom-store-id", store_id.to_string()),
+    ];
+    let (status, _) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/store",
+        &clerk_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/plugins/acme.points/ping",
+        &clerk_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let reader = login(app.clone(), "reader@example.com").await;
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/plugins/acme.points/ping",
+        &[
+            ("authorization", format!("Bearer {reader}")),
+            ("x-ecom-store-id", store_id.to_string()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/plugins/acme.points/ping",
+        &[
+            ("authorization", format!("Bearer {token}")),
+            ("x-ecom-store-id", store_id.to_string()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn guest_customer_plugin_route_is_refused() {
+    let (_db, app, _token, publishable, store_id, host) = shop("guest-route@example.com").await;
+    host.install_package_approved(points_package())
+        .await
+        .expect("install");
+    let tenant = TenantContext::new(store_id, "test");
+    host.enable_for_store(&tenant, "acme.points")
+        .await
+        .expect("enable");
+    let guest = [("x-ecom-api-key", publishable)];
+    let (status, body) = call(
+        app,
+        "GET",
+        "/api/v1/store/plugins/acme.points/account",
+        &guest,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+}
+
+#[tokio::test]
+async fn disabled_plugin_leaves_checkout() {
+    let (db, app, _token, publishable, store_id, host) = shop("disable@example.com").await;
+    host.install_package_approved(desk_package())
+        .await
+        .expect("install");
+    let tenant = TenantContext::new(store_id, "test");
+    host.enable_for_store(&tenant, "acme.desk")
+        .await
+        .expect("enable");
+    host.disable_for_store(&tenant, "acme.desk")
+        .await
+        .expect("disable");
+    let guest = [("x-ecom-api-key", publishable.clone())];
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/store/carts",
+        &guest,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let cart = created["id"].as_str().unwrap();
+    let headers = [
+        ("x-ecom-api-key", publishable),
+        (
+            "x-ecom-cart-token",
+            created["token"].as_str().unwrap_or("").to_string(),
+        ),
+    ];
+    let (status, body) = call(
+        app,
+        "GET",
+        &format!("/api/v1/store/carts/{cart}"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let codes: Vec<&str> = body["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["code"].as_str())
+        .collect();
+    assert!(
+        !codes.iter().any(|code| *code == "acme.desk.desk_required"),
+        "{body}"
+    );
+    let _ = db;
+}
+
+#[tokio::test]
+async fn checkout_requirement_sees_cart_currency() {
+    let (db, app, _token, publishable, store_id, host) = shop("currency@example.com").await;
+    host.install_package_approved(desk_package())
+        .await
+        .expect("install");
+    let tenant = TenantContext::new(store_id, "test");
+    host.enable_for_store(&tenant, "acme.desk")
+        .await
+        .expect("enable");
+    let guest = [("x-ecom-api-key", publishable.clone())];
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/store/carts",
+        &guest,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let cart = created["id"].as_str().unwrap().to_string();
+    let kernel = Db::new(db.db().clone());
+    let tx = kernel.begin(&tenant).await.expect("tx");
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE carts SET currency = 'JPY' WHERE id = $1::uuid",
+                    [cart.clone().into()],
+                ))
+                .await
+                .expect("currency");
+        }
+        ecom_db::Dialect::Sqlite => {
+            let id = uuid::Uuid::parse_str(&cart).unwrap();
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "UPDATE carts SET currency = 'JPY' WHERE id = ?",
+                    [id.as_bytes().to_vec().into()],
+                ))
+                .await
+                .expect("currency");
+        }
+    }
+    tx.commit().await.expect("commit");
+    let headers = [
+        ("x-ecom-api-key", publishable),
+        (
+            "x-ecom-cart-token",
+            created["token"].as_str().unwrap_or("").to_string(),
+        ),
+    ];
+    let (status, body) = call(
+        app,
+        "GET",
+        &format!("/api/v1/store/carts/{cart}"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let codes: Vec<&str> = body["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["code"].as_str())
+        .collect();
+    assert!(
+        codes.iter().any(|code| *code == "acme.desk.cart_seen"),
+        "{body}"
+    );
 }

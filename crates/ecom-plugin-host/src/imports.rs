@@ -104,6 +104,36 @@ pub(crate) fn call_context(
     }
 }
 
+/// Fills surface, actor, and currency from the request or job that started the call.
+pub(crate) fn apply_plugin_call(context: &mut CallContext) {
+    let Some(call) = ecom_kernel::current_plugin_call() else {
+        return;
+    };
+    context.surface = match call.surface.as_str() {
+        "admin" => Surface::Admin,
+        "seller" => Surface::Seller,
+        "job" => Surface::Job,
+        "webhook" => Surface::Webhook,
+        "cli" => Surface::Cli,
+        "plugin" => Surface::Plugin,
+        _ => Surface::Store,
+    };
+    context.actor.kind = match call.actor_kind.as_str() {
+        "anonymous" => ActorKind::Anonymous,
+        "customer" => ActorKind::Customer,
+        "staff" => ActorKind::Staff,
+        "seller-user" => ActorKind::SellerUser,
+        "api-key" => ActorKind::ApiKey,
+        "plugin" => ActorKind::Plugin,
+        "system" => ActorKind::System,
+        _ => ActorKind::Guest,
+    };
+    context.actor.id = call.actor_id;
+    if !call.currency.is_empty() {
+        context.currency = call.currency;
+    }
+}
+
 impl Call {
     fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
@@ -1563,16 +1593,21 @@ impl jobs::Host for CallState {
         {
             return Err(invalid("job", "job is not declared"));
         }
-        let db = ecom_kernel::Db::new(call.pool.clone());
-        let mut tx = db
-            .begin(&call.tenant)
-            .await
-            .map_err(|e| unavailable(&e.to_string()))?;
         let payload = json!({
             "plugin": call.manifest.id,
             "job": request.job,
             "payload": serde_json::from_str::<serde_json::Value>(&request.payload).unwrap_or(json!({})),
         });
+        if let Some(queued) = crate::extensions::route_enqueue(&payload).await {
+            return queued
+                .map(|id| id.to_string())
+                .map_err(|err| unavailable(&err.message));
+        }
+        let db = ecom_kernel::Db::new(call.pool.clone());
+        let mut tx = db
+            .begin(&call.tenant)
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
         let id = tx
             .enqueue("plugins.run_job", &payload.to_string())
             .await

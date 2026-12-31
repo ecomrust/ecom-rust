@@ -65,6 +65,46 @@ pub fn current_plugin_snapshot() -> Option<PluginSnapshot> {
     PLUGIN_SNAPSHOT.try_with(Clone::clone).ok()
 }
 
+tokio::task_local! {
+    static PLUGIN_CALL: PluginCall;
+    static ENABLED_PLUGINS: Vec<String>;
+}
+
+/// Surface, actor, and currency of the request or job that started a plugin call.
+#[derive(Clone, Debug)]
+pub struct PluginCall {
+    pub surface: String,
+    pub actor_kind: String,
+    pub actor_id: Option<String>,
+    pub currency: String,
+}
+
+/// Runs `fut` with the call context a plugin guest should see.
+pub async fn with_plugin_call<F, T>(call: PluginCall, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    PLUGIN_CALL.scope(call, fut).await
+}
+
+/// Call context pinned on this task, if a request or job stored one.
+pub fn current_plugin_call() -> Option<PluginCall> {
+    PLUGIN_CALL.try_with(Clone::clone).ok()
+}
+
+/// Runs `fut` with the plugins the caller already found enabled on its transaction.
+pub async fn with_enabled_plugins<F, T>(plugins: Vec<String>, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    ENABLED_PLUGINS.scope(plugins, fut).await
+}
+
+/// Plugins the caller marked enabled, if this task stored that list.
+pub fn current_enabled_plugins() -> Option<Vec<String>> {
+    ENABLED_PLUGINS.try_with(Clone::clone).ok()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginInvokeError {
     pub code: &'static str,
@@ -297,6 +337,17 @@ pub trait PluginHost: Send + Sync {
         let _ = (plugin, surface, method, rest);
         None
     }
+
+    fn plugin_route_access(
+        &self,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+    ) -> Option<String> {
+        let _ = (plugin, surface, method, rest);
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -411,6 +462,17 @@ impl Plugins {
     ) -> Option<String> {
         self.inner
             .plugin_route_permission(plugin, surface, method, rest)
+    }
+
+    pub fn plugin_route_access(
+        &self,
+        plugin: &str,
+        surface: &str,
+        method: &str,
+        rest: &str,
+    ) -> Option<String> {
+        self.inner
+            .plugin_route_access(plugin, surface, method, rest)
     }
 }
 

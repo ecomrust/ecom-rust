@@ -47,3 +47,28 @@ world extension {
   export calculator;
   export checkout-requirement;
 }
+
+world extension-hook {
+  include plugin-base;
+  export hook;
+}
+
+world extension-route {
+  include plugin-base;
+  export route-handler;
+}
+
+world extension-job {
+  include plugin-base;
+  export job-runner;
+}
+
+world extension-calculator {
+  include plugin-base;
+  export calculator;
+}
+
+world extension-checkout {
+  include plugin-base;
+  export checkout-requirement;
+}

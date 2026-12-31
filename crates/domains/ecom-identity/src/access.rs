@@ -45,11 +45,8 @@ pub async fn effective_permissions(tx: &Tx, user_id: Uuid) -> Result<PermissionS
 }
 
 fn set_union(mut left: PermissionSet, right: PermissionSet) -> PermissionSet {
-    // PermissionSet has no public union helper yet; rebuild from require checks on known keys.
-    for key in ecom_kernel::permissions::FOUNDATION_ADMIN_KEYS {
-        if right
-            .contains(&ecom_kernel::permissions::PermissionKey::from_static(key))
-        {
+    for key in right.keys() {
+        if ecom_kernel::permissions::catalog_contains(key) {
             left.insert(key);
         }
     }

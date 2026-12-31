@@ -39,6 +39,11 @@ fn main() {
         "ecom_fixture_extension.wasm",
         &[],
     );
+    build_fixture_guest(
+        &fixtures.join("extension-hook"),
+        "ecom_fixture_hook.wasm",
+        &[],
+    );
     build_guest(&repo, "acme.desk", "acme_desk.wasm");
 }
 

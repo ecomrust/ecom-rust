@@ -33,10 +33,23 @@ path = "/ping"
 access = "public"
 
 [[routes]]
+id = "store_account"
+surface = "store"
+method = "GET"
+path = "/account"
+
+[[routes]]
 id = "enqueue"
 surface = "admin"
 method = "POST"
 path = "/enqueue"
+permission = "write_acme.points"
+
+[[routes]]
+id = "enqueue_fail"
+surface = "admin"
+method = "POST"
+path = "/enqueue-fail"
 permission = "write_acme.points"
 
 [[jobs]]

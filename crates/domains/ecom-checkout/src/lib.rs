@@ -1139,7 +1139,8 @@ async fn read_body(
     let dialect = tx.dialect();
     let completed_at = ecom_db::dialect::rfc3339_expr(dialect, "c.completed_at");
     let sql = format!(
-        "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.total, c.total_quantity, \
+        "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.discount_total, c.manual_discount_total, \
+         c.included_tax_total, c.additional_tax_total, c.total, c.total_quantity, \
          c.delivery_method_id, c.preferred_stock_location_id, c.ship_address_id, c.customer_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
          (SELECT o.id FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id AND c.completed_at IS NOT NULL) AS order_id \
          FROM carts c WHERE c.store_id = $1 AND c.id = $2"
@@ -1156,6 +1157,17 @@ async fn read_body(
     let delivery_method_id = opt_uuid(dialect, &row, "delivery_method_id").map_err(parse_err)?;
     let total = money_text(dialect, &row, "total")?;
     let currency: String = row.try_get("", "currency").map_err(db_err)?;
+    let item_total = money_text(dialect, &row, "item_total")?;
+    let discount_total = sum_money(
+        &money_text(dialect, &row, "discount_total")?,
+        &money_text(dialect, &row, "manual_discount_total")?,
+    );
+    let shipping_total = money_text(dialect, &row, "delivery_total")?;
+    let tax_total = sum_money(
+        &money_text(dialect, &row, "included_tax_total")?,
+        &money_text(dialect, &row, "additional_tax_total")?,
+    );
+    let customer_id = opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?;
     let completed_at: Option<String> = row.try_get("", "completed_at").map_err(db_err)?;
     let channel_id = parse_uuid(dialect, &row, "channel_id").map_err(parse_err)?;
     let catalog = completed_at
@@ -1172,6 +1184,12 @@ async fn read_body(
         &items,
         &total,
         completing,
+        &currency,
+        &item_total,
+        &discount_total,
+        &shipping_total,
+        &tax_total,
+        customer_id,
     )
     .await?;
     let order_id = opt_uuid(dialect, &row, "order_id").map_err(parse_err)?;
@@ -1293,6 +1311,12 @@ async fn evaluate(
     items: &[LineBody],
     total: &str,
     completing: bool,
+    currency: &str,
+    item_total: &str,
+    discount_total: &str,
+    shipping_total: &str,
+    tax_total: &str,
+    customer_id: Option<Uuid>,
 ) -> Result<Vec<RequirementView>, WorkflowError> {
     let mut out = Vec::new();
     if items.is_empty() {
@@ -1347,25 +1371,59 @@ async fn evaluate(
     }
     // Plugin requirements are appended. A plugin cannot drop a core requirement.
     let tenant = TenantContext::new(tx.store_id(), "checkout");
+    let lines: Vec<serde_json::Value> = items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "id": item.id.to_string(),
+                "variant_id": item.variant_id.to_string(),
+                "product_id": item.product_id.to_string(),
+                "sku": item.sku,
+                "name": item.name,
+                "quantity": item.quantity,
+                "unit_price": { "amount": item.price, "currency": currency },
+                "subtotal": { "amount": item.amount, "currency": currency },
+                "discount": { "amount": "0", "currency": currency },
+                "custom_fields": "{}",
+                "metadata": "{}",
+            })
+        })
+        .collect();
     let cart = serde_json::json!({
         "id": cart_id.to_string(),
         "kind": "cart",
-        "currency": "USD",
-        "lines": [],
-        "item_total": { "amount": total, "currency": "USD" },
-        "discount_total": { "amount": "0.00", "currency": "USD" },
-        "shipping_total": { "amount": "0.00", "currency": "USD" },
-        "tax_total": { "amount": "0.00", "currency": "USD" },
-        "total": { "amount": total, "currency": "USD" },
+        "customer_id": customer_id.map(|id| id.to_string()),
+        "email": email,
+        "currency": currency,
+        "lines": lines,
+        "item_total": { "amount": item_total, "currency": currency },
+        "discount_total": { "amount": discount_total, "currency": currency },
+        "shipping_total": { "amount": shipping_total, "currency": currency },
+        "tax_total": { "amount": tax_total, "currency": currency },
+        "total": { "amount": total, "currency": currency },
         "custom_fields": "{}",
         "metadata": "{}",
     });
-    let extra = ports
-        .plugins
-        .checkout_requirements(&tenant, cart, completing)
-        .await
-        .map_err(|err| WorkflowError::new(err.code, err.message))?;
     let enabled = enabled_plugins(tx).await?;
+    let call = ecom_kernel::PluginCall {
+        surface: "store".into(),
+        actor_kind: if customer_id.is_some() {
+            "customer".into()
+        } else {
+            "guest".into()
+        },
+        actor_id: customer_id.map(|id| id.to_string()),
+        currency: currency.to_string(),
+    };
+    let extra = ecom_kernel::with_plugin_call(
+        call,
+        ecom_kernel::with_enabled_plugins(
+            enabled.clone(),
+            ports.plugins.checkout_requirements(&tenant, cart, completing),
+        ),
+    )
+    .await
+    .map_err(|err| WorkflowError::new(err.code, err.message))?;
     for row in extra {
         let code = row.get("code").and_then(|v| v.as_str()).unwrap_or("plugin_required");
         let step = row.get("step").and_then(|v| v.as_str()).unwrap_or("confirm");
@@ -1547,6 +1605,12 @@ fn money_bind(dialect: Dialect, amount: Decimal) -> Result<sea_orm::Value, Workf
             Ok(stored.into())
         }
     }
+}
+
+fn sum_money(left: &str, right: &str) -> String {
+    let left = Decimal::from_str(left).unwrap_or(Decimal::ZERO);
+    let right = Decimal::from_str(right).unwrap_or(Decimal::ZERO);
+    (left + right).normalize().to_string()
 }
 
 fn money_text(

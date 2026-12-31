@@ -13,8 +13,8 @@ impl Hook for FixtureExtension {
 }
 
 impl RouteHandler for FixtureExtension {
-    fn handle(_ctx: CallContext, request: RouteRequest) -> Result<RouteResponse, PluginError> {
-        if request.route_id == "enqueue" {
+    fn handle(ctx: CallContext, request: RouteRequest) -> Result<RouteResponse, PluginError> {
+        if request.route_id == "enqueue" || request.route_id == "enqueue_fail" {
             ecom_plugin_sdk::ecom::plugin::jobs::enqueue(
                 &ecom_plugin_sdk::ecom::plugin::jobs::EnqueueRequest {
                     job: "once".into(),
@@ -25,17 +25,25 @@ impl RouteHandler for FixtureExtension {
             )
             .map_err(|_| PluginError::Unavailable("enqueue failed".into()))?;
         }
+        if request.route_id == "enqueue_fail" {
+            return Err(PluginError::Unavailable("route failed after enqueue".into()));
+        }
         Ok(RouteResponse {
             status: 200,
             headers: Vec::new(),
-            body: Some(format!("{{\"route\":\"{}\"}}", request.route_id)),
+            body: Some(format!(
+                "{{\"route\":\"{}\",\"surface\":\"{:?}\",\"actor\":\"{:?}\",\"currency\":\"{}\"}}",
+                request.route_id, ctx.surface, ctx.actor.kind, ctx.currency
+            )),
         })
     }
 }
 
 impl JobRunner for FixtureExtension {
     fn run(_ctx: CallContext, job: Job) -> Result<JobResult, PluginError> {
-        let _ = job;
+        if job.id.is_empty() || job.id == "job" {
+            return Err(PluginError::Unavailable("job id is missing".into()));
+        }
         Ok(JobResult::Done)
     }
 }
@@ -70,17 +78,38 @@ impl CheckoutRequirement for FixtureExtension {
     fn evaluate(
         _ctx: CallContext,
         _binding: RequirementBinding,
-        _cart: ecom_plugin_sdk::ecom::plugin::types::Purchase,
+        cart: ecom_plugin_sdk::ecom::plugin::types::Purchase,
         _completing: bool,
     ) -> Result<Vec<Requirement>, PluginError> {
-        Ok(vec![Requirement {
+        let mut rows = vec![Requirement {
             step: "payment".into(),
             field: "plugin".into(),
             code: "desk_required".into(),
-            message: "plugin requirement".into(),
+            message: format!("{}:{}", cart.currency, cart.lines.len()),
             line_item_id: None,
             satisfied: false,
-        }])
+        }];
+        if cart.currency == "JPY" {
+            rows.push(Requirement {
+                step: "payment".into(),
+                field: "plugin".into(),
+                code: "cart_seen".into(),
+                message: cart.currency.clone(),
+                line_item_id: None,
+                satisfied: false,
+            });
+        }
+        if !cart.lines.is_empty() {
+            rows.push(Requirement {
+                step: "cart".into(),
+                field: "plugin".into(),
+                code: "lines_seen".into(),
+                message: cart.lines.len().to_string(),
+                line_item_id: None,
+                satisfied: false,
+            });
+        }
+        Ok(rows)
     }
 }
 

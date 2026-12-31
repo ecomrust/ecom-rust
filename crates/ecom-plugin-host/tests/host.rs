@@ -1,6 +1,6 @@
 use ecom_plugin_host::{
     BUNDLED_PLUGINS, BUNDLED_TAX_WASM, DESK_MANIFEST, DESK_WASM, FIXTURE_EXTENSION_WASM,
-    FIXTURE_PAYMENT_WASM, Host, Package, parse_manifest, read_package_dir,
+    FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, Host, Package, parse_manifest, read_package_dir,
 };
 use ecom_test_support::TestDb;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -3969,7 +3969,7 @@ async fn extension_job_runs_once() {
         .plugins()
         .run_plugin_job(
             &tenant,
-            &serde_json::json!({"plugin":"acme.desk","job":"once","payload":{}}),
+            &serde_json::json!({"id":"01900000-0000-7000-8000-000000000001","plugin":"acme.desk","job":"once","payload":{}}),
         )
         .await
         .expect("job");
@@ -4007,4 +4007,201 @@ async fn extension_checkout_requirement_runs_once() {
         .expect("requirements");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["code"], "acme.desk.desk_required");
+}
+
+#[tokio::test]
+async fn disabled_plugin_skips_checkout_and_job() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package_approved(desk_package())
+        .await
+        .expect("desk");
+    let tenant = enable_points(&host, &db, "acme.desk").await;
+    host.disable_for_store(&tenant, "acme.desk")
+        .await
+        .expect("disable");
+    let rows = host
+        .plugins()
+        .checkout_requirements(&tenant, purchase(), false)
+        .await
+        .expect("requirements");
+    assert!(
+        rows.iter()
+            .all(|row| row["code"] != "acme.desk.desk_required"),
+        "{rows:?}"
+    );
+    let err = host
+        .plugins()
+        .run_plugin_job(
+            &tenant,
+            &serde_json::json!({"id":"01900000-0000-7000-8000-000000000002","plugin":"acme.desk","job":"once","payload":{}}),
+        )
+        .await
+        .expect_err("disabled job");
+    assert_ne!(err.message, "done");
+}
+
+#[tokio::test]
+async fn calculator_default_key_does_not_match_flat() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package_approved(extension_package(
+        "acme.points",
+        FIXTURE_EXTENSION_WASM,
+        POINTS_MANIFEST,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.points").await;
+    let err = host
+        .plugins()
+        .compute_calculator(&tenant, "acme.points", "default", purchase())
+        .await
+        .expect_err("default is not the declared key");
+    assert_eq!(err.code, "invalid");
+}
+
+#[tokio::test]
+async fn hook_only_guest_loads() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = include_str!("fixtures/extension-hook/plugin.toml");
+    host.install_package_approved(extension_package(
+        "acme.hook",
+        FIXTURE_HOOK_WASM,
+        manifest,
+    ))
+    .await
+    .expect("hook-only guest");
+    let tenant = enable_points(&host, &db, "acme.hook").await;
+    let out = host
+        .plugins()
+        .dispatch_hook(&tenant, "hook:carts.add_item.validate", serde_json::json!({}))
+        .await
+        .expect("hook");
+    assert_eq!(out["order"], serde_json::json!(["acme.hook"]));
+}
+
+#[tokio::test]
+async fn extension_call_context_follows_the_request() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package_approved(extension_package(
+        "acme.points",
+        FIXTURE_EXTENSION_WASM,
+        POINTS_MANIFEST,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.points").await;
+    let out = ecom_kernel::with_plugin_call(
+        ecom_kernel::PluginCall {
+            surface: "admin".into(),
+            actor_kind: "staff".into(),
+            actor_id: Some("staff-1".into()),
+            currency: "JPY".into(),
+        },
+        host.plugins()
+            .handle_route(&tenant, "acme.points", "admin", "GET", "/ping", None),
+    )
+    .await
+    .expect("route");
+    let body: serde_json::Value =
+        serde_json::from_str(out["body"].as_str().unwrap()).expect("body");
+    assert_eq!(body["currency"], "JPY");
+    assert!(body["surface"].as_str().unwrap().contains("Admin"), "{body}");
+    assert!(body["actor"].as_str().unwrap().contains("Staff"), "{body}");
+}
+
+#[tokio::test]
+async fn failed_route_rolls_back_enqueue() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package_approved(extension_package(
+        "acme.points",
+        FIXTURE_EXTENSION_WASM,
+        POINTS_MANIFEST,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.points").await;
+    let err = host
+        .plugins()
+        .handle_route(
+            &tenant,
+            "acme.points",
+            "admin",
+            "POST",
+            "/enqueue-fail",
+            Some(serde_json::json!({})),
+        )
+        .await
+        .expect_err("route fails");
+    assert!(!err.code.is_empty());
+    let kernel = ecom_kernel::Db::new(db.db().clone());
+    let tx = kernel.begin_read(&tenant).await.expect("tenant read");
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_string(
+            db.db().conn().get_database_backend(),
+            "SELECT name FROM outbox_events WHERE name = 'plugins.run_job'",
+        ))
+        .await
+        .expect("outbox");
+    tx.rollback().await.expect("rollback");
+    assert!(rows.is_empty(), "failed route left a job");
+}
+
+#[tokio::test]
+async fn plugin_job_receives_outbox_id() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package_approved(extension_package(
+        "acme.points",
+        FIXTURE_EXTENSION_WASM,
+        POINTS_MANIFEST,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.points").await;
+    host.plugins()
+        .handle_route(
+            &tenant,
+            "acme.points",
+            "admin",
+            "POST",
+            "/enqueue",
+            Some(serde_json::json!({})),
+        )
+        .await
+        .expect("enqueue");
+    let kernel = ecom_kernel::Db::new(db.db().clone());
+    let tx = kernel.begin_read(&tenant).await.expect("tenant read");
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT payload::text AS payload FROM outbox_events WHERE name = 'plugins.run_job'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT payload FROM outbox_events WHERE name = 'plugins.run_job'"
+        }
+    };
+    let payload: String = tx
+        .conn()
+        .query_one_raw(Statement::from_string(
+            db.db().conn().get_database_backend(),
+            sql,
+        ))
+        .await
+        .expect("query")
+        .expect("row")
+        .try_get("", "payload")
+        .expect("payload");
+    tx.rollback().await.expect("rollback");
+    let payload: serde_json::Value = serde_json::from_str(&payload).expect("json");
+    let id = payload["id"].as_str().expect("outbox id");
+    assert_ne!(id, "job");
+    let plugins = std::sync::Arc::new(host.plugins());
+    let mut jobs = ecom_jobs::Jobs::new(ecom_kernel::Db::new(db.db().clone()));
+    jobs.hold_plugins(plugins);
+    jobs.run_once().await.expect("run job");
 }

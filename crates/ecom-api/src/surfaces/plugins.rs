@@ -6,8 +6,9 @@ use axum::extract::{Path, State};
 use axum::http::Method;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ecom_kernel::TenantContext;
 use ecom_kernel::permissions::PermissionKey;
+use ecom_kernel::{PluginCall, TenantContext};
+use sea_orm::{ConnectionTrait, Statement};
 
 pub async fn dispatch(
     State(state): State<AppState>,
@@ -44,7 +45,34 @@ pub async fn dispatch(
         } else {
             return Err(ApiError::not_found());
         }
+    } else {
+        let access = state
+            .kernel
+            .plugins
+            .plugin_route_access(&plugin, surface, &method, &rest)
+            .unwrap_or_else(|| "customer".into());
+        match access.as_str() {
+            "public" => {}
+            "customer" if auth.customer_id.is_some() => {}
+            "cart" if auth.customer_id.is_some() || auth.cart_token.is_some() => {}
+            "customer" | "cart" | "company" => return Err(ApiError::authentication_required()),
+            _ => return Err(ApiError::authentication_required()),
+        }
     }
+    let currency = store_currency(&state, &tenant).await?;
+    let (actor_kind, actor_id) = if spec.surface == Surface::Admin {
+        if let Some(user_id) = auth.user_id {
+            ("staff", Some(user_id.to_string()))
+        } else if let Some(api_key_id) = auth.api_key_id {
+            ("api-key", Some(api_key_id.to_string()))
+        } else {
+            ("staff", None)
+        }
+    } else if let Some(customer_id) = auth.customer_id {
+        ("customer", Some(customer_id.to_string()))
+    } else {
+        ("guest", None)
+    };
     let body = axum::body::to_bytes(req.into_body(), 256 * 1024)
         .await
         .map_err(|_| ApiError::request_too_large())?;
@@ -53,20 +81,29 @@ pub async fn dispatch(
     } else {
         serde_json::from_slice(&body).ok()
     };
-    let result = state
-        .kernel
-        .plugins
-        .handle_route(&tenant, &plugin, surface, &method, &rest, parsed)
-        .await
-        .map_err(|err| match err.code {
-            "record_not_found" | "route_not_found" => ApiError::not_found(),
-            "access_denied" => ApiError::access_denied(),
-            _ => ApiError::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "plugin_unavailable",
-                "Plugin is unavailable",
-            ),
-        })?;
+    let call = PluginCall {
+        surface: surface.into(),
+        actor_kind: actor_kind.into(),
+        actor_id,
+        currency,
+    };
+    let result = ecom_kernel::with_plugin_call(
+        call,
+        state
+            .kernel
+            .plugins
+            .handle_route(&tenant, &plugin, surface, &method, &rest, parsed),
+    )
+    .await
+    .map_err(|err| match err.code {
+        "record_not_found" | "route_not_found" => ApiError::not_found(),
+        "access_denied" => ApiError::access_denied(),
+        _ => ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "plugin_unavailable",
+            "Plugin is unavailable",
+        ),
+    })?;
     let status = result
         .get("status")
         .and_then(|v| v.as_u64())
@@ -83,4 +120,40 @@ pub async fn dispatch(
         axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::OK);
     let _ = Method::GET;
     Ok(response)
+}
+
+async fn store_currency(state: &AppState, tenant: &TenantContext) -> Result<String, ApiError> {
+    let tx = state
+        .kernel
+        .db
+        .begin_read(tenant)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT currency FROM markets WHERE store_id = $1::uuid AND is_default = TRUE"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT currency FROM markets WHERE store_id = ? AND is_default = 1"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            match tx.dialect() {
+                ecom_db::Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
+                ecom_db::Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
+            },
+            sql,
+            [match tx.dialect() {
+                ecom_db::Dialect::Postgres => tenant.store_id().to_string().into(),
+                ecom_db::Dialect::Sqlite => tenant.store_id().as_bytes().to_vec().into(),
+            }],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    tx.rollback().await.map_err(|_| ApiError::internal())?;
+    Ok(row
+        .and_then(|row| row.try_get::<String>("", "currency").ok())
+        .unwrap_or_else(|| "USD".into()))
 }

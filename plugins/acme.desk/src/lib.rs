@@ -45,7 +45,10 @@ impl RouteHandler for Desk {
 }
 
 impl JobRunner for Desk {
-    fn run(_ctx: CallContext, _job: Job) -> Result<JobResult, PluginError> {
+    fn run(_ctx: CallContext, job: Job) -> Result<JobResult, PluginError> {
+        if job.id.is_empty() || job.id == "job" {
+            return Err(PluginError::Unavailable("job id is missing".into()));
+        }
         Ok(JobResult::Done)
     }
 }
@@ -83,10 +86,10 @@ impl CheckoutRequirement for Desk {
     fn evaluate(
         _ctx: CallContext,
         _binding: RequirementBinding,
-        _cart: ecom_plugin_sdk::ecom::plugin::types::Purchase,
+        cart: ecom_plugin_sdk::ecom::plugin::types::Purchase,
         _completing: bool,
     ) -> Result<Vec<Requirement>, PluginError> {
-        Ok(vec![
+        let mut rows = vec![
             Requirement {
                 step: "payment".into(),
                 field: "desk".into(),
@@ -103,7 +106,28 @@ impl CheckoutRequirement for Desk {
                 line_item_id: None,
                 satisfied: true,
             },
-        ])
+        ];
+        if cart.currency == "JPY" {
+            rows.push(Requirement {
+                step: "payment".into(),
+                field: "desk".into(),
+                code: "cart_seen".into(),
+                message: cart.currency,
+                line_item_id: None,
+                satisfied: false,
+            });
+        }
+        if !cart.lines.is_empty() {
+            rows.push(Requirement {
+                step: "cart".into(),
+                field: "desk".into(),
+                code: "lines_seen".into(),
+                message: cart.lines.len().to_string(),
+                line_item_id: None,
+                satisfied: false,
+            });
+        }
+        Ok(rows)
     }
 }
 
