@@ -43,11 +43,7 @@ jobs:
           rustup target add wasm32-unknown-unknown wasm32-wasip2
           rustc --version
       - name: Install cargo-nextest 0.9.154
-        run: |
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz" | tar zxf - -C "$HOME/.cargo/bin"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/cargo-nextest" nextest --version
+        run: bash .github/scripts/install-nextest.sh
       - name: Build test archive
         run: cargo nextest archive --workspace --profile ci --archive-file nextest-archive.tar.zst
       - name: Check UI crates for WebAssembly
@@ -67,11 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cargo-nextest 0.9.154
-        run: |
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz" | tar zxf - -C "$HOME/.cargo/bin"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/cargo-nextest" nextest --version
+        run: bash .github/scripts/install-nextest.sh
       - name: Download test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -102,11 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cargo-nextest 0.9.154
-        run: |
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz" | tar zxf - -C "$HOME/.cargo/bin"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/cargo-nextest" nextest --version
+        run: bash .github/scripts/install-nextest.sh
       - name: Require PostgreSQL 18
         run: |
           sudo apt-get update
@@ -141,11 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cargo-nextest 0.9.154
-        run: |
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz" | tar zxf - -C "$HOME/.cargo/bin"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/cargo-nextest" nextest --version
+        run: bash .github/scripts/install-nextest.sh
       - name: Download test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -176,11 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cargo-nextest 0.9.154
-        run: |
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz" | tar zxf - -C "$HOME/.cargo/bin"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/cargo-nextest" nextest --version
+        run: bash .github/scripts/install-nextest.sh
       - name: Require PostgreSQL 18
         run: |
           sudo apt-get update
