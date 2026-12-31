@@ -262,6 +262,24 @@ pub async fn drop_plugin_definitions(
     conn.execute_raw(Statement::from_sql_and_values(backend, values, value_binds))
         .await
         .map_err(|e| e.to_string())?;
+    let choices = match dialect {
+        ecom_db::Dialect::Postgres => {
+            "DELETE FROM custom_field_choices WHERE store_id = $1::uuid AND definition_id IN \
+             (SELECT id FROM custom_field_definitions WHERE store_id = $1::uuid AND plugin_id = $2)"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "DELETE FROM custom_field_choices WHERE store_id = ? AND definition_id IN \
+             (SELECT id FROM custom_field_definitions WHERE store_id = ? AND plugin_id = ?)"
+        }
+    };
+    let mut choice_binds = vec![uuid_val(dialect, store_id)];
+    if dialect == ecom_db::Dialect::Sqlite {
+        choice_binds.push(uuid_val(dialect, store_id));
+    }
+    choice_binds.push(plugin_id.into());
+    conn.execute_raw(Statement::from_sql_and_values(backend, choices, choice_binds))
+        .await
+        .map_err(|e| e.to_string())?;
     let sql = match dialect {
         ecom_db::Dialect::Postgres => {
             "DELETE FROM custom_field_definitions WHERE store_id = $1::uuid AND plugin_id = $2"

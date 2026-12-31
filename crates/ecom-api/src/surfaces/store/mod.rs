@@ -238,8 +238,12 @@ pub async fn product_show(
     let types = ecom_catalog::product_option_types(&tx, &product)
         .await
         .map_err(ApiError::from_workflow)?;
+    let extensions = ecom_kernel::custom_fields::load_extensions(&tx, "product", product.id)
+        .await
+        .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     let mut body = store_product_json(&state, &product);
+    body["extensions"] = extensions;
     body["variants"] = product
         .variants
         .iter()

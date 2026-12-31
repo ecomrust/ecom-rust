@@ -216,14 +216,30 @@ pub async fn apply_migrations(
     plugin_key: &str,
     version_id: Uuid,
 ) -> Result<(), HostError> {
-    if package.migrations.is_empty() {
-        return Ok(());
-    }
     let ddl = ddl_pool(pool).await?;
     let backend = backend(ddl.dialect());
     let installation = installation_row(&ddl, plugin_key).await?;
     let previous = previous_installed(&ddl, installation.0, version_id).await?;
-    let applied = applied_migrations(&ddl, installation.0).await?;
+    let mut applied = applied_migrations(&ddl, installation.0).await?;
+    if !applied.is_empty() {
+        for (sequence, name, digest) in &applied {
+            let Some((pkg_name, source)) = package.migrations.get((*sequence as usize).saturating_sub(1)) else {
+                return Err(HostError::new(
+                    "invalid_package",
+                    "plugin package is missing a previously applied migration",
+                ));
+            };
+            if pkg_name != name || checksum(source.as_bytes()) != *digest {
+                return Err(HostError::new(
+                    "invalid_package",
+                    format!("plugin migration {name} does not match the applied checksum"),
+                ));
+            }
+        }
+    }
+    if package.migrations.is_empty() {
+        return Ok(());
+    }
     for (index, (name, source)) in package.migrations.iter().enumerate() {
         let sequence = (index as i32) + 1;
         let digest = checksum(source.as_bytes());
@@ -284,7 +300,7 @@ pub async fn apply_migrations(
                 uuid_val(ddl.dialect(), version_id),
                 sequence.into(),
                 name.clone().into(),
-                digest.into(),
+                digest.clone().into(),
                 serde_json::to_string(operations_json)
                     .unwrap_or_else(|_| "\"\"".into())
                     .into(),
@@ -296,6 +312,7 @@ pub async fn apply_migrations(
         tx.commit()
             .await
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        applied.push((sequence, name.clone(), digest));
     }
     Ok(())
 }
@@ -623,6 +640,13 @@ fn read_uuid(
     }
 }
 
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 pub fn placeholder(dialect: ecom_db::Dialect, index: usize) -> String {
     match dialect {
         ecom_db::Dialect::Postgres => format!("${index}"),
@@ -666,8 +690,23 @@ pub fn predicate_sql(
                     format!("{column} {op} ({})", marks.join(", "))
                 }
                 other => {
-                    binds.push(bind_value(dialect, &condition.value)?);
-                    let mark = placeholder(dialect, binds.len());
+                    let mark = {
+                        if matches!(other, storage::Op::StartsWith | storage::Op::Contains) {
+                            let storage::Value::Text(text) = &condition.value else {
+                                return Err(storage_error::Error::Invalid("value"));
+                            };
+                            let escaped = escape_like(text);
+                            let pattern = if other == storage::Op::StartsWith {
+                                format!("{escaped}%")
+                            } else {
+                                format!("%{escaped}%")
+                            };
+                            binds.push(pattern.into());
+                        } else {
+                            binds.push(bind_value(dialect, &condition.value)?);
+                        }
+                        placeholder(dialect, binds.len())
+                    };
                     let op = match other {
                         storage::Op::Eq => "=",
                         storage::Op::Ne => "<>",
@@ -675,11 +714,10 @@ pub fn predicate_sql(
                         storage::Op::Lte => "<=",
                         storage::Op::Gt => ">",
                         storage::Op::Gte => ">=",
-                        storage::Op::StartsWith | storage::Op::Contains => "LIKE",
                         _ => "=",
                     };
                     if matches!(other, storage::Op::StartsWith | storage::Op::Contains) {
-                        format!("{column} LIKE {mark}")
+                        format!("{column} LIKE {mark} ESCAPE '\\'")
                     } else {
                         format!("{column} {op} {mark}")
                     }

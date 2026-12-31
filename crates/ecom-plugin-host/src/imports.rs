@@ -453,12 +453,7 @@ impl storage::Host for CallState {
         &mut self,
         query: storage::AggregateQuery,
     ) -> Result<Vec<storage::Row>, HostError> {
-        let _ = query;
-        let call = self.call()?;
-        if !call.granted("storage", "") {
-            return Err(denied("storage"));
-        }
-        Ok(Vec::new())
+        storage_aggregate(self, query).await
     }
 
     async fn insert(
@@ -470,7 +465,7 @@ impl storage::Host for CallState {
     }
 
     async fn upsert(&mut self, query: storage::UpsertQuery) -> Result<Vec<storage::Row>, HostError> {
-        storage_insert(self, query.table, query.rows).await
+        storage_upsert(self, query).await
     }
 
     async fn update(&mut self, query: storage::UpdateQuery) -> Result<u64, HostError> {
@@ -490,24 +485,7 @@ impl storage::Host for CallState {
         &mut self,
         statements: Vec<storage::Statement>,
     ) -> Result<Vec<u64>, HostError> {
-        let mut out = Vec::new();
-        for statement in statements {
-            match statement {
-                storage::Statement::Insert((table, rows)) => {
-                    let inserted = storage_insert(self, table, rows).await?;
-                    out.push(inserted.len() as u64);
-                }
-                storage::Statement::Update(query) => out.push(storage_update(self, query).await?),
-                storage::Statement::Delete((table, filter, limit)) => {
-                    out.push(storage_delete(self, table, filter, limit).await?)
-                }
-                storage::Statement::Upsert(query) => {
-                    let inserted = storage_insert(self, query.table, query.rows).await?;
-                    out.push(inserted.len() as u64);
-                }
-            }
-        }
-        Ok(out)
+        storage_batch(self, statements).await
     }
 }
 
@@ -606,6 +584,20 @@ async fn storage_insert(
         .begin(&tenant)
         .await
         .map_err(|_| unavailable("plugin table could not be written"))?;
+    let written = insert_rows(&tx, dialect, &tenant, &table, rows).await?;
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    Ok(written)
+}
+
+async fn insert_rows(
+    tx: &ecom_kernel::Tx,
+    dialect: ecom_db::Dialect,
+    tenant: &ecom_kernel::TenantContext,
+    table: &crate::plugin_data::TableSchema,
+    rows: Vec<storage::Row>,
+) -> Result<Vec<storage::Row>, HostError> {
     let mut written = Vec::new();
     for row in rows {
         let id = uuid::Uuid::now_v7();
@@ -675,9 +667,6 @@ async fn storage_insert(
         out.push(("id".into(), storage::Value::Id(id.to_string())));
         written.push(out);
     }
-    tx.commit()
-        .await
-        .map_err(|_| unavailable("plugin table could not be written"))?;
     Ok(written)
 }
 
@@ -711,13 +700,17 @@ async fn storage_update(
     }
     binds.push(crate::plugin_data::uuid_val(dialect, tenant.store_id()));
     let store_mark = crate::plugin_data::placeholder(dialect, binds.len());
+    binds.push(crate::plugin_data::uuid_val(dialect, tenant.store_id()));
+    let store_mark_inner = crate::plugin_data::placeholder(dialect, binds.len());
     let filter = crate::plugin_data::predicate_sql(dialect, &table, &query.filter, &mut binds)
         .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    let limit = if query.limit == 0 { 1 } else { query.limit };
+    let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
     let sql = format!(
-        "UPDATE {} SET {} WHERE store_id = {store_mark}{} AND ({filter})",
-        table.physical,
+        "UPDATE {physical} SET {} WHERE store_id = {store_mark}{cast} AND id IN (\
+         SELECT id FROM {physical} WHERE store_id = {store_mark_inner}{cast} AND ({filter}) LIMIT {limit})",
         sets.join(", "),
-        if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" },
+        physical = table.physical,
     );
     let db = ecom_kernel::Db::new(pool);
     let tx = db
@@ -743,21 +736,27 @@ async fn storage_delete(
     state: &mut CallState,
     table_name: String,
     filter: storage::Predicate,
-    _limit: u32,
+    limit: u32,
 ) -> Result<u64, HostError> {
     if filter.is_empty() {
         return Err(invalid("filter", "delete requires a predicate"));
     }
     let (table, pool, tenant) = storage_table(state, &table_name).await?;
     let dialect = pool.dialect();
-    let mut binds = vec![crate::plugin_data::uuid_val(dialect, tenant.store_id())];
+    let mut binds = vec![
+        crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+        crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+    ];
     let pred = crate::plugin_data::predicate_sql(dialect, &table, &filter, &mut binds)
         .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    let limit = if limit == 0 { 1 } else { limit };
+    let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
     let sql = format!(
-        "DELETE FROM {} WHERE store_id = {}{} AND ({pred})",
-        table.physical,
+        "DELETE FROM {physical} WHERE store_id = {}{cast} AND id IN (\
+         SELECT id FROM {physical} WHERE store_id = {}{cast} AND ({pred}) LIMIT {limit})",
         crate::plugin_data::placeholder(dialect, 1),
-        if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" }
+        crate::plugin_data::placeholder(dialect, 2),
+        physical = table.physical,
     );
     let db = ecom_kernel::Db::new(pool);
     let tx = db
@@ -814,6 +813,451 @@ fn read_cell(
             .map(storage::Value::Text)
             .unwrap_or(storage::Value::Null),
     }
+}
+
+async fn storage_upsert(
+    state: &mut CallState,
+    query: storage::UpsertQuery,
+) -> Result<Vec<storage::Row>, HostError> {
+    if query.conflict.is_empty() {
+        return Err(invalid("conflict", "upsert needs conflict columns"));
+    }
+    let (table, pool, tenant) = storage_table(state, &query.table).await?;
+    for column in query.conflict.iter().chain(query.update.iter()) {
+        if !table.columns.contains_key(column) {
+            return Err(invalid("conflict", "unknown column"));
+        }
+    }
+    let dialect = pool.dialect();
+    let db = ecom_kernel::Db::new(pool);
+    let tx = db
+        .begin(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    let mut written = Vec::new();
+    for row in &query.rows {
+        let id = uuid::Uuid::now_v7();
+        let mut columns = vec!["id".to_string(), "store_id".to_string()];
+        let mut binds = vec![
+            crate::plugin_data::uuid_val(dialect, id),
+            crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+        ];
+        for (column, value) in row {
+            if matches!(column.as_str(), "id" | "store_id" | "created_at" | "updated_at") {
+                return Err(invalid("row", "reserved column"));
+            }
+            if !table.columns.contains_key(column) {
+                return Err(invalid("row", "unknown column"));
+            }
+            columns.push(column.clone());
+            binds.push(
+                crate::plugin_data::bind_value(dialect, value)
+                    .map_err(|_| invalid("row", "value is invalid"))?,
+            );
+        }
+        let now = match dialect {
+            ecom_db::Dialect::Postgres => "now()",
+            ecom_db::Dialect::Sqlite => "datetime('now')",
+        };
+        let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
+        let mut sql = format!(
+            "INSERT INTO {} (id, store_id, created_at, updated_at",
+            table.physical
+        );
+        for column in columns.iter().skip(2) {
+            sql.push_str(", ");
+            sql.push_str(column);
+        }
+        sql.push_str(&format!(
+            ") VALUES ({}{cast}, {}{cast}, {now}, {now}",
+            crate::plugin_data::placeholder(dialect, 1),
+            crate::plugin_data::placeholder(dialect, 2)
+        ));
+        for i in 3..=binds.len() {
+            sql.push_str(", ");
+            sql.push_str(&crate::plugin_data::placeholder(dialect, i));
+        }
+        sql.push(')');
+        let mut conflict = vec!["store_id".to_string()];
+        conflict.extend(query.conflict.iter().cloned());
+        sql.push_str(&format!(" ON CONFLICT ({}) DO UPDATE SET ", conflict.join(", ")));
+        let updates = if query.update.is_empty() {
+            query.conflict.clone()
+        } else {
+            query.update.clone()
+        };
+        let sets = updates
+            .iter()
+            .map(|column| format!("{column} = excluded.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&sets);
+        sql.push_str(", updated_at = ");
+        sql.push_str(now);
+        tx.conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                crate::plugin_data::backend(dialect),
+                sql,
+                binds,
+            ))
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        written.push(row.clone());
+    }
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    Ok(written)
+}
+
+async fn storage_aggregate(
+    state: &mut CallState,
+    query: storage::AggregateQuery,
+) -> Result<Vec<storage::Row>, HostError> {
+    let (table, pool, tenant) = storage_table(state, &query.table).await?;
+    if query.aggregates.is_empty() {
+        return Err(invalid("aggregates", "aggregate needs a function"));
+    }
+    let dialect = pool.dialect();
+    let mut select = Vec::new();
+    for column in &query.group_by {
+        if !table.columns.contains_key(column) {
+            return Err(invalid("group", "unknown column"));
+        }
+        select.push(column.clone());
+    }
+    for aggregate in &query.aggregates {
+        let func = match aggregate.function {
+            storage::AggregateFn::Count => "COUNT",
+            storage::AggregateFn::Sum => "SUM",
+            storage::AggregateFn::Min => "MIN",
+            storage::AggregateFn::Max => "MAX",
+            storage::AggregateFn::Avg => "AVG",
+        };
+        let expr = match &aggregate.column {
+            Some(column) if table.columns.contains_key(column) => format!("{func}({column})"),
+            Some(_) => return Err(invalid("aggregates", "unknown column")),
+            None if aggregate.function == storage::AggregateFn::Count => "COUNT(*)".into(),
+            None => return Err(invalid("aggregates", "aggregate needs a column")),
+        };
+        select.push(format!("{expr} AS {}", aggregate.alias));
+    }
+    let mut binds = vec![crate::plugin_data::uuid_val(dialect, tenant.store_id())];
+    let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
+    let mut sql = format!(
+        "SELECT {} FROM {} WHERE store_id = {}{cast}",
+        select.join(", "),
+        table.physical,
+        crate::plugin_data::placeholder(dialect, 1)
+    );
+    let filter = crate::plugin_data::predicate_sql(dialect, &table, &query.filter, &mut binds)
+        .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    if !filter.is_empty() {
+        sql.push_str(" AND (");
+        sql.push_str(&filter);
+        sql.push(')');
+    }
+    if !query.group_by.is_empty() {
+        sql.push_str(" GROUP BY ");
+        sql.push_str(&query.group_by.join(", "));
+    }
+    let limit = if query.limit == 0 { 50 } else { query.limit.min(200) };
+    sql.push_str(&format!(" LIMIT {limit}"));
+    let db = ecom_kernel::Db::new(pool);
+    let tx = db
+        .begin_read(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be read"))?;
+    let rows = tx
+        .conn()
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            crate::plugin_data::backend(dialect),
+            sql,
+            binds,
+        ))
+        .await
+        .map_err(|e| unavailable(&e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be read"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut cells = Vec::new();
+        for column in &query.group_by {
+            cells.push((
+                column.clone(),
+                read_cell(
+                    dialect,
+                    &row,
+                    column,
+                    table.columns.get(column).map(String::as_str).unwrap_or("text"),
+                ),
+            ));
+        }
+        for aggregate in &query.aggregates {
+            let value = if aggregate.function == storage::AggregateFn::Count {
+                row.try_get::<i64>("", aggregate.alias.as_str())
+                    .map(storage::Value::Integer)
+                    .unwrap_or(storage::Value::Null)
+            } else {
+                row.try_get::<i64>("", aggregate.alias.as_str())
+                    .map(storage::Value::Integer)
+                    .or_else(|_| {
+                        row.try_get::<String>("", aggregate.alias.as_str())
+                            .map(storage::Value::Text)
+                    })
+                    .unwrap_or(storage::Value::Null)
+            };
+            cells.push((aggregate.alias.clone(), value));
+        }
+        out.push(cells);
+    }
+    Ok(out)
+}
+
+async fn storage_batch(
+    state: &mut CallState,
+    statements: Vec<storage::Statement>,
+) -> Result<Vec<u64>, HostError> {
+    let call = state.call()?;
+    if !call.granted("storage", "") {
+        return Err(denied("storage"));
+    }
+    let tenant = call.tenant.clone();
+    let pool = call.pool.clone();
+    let plugin = call.manifest.id.clone();
+    let schema = crate::plugin_data::plugin_schema(&pool, &plugin)
+        .await
+        .map_err(|err| unavailable(&err.message))?;
+    let db = ecom_kernel::Db::new(pool.clone());
+    let tx = db
+        .begin(&tenant)
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    let mut out = Vec::new();
+    for statement in statements {
+        let result = batch_statement(&tx, pool.dialect(), &tenant, &schema, statement).await;
+        match result {
+            Ok(count) => out.push(count),
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("plugin table could not be written"))?;
+    Ok(out)
+}
+
+async fn batch_statement(
+    tx: &ecom_kernel::Tx,
+    dialect: ecom_db::Dialect,
+    tenant: &ecom_kernel::TenantContext,
+    schema: &[crate::plugin_data::TableSchema],
+    statement: storage::Statement,
+) -> Result<u64, HostError> {
+    match statement {
+        storage::Statement::Insert((table, rows)) => {
+            let table = crate::plugin_data::resolve_table(schema, &table)
+                .map_err(|_| denied("table is not in this plugin schema"))?
+                .clone();
+            Ok(insert_rows(tx, dialect, tenant, &table, rows).await?.len() as u64)
+        }
+        storage::Statement::Update(query) => {
+            if query.filter.is_empty() {
+                return Err(invalid("filter", "update requires a predicate"));
+            }
+            run_update(tx, dialect, tenant, schema, query).await
+        }
+        storage::Statement::Delete((table, filter, limit)) => {
+            run_delete(tx, dialect, tenant, schema, table, filter, limit).await
+        }
+        storage::Statement::Upsert(query) => {
+            run_upsert(tx, dialect, tenant, schema, query).await
+        }
+    }
+}
+
+async fn run_update(
+    tx: &ecom_kernel::Tx,
+    dialect: ecom_db::Dialect,
+    tenant: &ecom_kernel::TenantContext,
+    schema: &[crate::plugin_data::TableSchema],
+    query: storage::UpdateQuery,
+) -> Result<u64, HostError> {
+    let table = crate::plugin_data::resolve_table(schema, &query.table)
+        .map_err(|_| denied("table is not in this plugin schema"))?;
+    let mut sets = Vec::new();
+    let mut binds = Vec::new();
+    for assignment in &query.set {
+        if !table.columns.contains_key(&assignment.column) {
+            return Err(invalid("set", "unknown column"));
+        }
+        binds.push(
+            crate::plugin_data::bind_value(dialect, &assignment.value)
+                .map_err(|_| invalid("set", "value is invalid"))?,
+        );
+        sets.push(format!(
+            "{} = {}",
+            assignment.column,
+            crate::plugin_data::placeholder(dialect, binds.len())
+        ));
+    }
+    binds.push(crate::plugin_data::uuid_val(dialect, tenant.store_id()));
+    let store_mark = crate::plugin_data::placeholder(dialect, binds.len());
+    binds.push(crate::plugin_data::uuid_val(dialect, tenant.store_id()));
+    let store_mark_inner = crate::plugin_data::placeholder(dialect, binds.len());
+    let filter = crate::plugin_data::predicate_sql(dialect, table, &query.filter, &mut binds)
+        .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    let limit = if query.limit == 0 { 1 } else { query.limit };
+    let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
+    let sql = format!(
+        "UPDATE {physical} SET {} WHERE store_id = {store_mark}{cast} AND id IN (\
+         SELECT id FROM {physical} WHERE store_id = {store_mark_inner}{cast} AND ({filter}) LIMIT {limit})",
+        sets.join(", "),
+        physical = table.physical,
+    );
+    let result = tx
+        .conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::plugin_data::backend(dialect),
+            sql,
+            binds,
+        ))
+        .await
+        .map_err(|e| unavailable(&e.to_string()))?;
+    Ok(result.rows_affected())
+}
+
+async fn run_delete(
+    tx: &ecom_kernel::Tx,
+    dialect: ecom_db::Dialect,
+    tenant: &ecom_kernel::TenantContext,
+    schema: &[crate::plugin_data::TableSchema],
+    table_name: String,
+    filter: storage::Predicate,
+    limit: u32,
+) -> Result<u64, HostError> {
+    if filter.is_empty() {
+        return Err(invalid("filter", "delete requires a predicate"));
+    }
+    let table = crate::plugin_data::resolve_table(schema, &table_name)
+        .map_err(|_| denied("table is not in this plugin schema"))?;
+    let mut binds = vec![
+        crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+        crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+    ];
+    let pred = crate::plugin_data::predicate_sql(dialect, table, &filter, &mut binds)
+        .map_err(|_| invalid("filter", "predicate is invalid"))?;
+    let limit = if limit == 0 { 1 } else { limit };
+    let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
+    let sql = format!(
+        "DELETE FROM {physical} WHERE store_id = {}{cast} AND id IN (\
+         SELECT id FROM {physical} WHERE store_id = {}{cast} AND ({pred}) LIMIT {limit})",
+        crate::plugin_data::placeholder(dialect, 1),
+        crate::plugin_data::placeholder(dialect, 2),
+        physical = table.physical,
+    );
+    let result = tx
+        .conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            crate::plugin_data::backend(dialect),
+            sql,
+            binds,
+        ))
+        .await
+        .map_err(|e| unavailable(&e.to_string()))?;
+    Ok(result.rows_affected())
+}
+
+async fn run_upsert(
+    tx: &ecom_kernel::Tx,
+    dialect: ecom_db::Dialect,
+    tenant: &ecom_kernel::TenantContext,
+    schema: &[crate::plugin_data::TableSchema],
+    query: storage::UpsertQuery,
+) -> Result<u64, HostError> {
+    let table = crate::plugin_data::resolve_table(schema, &query.table)
+        .map_err(|_| denied("table is not in this plugin schema"))?
+        .clone();
+    let db_rows = storage_upsert_rows(tx, dialect, tenant, &table, query).await?;
+    Ok(db_rows)
+}
+
+async fn storage_upsert_rows(
+    tx: &ecom_kernel::Tx,
+    dialect: ecom_db::Dialect,
+    tenant: &ecom_kernel::TenantContext,
+    table: &crate::plugin_data::TableSchema,
+    query: storage::UpsertQuery,
+) -> Result<u64, HostError> {
+    let mut count = 0;
+    for row in &query.rows {
+        let id = uuid::Uuid::now_v7();
+        let mut columns = vec!["id".to_string(), "store_id".to_string()];
+        let mut binds = vec![
+            crate::plugin_data::uuid_val(dialect, id),
+            crate::plugin_data::uuid_val(dialect, tenant.store_id()),
+        ];
+        for (column, value) in row {
+            columns.push(column.clone());
+            binds.push(
+                crate::plugin_data::bind_value(dialect, value)
+                    .map_err(|_| invalid("row", "value is invalid"))?,
+            );
+        }
+        let now = match dialect {
+            ecom_db::Dialect::Postgres => "now()",
+            ecom_db::Dialect::Sqlite => "datetime('now')",
+        };
+        let cast = if dialect == ecom_db::Dialect::Postgres { "::uuid" } else { "" };
+        let mut sql = format!(
+            "INSERT INTO {} (id, store_id, created_at, updated_at",
+            table.physical
+        );
+        for column in columns.iter().skip(2) {
+            sql.push_str(", ");
+            sql.push_str(column);
+        }
+        sql.push_str(&format!(
+            ") VALUES ({}{cast}, {}{cast}, {now}, {now}",
+            crate::plugin_data::placeholder(dialect, 1),
+            crate::plugin_data::placeholder(dialect, 2)
+        ));
+        for i in 3..=binds.len() {
+            sql.push_str(", ");
+            sql.push_str(&crate::plugin_data::placeholder(dialect, i));
+        }
+        sql.push(')');
+        let mut conflict = vec!["store_id".to_string()];
+        conflict.extend(query.conflict.iter().cloned());
+        let updates = if query.update.is_empty() {
+            query.conflict.clone()
+        } else {
+            query.update.clone()
+        };
+        let sets = updates
+            .iter()
+            .map(|column| format!("{column} = excluded.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(
+            " ON CONFLICT ({}) DO UPDATE SET {sets}, updated_at = {now}",
+            conflict.join(", ")
+        ));
+        tx.conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                crate::plugin_data::backend(dialect),
+                sql,
+                binds,
+            ))
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 impl events::Host for CallState {

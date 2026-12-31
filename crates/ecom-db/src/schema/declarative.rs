@@ -158,7 +158,12 @@ fn render_one(dialect: Dialect, prefix: &str, operation: &Operation) -> Result<V
                 index_name(&physical, columns)
             )])
         }
-        Operation::WidenColumn { .. } => Ok(Vec::new()),
+        Operation::WidenColumn {
+            table,
+            column,
+            max_length,
+            values,
+        } => widen_column(dialect, prefix, table, column, *max_length, values),
         Operation::DropColumn { table, column } => {
             let physical = physical_table(prefix, table)?;
             ident(column)?;
@@ -223,6 +228,7 @@ fn create_table(
     for column in columns {
         cols.push(column_sql(dialect, column)?);
     }
+    let checks: Vec<ColumnDef> = columns.to_vec();
     cols.push("PRIMARY KEY (store_id, id)".into());
     let mut sql = vec![format!("CREATE TABLE {physical} ({})", cols.join(", "))];
     sql.push(format!(
@@ -230,6 +236,11 @@ fn create_table(
     ));
     for index in indexes {
         sql.push(index_sql(&physical, &index.columns, index.unique)?);
+    }
+    if dialect == Dialect::Postgres {
+        for column in &checks {
+            sql.extend(check_sql(&physical, column)?);
+        }
     }
     if dialect == Dialect::Postgres {
         sql.extend(enable_force_rls_sql(&physical, tenant_predicate()));
@@ -257,6 +268,31 @@ fn column_sql(dialect: Dialect, column: &ColumnDef) -> Result<String, String> {
     if let (Some(min), Some(max)) = (column.check_min, column.check_max) {
         sql.push_str(&format!(" CHECK ({} >= {min} AND {} <= {max})", column.name, column.name));
     }
+    if dialect == Dialect::Sqlite {
+        if let Some(max) = column.max_length {
+            sql.push_str(&format!(" CHECK (length({}) <= {max})", column.name));
+        }
+        if !column.values.is_empty() {
+            let list = column
+                .values
+                .iter()
+                .map(|value| sql_literal(value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(" CHECK ({} IN ({list}))", column.name));
+        }
+    }
+    Ok(sql)
+}
+
+fn check_sql(physical: &str, column: &ColumnDef) -> Result<Vec<String>, String> {
+    let mut sql = Vec::new();
+    if let Some(max) = column.max_length {
+        sql.push(format!(
+            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{}_len CHECK (length({}) <= {max})",
+            column.name, column.name
+        ));
+    }
     if !column.values.is_empty() {
         let list = column
             .values
@@ -264,11 +300,57 @@ fn column_sql(dialect: Dialect, column: &ColumnDef) -> Result<String, String> {
             .map(|value| sql_literal(value))
             .collect::<Vec<_>>()
             .join(", ");
-        sql.push_str(&format!(" CHECK ({} IN ({list}))", column.name));
+        sql.push(format!(
+            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{}_enum CHECK ({} IN ({list}))",
+            column.name, column.name
+        ));
     }
-    if let Some(max) = column.max_length {
-        sql.push_str(&format!(" CHECK (length({}) <= {max})", column.name));
+    Ok(sql)
+}
+
+fn widen_column(
+    dialect: Dialect,
+    prefix: &str,
+    table: &str,
+    column: &str,
+    max_length: Option<u32>,
+    values: &[String],
+) -> Result<Vec<String>, String> {
+    ident(column)?;
+    if max_length.is_none() && values.is_empty() {
+        return Err("widen_column needs a new max length or enum values".into());
     }
+    if dialect == Dialect::Sqlite {
+        return Err("widen_column is not available on sqlite".into());
+    }
+    let physical = physical_table(prefix, table)?;
+    let mut sql = Vec::new();
+    if let Some(max) = max_length {
+        if dialect == Dialect::Postgres {
+            sql.push(format!(
+                "ALTER TABLE {physical} DROP CONSTRAINT IF EXISTS {physical}_{column}_len"
+            ));
+        }
+        sql.push(format!(
+            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{column}_len CHECK (length({column}) <= {max})"
+        ));
+    }
+    if !values.is_empty() {
+        if dialect == Dialect::Postgres {
+            sql.push(format!(
+                "ALTER TABLE {physical} DROP CONSTRAINT IF EXISTS {physical}_{column}_enum"
+            ));
+        }
+        let list = values
+            .iter()
+            .map(|value| sql_literal(value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push(format!(
+            "ALTER TABLE {physical} ADD CONSTRAINT {physical}_{column}_enum CHECK ({column} IN ({list}))"
+        ));
+    }
+    let _ = dialect;
     Ok(sql)
 }
 

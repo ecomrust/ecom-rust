@@ -129,7 +129,8 @@ async fn create_custom_fields(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
             "definition_id {uuid} NOT NULL, \
              value TEXT NOT NULL, \
              label TEXT NOT NULL, \
-             position INTEGER NOT NULL DEFAULT 0"
+             position INTEGER NOT NULL DEFAULT 0, \
+             FOREIGN KEY (store_id, definition_id) REFERENCES custom_field_definitions(store_id, id) ON DELETE CASCADE"
         ),
     )
     .await?;
@@ -156,7 +157,8 @@ async fn create_custom_fields(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
              value {json} NOT NULL, \
              value_text TEXT, \
              value_number {number}, \
-             value_time {ts}"
+             value_time {ts}, \
+             FOREIGN KEY (store_id, definition_id) REFERENCES custom_field_definitions(store_id, id) ON DELETE CASCADE"
         ),
     )
     .await?;

@@ -194,6 +194,11 @@ pub fn package_from_parts(
     })
 }
 
+pub(crate) fn archive_migrations(bytes: &[u8]) -> Result<Vec<(String, String)>, HostError> {
+    let opened = open_archive(bytes)?;
+    migrations_from_files(&opened.files)
+}
+
 pub(crate) fn archive_component(
     bytes: &[u8],
     component_name: &str,

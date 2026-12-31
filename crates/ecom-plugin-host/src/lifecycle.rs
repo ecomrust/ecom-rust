@@ -378,6 +378,7 @@ impl HostInner {
                 persist_install(self, &package, "system", Some(&row.digest), false).await?;
             persist_stored_package(self, &package)?;
             if activated {
+                self.activate_ready_version(&package).await?;
                 self.pending
                     .lock()
                     .expect("pending plugins")
@@ -1312,7 +1313,7 @@ async fn finish_install(
     backend: DatabaseBackend,
     plugin_id: sea_orm::Value,
     version_id: &Uuid,
-    package: &Package,
+    _package: &Package,
     installed_by: &str,
     approve: bool,
     change_id: Uuid,
@@ -1323,20 +1324,8 @@ async fn finish_install(
     if has_requested(conn, backend, version_id).await? {
         return Ok(false);
     }
-    if !package.migrations.is_empty() {
-        // Activate after the install transaction commits so plugin DDL can see the row.
-        return Ok(true);
-    }
-    activate_version(
-        host,
-        conn,
-        backend,
-        plugin_id,
-        version_id,
-        installed_by,
-        change_id,
-    )
-    .await?;
+    let _ = (host, conn, backend, plugin_id, version_id, installed_by, change_id);
+    // Activate after the install transaction commits so plugin DDL can see the row.
     Ok(true)
 }
 
@@ -1951,23 +1940,81 @@ async fn load_version_row(
 fn stored_package_for(host: &HostInner, plugin: &str, version: &str) -> Result<Package, HostError> {
     let dir = stored_package_dir(host, plugin, version);
     if dir.join("plugin.toml").is_file() || dir.join("manifest.toml").is_file() {
-        return crate::package::read_package_dir(&dir);
+        let mut package = crate::package::read_package_dir(&dir)?;
+        verified_migrations(&dir, &mut package)?;
+        return Ok(package);
     }
     crate::package::bundled_package(plugin)
 }
 
+fn verified_migrations(dir: &std::path::Path, package: &mut Package) -> Result<(), HostError> {
+    let archive = dir.join("package.ecompkg");
+    let verified = if archive.is_file() {
+        let bytes = fs::read(&archive).map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        let migrations = crate::package::archive_migrations(&bytes)?;
+        package.archive = Some(bytes);
+        migrations
+    } else {
+        read_migration_snapshot(&dir.join("verified-migrations"))?
+    };
+    if verified != package.migrations {
+        return Err(HostError::new(
+            "invalid_package",
+            "cached plugin migrations no longer match the installed package",
+        ));
+    }
+    package.migrations = verified;
+    Ok(())
+}
+
+fn read_migration_snapshot(dir: &std::path::Path) -> Result<Vec<(String, String)>, HostError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| HostError::new("invalid_package", e.to_string()))? {
+        let entry = entry.map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".toml") {
+            let source = fs::read_to_string(entry.path())
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            files.push((name, source));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
 impl HostInner {
     async fn activate_ready_version(&self, package: &Package) -> Result<(), HostError> {
-        if package.migrations.is_empty() {
-            return Ok(());
-        }
         let backend = match self.pool.dialect() {
             ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
             ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
         };
         let lookup = self.pool.begin_global().await?;
         let version_id = version_id_for(lookup.conn(), backend, &package.manifest.id, &package.manifest.version).await?;
+        let status_sql = if backend == DatabaseBackend::Postgres {
+            "SELECT status FROM plugin_versions WHERE id = $1::uuid"
+        } else {
+            "SELECT status FROM plugin_versions WHERE id = ?"
+        };
+        let status_row = lookup
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                status_sql,
+                [id_value(backend, &version_id)],
+            ))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?
+            .ok_or_else(|| HostError::new("invalid_package", "plugin version was not found"))?;
+        let status: String = status_row
+            .try_get("", "status")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         lookup.commit().await?;
+        if status == "active" {
+            return Ok(());
+        }
         crate::plugin_data::apply_migrations(
             &self.pool,
             package,
@@ -2053,12 +2100,23 @@ fn persist_stored_package(host: &HostInner, package: &Package) -> Result<(), Hos
         .unwrap_or_else(|| "component.wasm".into());
     fs::write(dir.join(component_name), &package.component)
         .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let migrations = dir.join("migrations");
+    let _ = fs::remove_dir_all(&migrations);
     if !package.migrations.is_empty() {
-        let migrations = dir.join("migrations");
         fs::create_dir_all(&migrations)
             .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         for (name, source) in &package.migrations {
             fs::write(migrations.join(name), source)
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        }
+    }
+    let verified = dir.join("verified-migrations");
+    let _ = fs::remove_dir_all(&verified);
+    if !package.migrations.is_empty() {
+        fs::create_dir_all(&verified)
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        for (name, source) in &package.migrations {
+            fs::write(verified.join(name), source)
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         }
     }
@@ -2107,6 +2165,7 @@ fn load_stored_package(host: &HostInner, row: &InstalledRow) -> Result<Package, 
     let dir = stored_package_dir(host, &row.key, &row.version);
     if dir.join("plugin.toml").is_file() || dir.join("manifest.toml").is_file() {
         let mut package = crate::package::read_package_dir(&dir)?;
+        verified_migrations(&dir, &mut package)?;
         package.source_kind = match row.source_kind.as_str() {
             "url" => "url",
             "oci" => "oci",

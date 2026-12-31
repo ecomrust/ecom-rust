@@ -2951,3 +2951,219 @@ async fn custom_field_isolates_stores() {
     assert!(extensions.get("acme.cfiso").is_none(), "{extensions}");
     let _ = fs::remove_dir_all(dir);
 }
+
+const UNIQUE_REVIEW_MIGRATION: &str = r#"
+[[operations]]
+op = "create_table"
+table = "reviews"
+columns = [
+  { name = "body", type = "text", nullable = false },
+]
+indexes = [
+  { columns = ["body"], unique = true },
+]
+"#;
+
+const RATING_MIGRATION: &str = r#"
+[[operations]]
+op = "add_column"
+table = "reviews"
+column = { name = "rating", type = "integer", nullable = true }
+"#;
+
+#[tokio::test]
+async fn plugin_two_migrations_activate() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package_files(
+        "acme.pair",
+        "1.0.0",
+        &[
+            ("0001_reviews.toml", REVIEW_MIGRATION),
+            ("0002_rating.toml", RATING_MIGRATION),
+        ],
+    );
+    host.install_package_approved(package)
+        .await
+        .expect("two migrations");
+    let prefix = table_prefix(&db, "acme.pair").await;
+    assert!(table_exists(&db, &format!("plg_{prefix}__reviews")).await);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_upgrade_without_migrations_refused() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.keep", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package).await.expect("v1");
+    let (dir2, mut next) = data_package("acme.keep", "2.0.0", REVIEW_MIGRATION);
+    next.migrations.clear();
+    next.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge-alt/component.wasm")).to_vec();
+    let err = host
+        .install_package_approved(next)
+        .await
+        .expect_err("missing migrations");
+    assert!(err.message.contains("previously applied"), "{}", err.message);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir2);
+}
+
+#[tokio::test]
+async fn plugin_storage_requires_grant() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.nostore", "1.0.0", REVIEW_MIGRATION);
+    host.install_package(package).await.expect("install");
+    host.deny_capability("acme.nostore", "1.0.0", "storage", "")
+        .await
+        .expect("deny storage");
+    host.grant_capability("acme.nostore", "1.0.0", "custom_fields", "")
+        .await
+        .expect("grant fields");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let denied = probe(&host, &tenant, "acme.nostore", "storage-insert hello").await;
+    assert_eq!(denied, "denied");
+    let _ = fs::remove_dir_all(dir);
+}
+
+async fn storage_case(id: &str, command_setup: &[&str]) -> (TestDb, Host, TenantContext, PathBuf) {
+    storage_case_with(id, REVIEW_MIGRATION, command_setup).await
+}
+
+async fn storage_case_with(
+    id: &str,
+    migration: &str,
+    command_setup: &[&str],
+) -> (TestDb, Host, TenantContext, PathBuf) {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package(id, "1.0.0", migration);
+    host.install_package_approved(package).await.expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    for command in command_setup {
+        let result = probe(&host, &tenant, id, command).await;
+        assert!(result.starts_with("ok:"), "{command}: {result}");
+    }
+    (db, host, tenant, dir)
+}
+
+#[tokio::test]
+async fn plugin_storage_upsert_updates_conflict() {
+    let (_db, host, tenant, dir) =
+        storage_case_with("acme.upsert", UNIQUE_REVIEW_MIGRATION, &[]).await;
+    probe(&host, &tenant, "acme.upsert", "storage-upsert gamma").await;
+    probe(&host, &tenant, "acme.upsert", "storage-upsert gamma").await;
+    let selected = probe(&host, &tenant, "acme.upsert", "storage-select reviews").await;
+    assert_eq!(selected.matches("gamma").count(), 1, "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_aggregate_counts_rows() {
+    let (_db, host, tenant, dir) =
+        storage_case("acme.count", &["storage-insert alpha", "storage-insert beta"]).await;
+    let counted = probe(&host, &tenant, "acme.count", "storage-count").await;
+    assert!(counted.contains('2'), "{counted}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_batch_rolls_back() {
+    let (_db, host, tenant, dir) = storage_case("acme.batch", &[]).await;
+    let failed = probe(&host, &tenant, "acme.batch", "storage-batch-fail").await;
+    assert!(!failed.starts_with("ok:"), "{failed}");
+    let selected = probe(&host, &tenant, "acme.batch", "storage-select reviews").await;
+    assert!(!selected.contains("leftover"), "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_update_and_delete_honor_limit() {
+    let (_db, host, tenant, dir) = storage_case(
+        "acme.limit",
+        &[
+            "storage-insert alpha",
+            "storage-insert alpha",
+            "storage-insert beta",
+            "storage-insert beta",
+        ],
+    )
+    .await;
+    let updated = probe(&host, &tenant, "acme.limit", "storage-update-limit alpha").await;
+    assert!(updated.contains('1'), "{updated}");
+    let deleted = probe(&host, &tenant, "acme.limit", "storage-delete-limit beta").await;
+    assert!(deleted.contains('1'), "{deleted}");
+    let selected = probe(&host, &tenant, "acme.limit", "storage-select reviews").await;
+    assert_eq!(selected.matches("updated").count(), 1, "{selected}");
+    assert_eq!(selected.matches("beta").count(), 1, "{selected}");
+    let prefixed = probe(&host, &tenant, "acme.limit", "storage-prefix up").await;
+    assert!(prefixed.contains("updated"), "{prefixed}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_disable_hides_custom_fields_and_purge_drops_them() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let product = seed_product(&db, stores.store_a).await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.purgecf", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package).await.expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    host.enable_for_store(&tenant, "acme.purgecf")
+        .await
+        .expect("enable");
+    probe(
+        &host,
+        &tenant,
+        "acme.purgecf",
+        &format!("custom-set {product} soft"),
+    )
+    .await;
+    host.disable_for_store(&tenant, "acme.purgecf")
+        .await
+        .expect("disable");
+    let hidden = host
+        .record_extensions(&tenant, "product", product)
+        .await
+        .expect("hidden");
+    assert!(hidden.get("acme.purgecf").is_none(), "{hidden}");
+    host.uninstall("acme.purgecf").await.expect("uninstall");
+    host.purge("acme.purgecf").await.expect("purge");
+    let prefix = table_prefix(&db, "acme.purgecf").await;
+    assert!(!table_exists(&db, &format!("plg_{prefix}__reviews")).await);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cached_migration_tamper_refuses_approve() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let cache = std::env::temp_dir().join(format!("ecom-plugin-cache-tamper-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&cache);
+    host.set_cache_dir(&cache);
+    let (dir, package) = data_package("acme.tamper", "1.0.0", REVIEW_MIGRATION);
+    host.install_package(package).await.expect("pending");
+    let cached = cache
+        .join("plugins")
+        .join("acme.tamper")
+        .join("1.0.0")
+        .join("migrations")
+        .join("0001_reviews.toml");
+    fs::write(
+        &cached,
+        "[[operations]]\nop = \"create_table\"\ntable = \"stolen\"\ncolumns = [{ name = \"body\", type = \"text\", nullable = false }]\n",
+    )
+    .unwrap();
+    let err = host
+        .approve("acme.tamper", "1.0.0")
+        .await
+        .expect_err("tampered cache");
+    assert!(err.message.contains("no longer match"), "{}", err.message);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(cache);
+}

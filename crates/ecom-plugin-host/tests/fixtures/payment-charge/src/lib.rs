@@ -287,6 +287,77 @@ mod probe {
                 show(data::set_custom_field("product", id, "note", Some(&encoded)))
             }
             "custom-get" => show(data::get_custom_fields("product", &[arg.into()])),
+            "storage-upsert" => show(storage::upsert(&storage::UpsertQuery {
+                table: "reviews".into(),
+                conflict: vec!["body".into()],
+                rows: vec![vec![("body".into(), storage::Value::Text(arg.into()))]],
+                update: vec!["body".into()],
+            })),
+            "storage-count" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Count,
+                    column: None,
+                    alias: "n".into(),
+                }],
+                limit: 10,
+            })),
+            "storage-batch-fail" => show(storage::batch(&[
+                storage::Statement::Insert((
+                    "reviews".into(),
+                    vec![vec![("body".into(), storage::Value::Text("leftover".into()))]],
+                )),
+                storage::Statement::Update(storage::UpdateQuery {
+                    table: "reviews".into(),
+                    filter: vec![],
+                    set: vec![storage::Assignment {
+                        column: "body".into(),
+                        value: storage::Value::Text("x".into()),
+                    }],
+                    add: vec![],
+                    limit: 1,
+                }),
+            ])),
+            "storage-update-limit" => show(storage::update(&storage::UpdateQuery {
+                table: "reviews".into(),
+                filter: vec![vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::Eq,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                set: vec![storage::Assignment {
+                    column: "body".into(),
+                    value: storage::Value::Text("updated".into()),
+                }],
+                add: vec![],
+                limit: 1,
+            })),
+            "storage-delete-limit" => show(storage::delete(
+                "reviews",
+                &[vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::Eq,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                1,
+            )),
+            "storage-prefix" => show(storage::select(&storage::SelectQuery {
+                table: "reviews".into(),
+                columns: vec!["body".into()],
+                filter: vec![vec![storage::Condition {
+                    column: "body".into(),
+                    op: storage::Op::StartsWith,
+                    value: storage::Value::Text(arg.into()),
+                    values: vec![],
+                }]],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
             _ => return None,
         })
     }

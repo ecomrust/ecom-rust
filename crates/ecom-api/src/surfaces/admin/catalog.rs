@@ -276,10 +276,12 @@ pub async fn products_index(
     let rows = list_products(&tx, &state.kernel.ports, search)
         .await
         .map_err(ApiError::from_workflow)?;
+    let mut data = Vec::new();
+    for row in rows {
+        data.push(product_body_with_fields(&tx, row).await?);
+    }
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(ListBody {
-        data: rows.into_iter().map(product_body).collect(),
-    }))
+    Ok(Json(ListBody { data }))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products", responses((status = 201, description = "Product created")), tag = "admin")]
@@ -307,8 +309,9 @@ pub async fn products_create(
     )
     .await
     .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, created).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok((StatusCode::CREATED, Json(product_body(created))))
+    Ok((StatusCode::CREATED, Json(body)))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/products/{id}", responses((status = 200, description = "Product")), tag = "admin")]
@@ -358,8 +361,9 @@ pub async fn products_update(
     )
     .await
     .map_err(ApiError::from_workflow)?;
+    let body = product_body_with_fields(&tx, product).await?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(product_body(product)))
+    Ok(Json(body))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/products/{id}/variants", responses((status = 201, description = "Variant created")), tag = "admin")]
