@@ -9,6 +9,12 @@ fn skip_unless_postgres() -> bool {
     test_dialect() != ecom_test_support::Dialect::Postgres
 }
 
+fn ecom_bin() -> std::ffi::OsString {
+    std::env::var_os("CARGO_BIN_EXE_ecom")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_ecom"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ecom").into())
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -18,7 +24,7 @@ fn free_port() -> u16 {
 }
 
 fn spawn_server(url: &str, port: u16, dir: &std::path::Path) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_ecom"))
+    Command::new(ecom_bin())
         .arg("server")
         .current_dir(dir)
         .env("ECOM_MODE", "development")
@@ -31,7 +37,7 @@ fn spawn_server(url: &str, port: u16, dir: &std::path::Path) -> std::process::Ch
 }
 
 fn migrate(db: &TestDb, dir: &std::path::Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_ecom"))
+    let output = Command::new(ecom_bin())
         .arg("migrate")
         .current_dir(dir)
         .env("ECOM_MODE", "development")
