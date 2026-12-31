@@ -72,6 +72,44 @@ enum PluginCommand {
     Install {
         #[arg(help = ecom_app::plugin_sources_help())]
         source: String,
+        /// Grant every still-requested capability and activate when none remain
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Grant or deny one requested capability
+    Capability {
+        #[command(subcommand)]
+        command: CapabilityCommand,
+    },
+    /// Grant every still-requested capability on a pending version
+    Approve {
+        /// Plugin id and version, as plugin@version
+        plugin_version: String,
+    },
+    /// Reject a pending plugin version
+    Reject {
+        /// Plugin id and version, as plugin@version
+        plugin_version: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CapabilityCommand {
+    /// Grant one requested capability
+    Grant {
+        /// Plugin id and version, as plugin@version
+        plugin_version: String,
+        kind: String,
+        #[arg(default_value = "")]
+        value: String,
+    },
+    /// Deny one requested capability
+    Deny {
+        /// Plugin id and version, as plugin@version
+        plugin_version: String,
+        kind: String,
+        #[arg(default_value = "")]
+        value: String,
     },
 }
 
@@ -107,8 +145,44 @@ pub fn run() -> ExitCode {
             },
         )),
         Some(Command::Plugin {
-            command: PluginCommand::Install { source },
-        }) => run_async(ecom_app::plugin_install(&source)),
+            command: PluginCommand::Install { source, approve },
+        }) => run_async(ecom_app::plugin_install_with(&source, approve)),
+        Some(Command::Plugin {
+            command:
+                PluginCommand::Capability {
+                    command:
+                        CapabilityCommand::Grant {
+                            plugin_version,
+                            kind,
+                            value,
+                        },
+                },
+        }) => run_async(ecom_app::plugin_capability_grant(
+            &plugin_version,
+            &kind,
+            &value,
+        )),
+        Some(Command::Plugin {
+            command:
+                PluginCommand::Capability {
+                    command:
+                        CapabilityCommand::Deny {
+                            plugin_version,
+                            kind,
+                            value,
+                        },
+                },
+        }) => run_async(ecom_app::plugin_capability_deny(
+            &plugin_version,
+            &kind,
+            &value,
+        )),
+        Some(Command::Plugin {
+            command: PluginCommand::Approve { plugin_version },
+        }) => run_async(ecom_app::plugin_approve(&plugin_version)),
+        Some(Command::Plugin {
+            command: PluginCommand::Reject { plugin_version },
+        }) => run_async(ecom_app::plugin_reject(&plugin_version)),
         None => {
             let _ = <Cli as clap::CommandFactory>::command().print_help();
             println!();
