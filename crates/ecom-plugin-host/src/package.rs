@@ -26,6 +26,9 @@ pub const BUNDLED_PAYMENTS_WASM: &[u8] =
 /// Payment guest used by lifecycle tests to tell two versions apart.
 pub const FIXTURE_PAYMENT_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm"));
+/// Email guest used to tell a concurrent successor install from a payment guest.
+pub const FIXTURE_EMAIL_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/email-send/component.wasm"));
 
 const MAX_COMPRESSED: u64 = 64 * 1024 * 1024;
 const MAX_UNCOMPRESSED: u64 = 256 * 1024 * 1024;

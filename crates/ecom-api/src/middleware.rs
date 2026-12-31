@@ -157,7 +157,13 @@ async fn dispatch(
         return Ok(next.run(req).await);
     }
     // Detached so a client disconnect cannot drop a claim, a write or its stored response.
-    tokio::spawn(async move {
+    // Task-local storage does not follow the spawn, so the request snapshot is cloned in.
+    let snapshot = req
+        .extensions()
+        .get::<PluginSnapshot>()
+        .cloned()
+        .unwrap_or_else(|| state.kernel.plugins.snapshot());
+    tokio::spawn(with_plugin_snapshot(snapshot, async move {
         let mut claim = None;
         if let Some((key, fingerprint, identity, auth)) = idem {
             match crate::idempotency::claim(&state, &spec, &auth, &key, &fingerprint, &identity)
@@ -182,7 +188,7 @@ async fn dispatch(
             .map_err(|_| ApiError::internal())?;
         crate::idempotency::finish(&state, &claim, status, &headers, &bytes).await?;
         Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
-    })
+    }))
     .await
     .map_err(|_| ApiError::internal())?
 }

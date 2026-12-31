@@ -1695,11 +1695,237 @@ async fn bundled_default_uninstall_refused_while_selected() {
     host.install("bundled:ecom.payments")
         .await
         .expect("install payments");
-    let err = host
+    host.uninstall("ecom.payments")
+        .await
+        .expect("stores that do not select payments can uninstall");
+
+    let selected = TestDb::new().await;
+    let selected_stores = ecom_test_support::seed_two_stores(selected.db())
+        .await
+        .expect("stores");
+    let selected_host = Host::new(selected.db().clone()).expect("host");
+    selected_host
+        .install("bundled:ecom.payments")
+        .await
+        .expect("install payments");
+    enable_store_plugin(&selected, selected_stores.store_a, "ecom.payments").await;
+    let err = selected_host
         .uninstall("ecom.payments")
         .await
         .expect_err("selected bundled default");
     assert_eq!(err.code, "plugin_in_use");
+}
+
+async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
+    let backend = db.db().conn().get_database_backend();
+    let plugin_sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id::text AS id FROM plugin_installations WHERE key = $1"
+        }
+        ecom_db::Dialect::Sqlite => "SELECT id FROM plugin_installations WHERE key = ?",
+    };
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            plugin_sql,
+            [plugin.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let store_plugin = Uuid::now_v7();
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            let id: String = row.try_get("", "id").unwrap();
+            let kernel_db = ecom_kernel::Db::new(db.db().clone());
+            let ctx = TenantContext::new(store_id, "test");
+            let tx = kernel_db.begin(&ctx).await.expect("tenant tx");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO store_plugins (id, store_id, plugin_id, status, config_version, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, 'enabled', '1.0.0', now(), now())",
+                    [
+                        store_plugin.to_string().into(),
+                        store_id.to_string().into(),
+                        id.into(),
+                    ],
+                ))
+                .await
+                .expect("store plugin");
+            tx.commit().await.expect("commit store plugin");
+        }
+        ecom_db::Dialect::Sqlite => {
+            let id: Vec<u8> = row.try_get("", "id").unwrap();
+            db.db()
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO store_plugins (id, store_id, plugin_id, status, config_version, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'enabled', '1.0.0', datetime('now'), datetime('now'))",
+                    [
+                        store_plugin.as_bytes().to_vec().into(),
+                        store_id.as_bytes().to_vec().into(),
+                        id.into(),
+                    ],
+                ))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+fn email_as_payment(id: &str, version: &str) -> Package {
+    swap_package(id, version, ecom_plugin_host::FIXTURE_EMAIL_WASM.to_vec())
+}
+
+#[tokio::test]
+async fn concurrent_successor_installs_publish_the_database_active_guest() {
+    if std::env::var("ECOM_TEST_DB").ok().as_deref() != Some("postgres") {
+        return;
+    }
+    for n in 0..8 {
+        let db = TestDb::new().await;
+        let host = Host::new(db.db().clone()).expect("host");
+        let id = format!("probe.race{n}");
+        host.install_package(swap_package(&id, "1.0.0", payments_v1()))
+            .await
+            .expect("install v1");
+        let left = host.clone();
+        let right = host.clone();
+        let left_id = id.clone();
+        let right_id = id.clone();
+        let (a, b) = tokio::join!(
+            left.install_package(swap_package(&left_id, "2.0.0", payments_v2())),
+            right.install_package(email_as_payment(&right_id, "3.0.0")),
+        );
+        a.expect("install 2.0.0");
+        b.expect("install 3.0.0");
+        let active = version_status_active(&db, &id).await;
+        let tenant = TenantContext::new(Uuid::now_v7(), "test");
+        let money = json!({"amount": "10.00", "currency": "USD"});
+        let charged = host
+            .invoke_provider(
+                &tenant,
+                ProviderCall {
+                    contract: "payment".into(),
+                    provider: format!("{id}:offline"),
+                    operation: "charge".into(),
+                    payload: json!({
+                        "payment_id": "pay_race",
+                        "payment_number": "pay_race",
+                        "amount": money,
+                        "purchase": {
+                            "id": "pay_race", "kind": "cart", "currency": "USD", "lines": [],
+                            "item_total": money, "discount_total": money, "shipping_total": money,
+                            "tax_total": money, "total": money, "custom_fields": "{}", "metadata": "{}",
+                        },
+                        "initiator": "customer",
+                        "provider_data": "{}",
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if active == "2.0.0" {
+            assert_eq!(
+                charged.expect("database active payment guest")["reference"],
+                "fixture-charge-pay_race"
+            );
+        } else {
+            assert_eq!(active, "3.0.0");
+            charged.expect_err("database active email guest");
+        }
+    }
+}
+
+async fn version_status_active(db: &TestDb, plugin: &str) -> String {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT v.version AS version FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.status = 'active'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT v.version AS version FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.status = 'active'"
+        }
+    };
+    db.db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [plugin.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "version")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn concurrent_uninstall_and_install_keep_the_later_commit() {
+    for n in 0..6 {
+        let db = TestDb::new().await;
+        let host = Host::new(db.db().clone()).expect("host");
+        let id = format!("probe.urun{n}");
+        host.install_package(swap_package(&id, "1.0.0", payments_v1()))
+            .await
+            .expect("install v1");
+        let uninstall_host = host.clone();
+        let install_host = host.clone();
+        let uninstall_id = id.clone();
+        let install_id = id.clone();
+        let (uninstalled, installed) = tokio::join!(
+            uninstall_host.uninstall(&uninstall_id),
+            install_host.install_package(swap_package(&install_id, "2.0.0", payments_v2())),
+        );
+        uninstalled.expect("uninstall");
+        installed.expect("install");
+        let backend = db.db().conn().get_database_backend();
+        let sql = match db.db().dialect() {
+            ecom_db::Dialect::Postgres => "SELECT status FROM plugin_installations WHERE key = $1",
+            ecom_db::Dialect::Sqlite => "SELECT status FROM plugin_installations WHERE key = ?",
+        };
+        let status: String = db
+            .db()
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [id.clone().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "status")
+            .unwrap();
+        let tenant = TenantContext::new(Uuid::now_v7(), "test");
+        if status == "uninstalled" {
+            let err = host
+                .invoke_provider(
+                    &tenant,
+                    ProviderCall {
+                        contract: "payment".into(),
+                        provider: format!("{id}:offline"),
+                        operation: "available".into(),
+                        payload: json!({}),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("uninstalled plugin stays gone");
+            assert_eq!(err.code, "plugin_unavailable");
+        } else {
+            assert_eq!(status, "installed");
+        }
+    }
 }
 
 #[tokio::test]

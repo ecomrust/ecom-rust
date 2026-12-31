@@ -1597,6 +1597,7 @@ dependencies = [
  "ecom-orders",
  "ecom-payments",
  "ecom-platform",
+ "ecom-plugin-host",
  "ecom-pricing",
  "ecom-stores",
  "ecom-test-support",

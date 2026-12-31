@@ -150,10 +150,23 @@ async fn cli_purge_removes_kept_data() {
 async fn cli_bundled_default_uninstall_refused_while_selected() {
     let db = TestDb::new().await;
     let cache = configure(&db);
-    seed_two_stores(db.db()).await.unwrap();
+    let seeded = seed_two_stores(db.db()).await.unwrap();
     ecom_app::plugin_install("bundled:ecom.payments")
         .await
         .expect("install payments");
+    ecom_app::plugin_uninstall("ecom.payments")
+        .await
+        .expect("unselected bundled default uninstalls");
+    let _ = seeded;
+    let _ = fs::remove_dir_all(&cache);
+
+    let selected = TestDb::new().await;
+    let selected_cache = configure(&selected);
+    let selected_stores = seed_two_stores(selected.db()).await.unwrap();
+    ecom_app::plugin_install("bundled:ecom.payments")
+        .await
+        .expect("install payments");
+    enable_store_plugin(&selected, selected_stores.store_a, "ecom.payments").await;
     let err = ecom_app::plugin_uninstall("ecom.payments")
         .await
         .expect_err("selected bundled default");
@@ -161,5 +174,66 @@ async fn cli_bundled_default_uninstall_refused_while_selected() {
         err.to_string().contains("plugin_in_use") || err.to_string().contains("selected"),
         "{err}"
     );
-    let _ = fs::remove_dir_all(&cache);
+    let _ = fs::remove_dir_all(&selected_cache);
+}
+
+async fn enable_store_plugin(db: &TestDb, store_id: Uuid, plugin: &str) {
+    let backend = db.db().conn().get_database_backend();
+    let plugin_sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id::text AS id FROM plugin_installations WHERE key = $1"
+        }
+        ecom_db::Dialect::Sqlite => "SELECT id FROM plugin_installations WHERE key = ?",
+    };
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            plugin_sql,
+            [plugin.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let store_plugin = Uuid::now_v7();
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            let id: String = row.try_get("", "id").unwrap();
+            let kernel_db = ecom_kernel::Db::new(db.db().clone());
+            let ctx = ecom_kernel::TenantContext::new(store_id, "test");
+            let tx = kernel_db.begin(&ctx).await.expect("tenant tx");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO store_plugins (id, store_id, plugin_id, status, config_version, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, 'enabled', '1.0.0', now(), now())",
+                    [
+                        store_plugin.to_string().into(),
+                        store_id.to_string().into(),
+                        id.into(),
+                    ],
+                ))
+                .await
+                .expect("store plugin");
+            tx.commit().await.expect("commit store plugin");
+        }
+        ecom_db::Dialect::Sqlite => {
+            let id: Vec<u8> = row.try_get("", "id").unwrap();
+            db.db()
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO store_plugins (id, store_id, plugin_id, status, config_version, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'enabled', '1.0.0', datetime('now'), datetime('now'))",
+                    [
+                        store_plugin.as_bytes().to_vec().into(),
+                        store_id.as_bytes().to_vec().into(),
+                        id.into(),
+                    ],
+                ))
+                .await
+                .unwrap();
+        }
+    }
 }

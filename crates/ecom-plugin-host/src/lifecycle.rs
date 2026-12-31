@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 use wasmtime::component::InstancePre;
 
@@ -42,6 +43,7 @@ pub struct HostInner {
     pub pending: Mutex<HashMap<String, (Package, Option<InstancePre<CallState>>)>>,
     pub registry: RwLock<Arc<RegistrySnapshot>>,
     pub cache_dir: Mutex<PathBuf>,
+    plugin_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl HostInner {
@@ -67,6 +69,113 @@ impl HostInner {
             plugins,
             standby,
         });
+    }
+
+    async fn lock_plugin(&self, plugin: &str) -> Result<PluginLock, HostError> {
+        let mutex = {
+            let mut locks = self.plugin_locks.lock().expect("plugin locks");
+            locks
+                .entry(plugin.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        let memory = mutex.lock_owned().await;
+        let hold = if self.pool.dialect() == ecom_db::Dialect::Postgres {
+            let tx = self.pool.begin_global().await?;
+            tx.conn()
+                .execute_unprepared("SET LOCAL lock_timeout = '30s'")
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT pg_advisory_xact_lock($1)",
+                    [plugin_lock_key(plugin).into()],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            Some(tx)
+        } else {
+            None
+        };
+        Ok(PluginLock {
+            _memory: memory,
+            hold,
+        })
+    }
+
+    /// Publishes the version the database currently marks active for this plugin.
+    async fn publish_db_active(&self, plugin: &str) -> Result<(), HostError> {
+        let backend = match self.pool.dialect() {
+            ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
+            ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
+        };
+        let tx = self.pool.begin_global().await?;
+        let status_sql = if backend == DatabaseBackend::Postgres {
+            "SELECT i.status AS status, v.version AS version, v.digest AS digest, v.source_kind AS source_kind, v.source_ref AS source_ref, i.bundled AS bundled \
+             FROM plugin_installations i \
+             LEFT JOIN plugin_versions v ON v.plugin_id = i.id AND v.status = 'active' \
+             WHERE i.key = $1"
+        } else {
+            "SELECT i.status AS status, v.version AS version, v.digest AS digest, v.source_kind AS source_kind, v.source_ref AS source_ref, i.bundled AS bundled \
+             FROM plugin_installations i \
+             LEFT JOIN plugin_versions v ON v.plugin_id = i.id AND v.status = 'active' \
+             WHERE i.key = ?"
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                status_sql,
+                [plugin.into()],
+            ))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            self.plugins.lock().expect("plugin cache").remove(plugin);
+            self.standby.lock().expect("standby plugins").remove(plugin);
+            self.publish_registry();
+            return Ok(());
+        };
+        let status: String = row
+            .try_get("", "status")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        if status != "installed" {
+            tx.rollback().await?;
+            self.plugins.lock().expect("plugin cache").remove(plugin);
+            self.standby.lock().expect("standby plugins").remove(plugin);
+            self.publish_registry();
+            return Ok(());
+        }
+        let version: Option<String> = row.try_get("", "version").ok();
+        let digest: Option<String> = row.try_get("", "digest").ok();
+        let source_kind: Option<String> = row.try_get("", "source_kind").ok();
+        let source_ref: Option<String> = row.try_get("", "source_ref").ok();
+        let bundled = match backend {
+            DatabaseBackend::Postgres => row.try_get::<bool>("", "bundled").unwrap_or(false),
+            _ => row.try_get::<i32>("", "bundled").unwrap_or(0) != 0,
+        };
+        tx.rollback().await?;
+        let (Some(version), Some(digest), Some(source_kind), Some(source_ref)) =
+            (version, digest, source_kind, source_ref)
+        else {
+            return Ok(());
+        };
+        let installed = InstalledRow {
+            key: plugin.to_string(),
+            version,
+            digest,
+            source_kind,
+            source_ref,
+            bundled,
+        };
+        let package = if bundled || installed.source_kind == "bundled" {
+            bundled_package(plugin)?
+        } else {
+            load_stored_package(self, &installed)?
+        };
+        self.cache_package(&package, None).await
     }
 
     /// Writes declared bundled grants when an already-active version has no capability rows.
@@ -177,40 +286,42 @@ impl HostInner {
         self.runtime.self_test(&pre).await?;
         let id = package.manifest.id.clone();
         persist_stored_package(self, &package)?;
+        let lock = self.lock_plugin(&id).await?;
         let activated = persist_install(self, &package, installed_by, None, approve).await?;
-        if activated {
+        let published = if activated {
             self.pending.lock().expect("pending plugins").remove(&id);
-            self.cache_package(&package, Some(pre)).await?;
+            self.publish_db_active(&id).await
         } else {
             self.pending
                 .lock()
                 .expect("pending plugins")
                 .insert(id, (package, Some(pre)));
-        }
-        Ok(())
+            Ok(())
+        };
+        lock.release().await?;
+        published
     }
 
     pub async fn reload_installed(&self) -> Result<(), HostError> {
         for row in list_active_installs(self).await? {
-            if !row.bundled && row.source_kind != "bundled" {
-                let package = load_stored_package(self, &row)?;
-                host_api_matches(&package.manifest.host_api)?;
-                match self.runtime.compile(&package.component).await {
-                    Ok(pre) => {
-                        if let Err(err) = self.runtime.self_test(&pre).await {
-                            if self
-                                .plugins
-                                .lock()
-                                .expect("plugin cache")
-                                .contains_key(&row.key)
-                            {
-                                return Err(err);
-                            }
-                            return Err(err);
-                        }
-                        self.cache_package(&package, Some(pre)).await?;
-                    }
-                    Err(err) => {
+            let lock = self.lock_plugin(&row.key).await?;
+            let reloaded = self.reload_installed_one(&row).await;
+            if reloaded.is_ok() {
+                self.publish_db_active(&row.key).await?;
+            }
+            lock.release().await?;
+            reloaded?;
+        }
+        Ok(())
+    }
+
+    async fn reload_installed_one(&self, row: &InstalledRow) -> Result<(), HostError> {
+        if !row.bundled && row.source_kind != "bundled" {
+            let package = load_stored_package(self, row)?;
+            host_api_matches(&package.manifest.host_api)?;
+            match self.runtime.compile(&package.component).await {
+                Ok(pre) => {
+                    if let Err(err) = self.runtime.self_test(&pre).await {
                         if self
                             .plugins
                             .lock()
@@ -221,49 +332,61 @@ impl HostInner {
                         }
                         return Err(err);
                     }
+                    self.cache_package(&package, Some(pre)).await?;
                 }
-                continue;
-            }
-            let package = bundled_package(&row.key)?;
-            let digest = digest_hex(&package.component);
-            if digest != row.digest {
-                let installed = semver::Version::parse(&row.version)
-                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-                let embedded = semver::Version::parse(&package.manifest.version)
-                    .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?;
-                if embedded.cmp_precedence(&installed) != std::cmp::Ordering::Greater {
-                    return Err(digest_mismatch(&row.key));
-                }
-                host_api_matches(&package.manifest.host_api)?;
-                let pre = match self.runtime.compile(&package.component).await {
-                    Ok(pre) => pre,
-                    Err(err) => return Err(err),
-                };
-                if let Err(err) = self.runtime.self_test(&pre).await {
+                Err(err) => {
+                    if self
+                        .plugins
+                        .lock()
+                        .expect("plugin cache")
+                        .contains_key(&row.key)
+                    {
+                        return Err(err);
+                    }
                     return Err(err);
                 }
-                persist_stored_package(self, &package)?;
-                let activated =
-                    persist_install(self, &package, "system", Some(&row.digest), false).await?;
-                if activated {
-                    self.pending
-                        .lock()
-                        .expect("pending plugins")
-                        .remove(&package.manifest.id);
-                    self.cache_package(&package, Some(pre)).await?;
-                } else {
-                    self.pending
-                        .lock()
-                        .expect("pending plugins")
-                        .insert(package.manifest.id.clone(), (package, Some(pre)));
-                }
-                continue;
+            }
+            return Ok(());
+        }
+        let package = bundled_package(&row.key)?;
+        let digest = digest_hex(&package.component);
+        if digest != row.digest {
+            let installed = semver::Version::parse(&row.version)
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            let embedded = semver::Version::parse(&package.manifest.version)
+                .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?;
+            if embedded.cmp_precedence(&installed) != std::cmp::Ordering::Greater {
+                return Err(digest_mismatch(&row.key));
             }
             host_api_matches(&package.manifest.host_api)?;
-            self.backfill_bundled_grants(&row.key).await?;
+            let pre = match self.runtime.compile(&package.component).await {
+                Ok(pre) => pre,
+                Err(err) => return Err(err),
+            };
+            if let Err(err) = self.runtime.self_test(&pre).await {
+                return Err(err);
+            }
             persist_stored_package(self, &package)?;
-            self.cache_package(&package, None).await?;
+            let activated =
+                persist_install(self, &package, "system", Some(&row.digest), false).await?;
+            if activated {
+                self.pending
+                    .lock()
+                    .expect("pending plugins")
+                    .remove(&package.manifest.id);
+                self.cache_package(&package, Some(pre)).await?;
+            } else {
+                self.pending
+                    .lock()
+                    .expect("pending plugins")
+                    .insert(package.manifest.id.clone(), (package, Some(pre)));
+            }
+            return Ok(());
         }
+        host_api_matches(&package.manifest.host_api)?;
+        self.backfill_bundled_grants(&row.key).await?;
+        persist_stored_package(self, &package)?;
+        self.cache_package(&package, None).await?;
         Ok(())
     }
 
@@ -835,7 +958,28 @@ pub fn host_from_parts(pool: Pool, runtime: Runtime) -> Arc<HostInner> {
             standby: HashMap::new(),
         })),
         cache_dir: Mutex::new(cache_dir),
+        plugin_locks: Mutex::new(HashMap::new()),
     })
+}
+
+struct PluginLock {
+    _memory: tokio::sync::OwnedMutexGuard<()>,
+    hold: Option<ecom_db::tx::DbTx>,
+}
+
+impl PluginLock {
+    async fn release(mut self) -> Result<(), HostError> {
+        if let Some(hold) = self.hold.take() {
+            hold.commit().await?;
+        }
+        Ok(())
+    }
+}
+
+fn plugin_lock_key(plugin: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(plugin.as_bytes());
+    i64::from_be_bytes(digest[..8].try_into().expect("digest prefix"))
 }
 
 async fn record_capabilities(
@@ -1221,6 +1365,23 @@ impl HostInner {
         grant: bool,
         decided_by: &str,
     ) -> Result<bool, HostError> {
+        let lock = self.lock_plugin(plugin).await?;
+        let decided = self
+            .decide_capability_locked(plugin, version, kind, value, grant, decided_by)
+            .await;
+        lock.release().await?;
+        decided
+    }
+
+    async fn decide_capability_locked(
+        &self,
+        plugin: &str,
+        version: &str,
+        kind: &str,
+        value: &str,
+        grant: bool,
+        decided_by: &str,
+    ) -> Result<bool, HostError> {
         let backend = match self.pool.dialect() {
             ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
             ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
@@ -1284,12 +1445,26 @@ impl HostInner {
         };
         tx.commit().await?;
         if activated {
-            self.cache_pending(plugin).await?;
+            self.publish_db_active(plugin).await?;
         }
         Ok(activated)
     }
 
     pub async fn approve_version(
+        &self,
+        plugin: &str,
+        version: &str,
+        decided_by: &str,
+    ) -> Result<(), HostError> {
+        let lock = self.lock_plugin(plugin).await?;
+        let approved = self
+            .approve_version_locked(plugin, version, decided_by)
+            .await;
+        lock.release().await?;
+        approved
+    }
+
+    async fn approve_version_locked(
         &self,
         plugin: &str,
         version: &str,
@@ -1313,7 +1488,7 @@ impl HostInner {
         )
         .await?;
         tx.commit().await?;
-        self.cache_pending(plugin).await?;
+        self.publish_db_active(plugin).await?;
         Ok(())
     }
 
@@ -1342,26 +1517,31 @@ impl HostInner {
         Ok(())
     }
 
-    async fn cache_pending(&self, plugin: &str) -> Result<(), HostError> {
-        let pending = self.pending.lock().expect("pending plugins").remove(plugin);
-        if let Some((package, pre)) = pending {
-            self.cache_package(&package, pre).await?;
-        } else {
-            self.reload_installed().await?;
-        }
-        Ok(())
-    }
-
     pub async fn rollback(&self, plugin: &str) -> Result<(), HostError> {
-        rollback_plugin(self, plugin).await
+        let lock = self.lock_plugin(plugin).await?;
+        let result = rollback_plugin(self, plugin).await;
+        if result.is_ok() {
+            self.publish_db_active(plugin).await?;
+        }
+        lock.release().await?;
+        result
     }
 
     pub async fn uninstall(&self, plugin: &str) -> Result<(), HostError> {
-        uninstall_plugin(self, plugin).await
+        let lock = self.lock_plugin(plugin).await?;
+        let result = uninstall_plugin(self, plugin).await;
+        if result.is_ok() {
+            self.publish_db_active(plugin).await?;
+        }
+        lock.release().await?;
+        result
     }
 
     pub async fn purge(&self, plugin: &str) -> Result<(), HostError> {
-        purge_plugin(self, plugin).await
+        let lock = self.lock_plugin(plugin).await?;
+        let result = purge_plugin(self, plugin).await;
+        lock.release().await?;
+        result
     }
 }
 
@@ -1651,7 +1831,7 @@ async fn rollback_plugin(host: &HostInner, plugin: &str) -> Result<(), HostError
         .expect("plugin cache")
         .contains_key(plugin)
     {
-        host.reload_installed().await?;
+        host.publish_db_active(plugin).await?;
     }
     Ok(())
 }
@@ -1833,17 +2013,18 @@ async fn installation_id(
     }
 }
 
-async fn visible_store_ids(
+async fn list_store_page(
     conn: &impl ConnectionTrait,
     dialect: ecom_db::Dialect,
+    after: Option<Uuid>,
 ) -> Result<Vec<Uuid>, HostError> {
-    match ecom_db::system::list_store_ids(conn, dialect, None, 1000).await {
+    match ecom_db::system::list_store_ids(conn, dialect, after, 1000).await {
         Ok(stores) => Ok(stores),
         Err(_) if dialect == ecom_db::Dialect::Postgres => {
             conn.execute_unprepared("SET LOCAL ROLE ecom_system")
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-            let stores = ecom_db::system::list_store_ids(conn, dialect, None, 1000)
+            let stores = ecom_db::system::list_store_ids(conn, dialect, after, 1000)
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
             conn.execute_unprepared("RESET ROLE")
@@ -1852,6 +2033,23 @@ async fn visible_store_ids(
             Ok(stores)
         }
         Err(err) => Err(HostError::new("invalid_package", err.to_string())),
+    }
+}
+
+async fn visible_store_ids(
+    conn: &impl ConnectionTrait,
+    dialect: ecom_db::Dialect,
+) -> Result<Vec<Uuid>, HostError> {
+    let mut stores = Vec::new();
+    let mut after = None;
+    loop {
+        let page = list_store_page(conn, dialect, after).await?;
+        let short = page.len() < 1000;
+        after = page.last().copied();
+        stores.extend(page);
+        if short {
+            return Ok(stores);
+        }
     }
 }
 
@@ -1876,8 +2074,54 @@ async fn store_selects_bundled_default(host: &HostInner, plugin: &str) -> Result
         }
     };
     let dialect = host.pool.dialect();
-    let stores = visible_store_ids(tx.conn(), dialect).await?;
-    let _ = (backend, installation, plugin);
+    for store_id in visible_store_ids(tx.conn(), dialect).await? {
+        if dialect == ecom_db::Dialect::Postgres {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT set_config('app.store_id', $1, true)",
+                    [store_id.to_string().into()],
+                ))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        }
+        let enabled_sql = if backend == DatabaseBackend::Postgres {
+            "SELECT 1 FROM store_plugins WHERE plugin_id = $1::uuid AND status = 'enabled' LIMIT 1"
+        } else {
+            "SELECT 1 FROM store_plugins WHERE plugin_id = ? AND status = 'enabled' LIMIT 1"
+        };
+        let enabled = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                enabled_sql,
+                [installation.clone()],
+            ))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        if enabled.is_some() {
+            tx.rollback().await?;
+            return Ok(true);
+        }
+        let provider_sql = if backend == DatabaseBackend::Postgres {
+            "SELECT 1 FROM payment_methods WHERE provider = $1 OR provider LIKE $2 LIMIT 1"
+        } else {
+            "SELECT 1 FROM payment_methods WHERE provider = ? OR provider LIKE ? LIMIT 1"
+        };
+        let selected = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                provider_sql,
+                [plugin.into(), format!("{plugin}:%").into()],
+            ))
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        if selected.is_some() {
+            tx.rollback().await?;
+            return Ok(true);
+        }
+    }
     tx.rollback().await?;
-    Ok(!stores.is_empty())
+    Ok(false)
 }

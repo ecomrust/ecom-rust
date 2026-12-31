@@ -21,10 +21,10 @@ pub use outbound::{HostConfig, SmtpRelay, override_target};
 pub use package::permit_loopback_package_fetch;
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
-    BUNDLED_TAX_WASM, BundledPlugin, FIXTURE_PAYMENT_WASM, FetchedSource, Package, TrustedKey,
-    archive_is_signed, bundled_package, bundled_source, digest_hex, fetch_source,
-    load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir, resolve_source,
-    store_archive, verify_signed_archive,
+    BUNDLED_TAX_WASM, BundledPlugin, FIXTURE_EMAIL_WASM, FIXTURE_PAYMENT_WASM, FetchedSource,
+    Package, TrustedKey, archive_is_signed, bundled_package, bundled_source, digest_hex,
+    fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
+    resolve_source, store_archive, verify_signed_archive,
 };
 pub use runtime::Runtime;
 
