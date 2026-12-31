@@ -224,7 +224,10 @@ async fn persist_install(
     let mut version_id = Uuid::now_v7();
     let mut reused = false;
     let change_id = Uuid::now_v7();
-    let digest = digest_hex(&package.component);
+    let digest = package
+        .digest
+        .clone()
+        .unwrap_or_else(|| digest_hex(&package.component));
     let publisher = package
         .manifest
         .id

@@ -38,6 +38,7 @@ mod m20261229_000091_pickup_locations;
 mod m20261229_000092_quoted_delivery_kind;
 mod m20261229_000095_csv_imports_exports;
 mod m20261229_000100_returns;
+mod m20261231_000101_plugin_publisher_keys;
 
 use sea_orm_migration::prelude::*;
 
@@ -87,6 +88,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000092_quoted_delivery_kind::Migration),
             Box::new(m20261229_000095_csv_imports_exports::Migration),
             Box::new(m20261229_000100_returns::Migration),
+            Box::new(m20261231_000101_plugin_publisher_keys::Migration),
         ]
     }
 }

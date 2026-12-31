@@ -8,8 +8,8 @@ pub use ecom_api::commerce_ports;
 pub use portals::router;
 
 pub use config::{
-    AuthConfig, Config, DatabaseConfig, JobsConfig, KeyEntry, PluginsConfig, SecretsConfig, ServerConfig,
-    load_config, validate_mode,
+    AuthConfig, Config, DatabaseConfig, JobsConfig, KeyEntry, PluginsConfig, SecretsConfig,
+    ServerConfig, TrustedPublisherKey, load_config, validate_mode,
 };
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -36,9 +36,10 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         )?;
     let pool = ecom_db::connect(url).await?;
     ecom_db::require_migrated(&pool).await?;
+    load_publisher_keys(&pool, &config).await?;
     let host = ecom_plugin_host::Host::new(pool.clone())?;
     let kernel = ecom_kernel::Kernel::new(
-        ecom_kernel::Db::new(pool),
+        ecom_kernel::Db::new(pool.clone()),
         std::sync::Arc::new(host.plugins()),
     );
     let _ = kernel.plugins.snapshot();
@@ -46,13 +47,67 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         host.install(source).await?;
         return Ok(());
     }
+    match ecom_plugin_host::fetch_source(source).await? {
+        ecom_plugin_host::FetchedSource::Directory(package) => {
+            // Unsigned packages still load only in development with plugins.allow_unsigned.
+            require_unsigned_allowed(&config)?;
+            host.install_package(package).await?;
+        }
+        ecom_plugin_host::FetchedSource::Archive {
+            bytes,
+            source_kind,
+            source_ref,
+        } => {
+            let package = if ecom_plugin_host::archive_is_signed(&bytes)? {
+                ecom_plugin_host::verify_signed_archive(&pool, &bytes, source_kind, source_ref)
+                    .await?
+            } else {
+                require_unsigned_allowed(&config)?;
+                ecom_plugin_host::open_unsigned_archive(&bytes, source_kind, source_ref)?
+            };
+            ecom_plugin_host::store_archive(
+                &package,
+                config
+                    .plugins
+                    .cache_dir
+                    .as_deref()
+                    .map(std::path::Path::new),
+            )?;
+            host.install_package(package).await?;
+        }
+    }
+    Ok(())
+}
+
+fn require_unsigned_allowed(
+    config: &Config,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if config.mode != "development" || !config.plugins.allow_unsigned {
         return Err(
             "unsigned plugin packages load only in development with plugins.allow_unsigned".into(),
         );
     }
-    let package = ecom_plugin_host::resolve_source(source)?;
-    host.install_package(package).await?;
+    Ok(())
+}
+
+/// Loads `plugins.trusted_keys` into `plugin_publisher_keys`.
+pub async fn load_publisher_keys(
+    pool: &ecom_db::Pool,
+    config: &Config,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use base64::Engine;
+    let mut keys = Vec::new();
+    for key in &config.plugins.trusted_keys {
+        let public_key = base64::engine::general_purpose::STANDARD
+            .decode(key.public_key.trim())
+            .map_err(|_| "plugins.trusted_keys public_key must be base64")?;
+        keys.push(ecom_plugin_host::TrustedKey {
+            publisher: key.publisher.clone(),
+            key_id: key.key_id.clone(),
+            public_key,
+        });
+    }
+    ecom_plugin_host::load_trusted_keys(pool, &keys).await?;
     Ok(())
 }
 
@@ -62,7 +117,10 @@ pub fn plugin_sources_help() -> String {
         .iter()
         .map(|plugin| format!("bundled:{}", plugin.id))
         .collect();
-    format!("{}, or a package directory", sources.join(", "))
+    format!(
+        "{}, a signed .ecompkg file, an HTTPS URL, an oci:// reference, or a package directory",
+        sources.join(", ")
+    )
 }
 
 pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -75,13 +133,17 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
         host.configure(config::host_config(&config)?);
+        load_publisher_keys(&pool, &config).await?;
         host.ensure_default_bundled().await?;
         host.reload_installed().await?;
         let db = ecom_kernel::Db::new(pool.clone());
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
-        kernel.ports.webhooks.set_policy(config::webhook_policy(&config)?);
+        kernel
+            .ports
+            .webhooks
+            .set_policy(config::webhook_policy(&config)?);
         if let Some(from) = &config.mail.from {
             kernel.ports.email.use_sender(from);
         }
@@ -224,10 +286,15 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
                 .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
-    use ecom_kernel::ports::{FULFILLMENT_FULFILLED, ORDER_CANCELED, ORDER_PLACED, RETURN_REFUND_COMPLETED};
+    use ecom_kernel::ports::{
+        FULFILLMENT_FULFILLED, ORDER_CANCELED, ORDER_PLACED, RETURN_REFUND_COMPLETED,
+    };
     for (subscriber, events) in [
         ("orders.send_email", [ORDER_PLACED, ORDER_CANCELED]),
-        ("email.dispatch", [FULFILLMENT_FULFILLED, RETURN_REFUND_COMPLETED]),
+        (
+            "email.dispatch",
+            [FULFILLMENT_FULFILLED, RETURN_REFUND_COMPLETED],
+        ),
     ] {
         let email = kernel.ports.email.clone();
         jobs.subscribe(subscriber, &events, move |ctx| {
@@ -243,20 +310,24 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         });
     }
     let ports = kernel.ports.clone();
-    jobs.subscribe("customers.refresh_metrics", &[ORDER_PLACED, ORDER_CANCELED], move |ctx| {
-        let ports = ports.clone();
-        async move {
-            let order = id(&ctx.payload["order_id"])?;
-            let mut tx = ctx.db.begin(ctx.tenant()?).await?;
-            ports
-                .customer
-                .refresh_metrics(&mut tx, &*ports.order, order)
-                .await
-                .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
-            tx.commit().await?;
-            Ok(())
-        }
-    });
+    jobs.subscribe(
+        "customers.refresh_metrics",
+        &[ORDER_PLACED, ORDER_CANCELED],
+        move |ctx| {
+            let ports = ports.clone();
+            async move {
+                let order = id(&ctx.payload["order_id"])?;
+                let mut tx = ctx.db.begin(ctx.tenant()?).await?;
+                ports
+                    .customer
+                    .refresh_metrics(&mut tx, &*ports.order, order)
+                    .await
+                    .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+                tx.commit().await?;
+                Ok(())
+            }
+        },
+    );
     let ports = kernel.ports.clone();
     let auto_fulfill = move |ctx: ecom_jobs::JobCtx| {
         let ports = ports.clone();
@@ -273,20 +344,26 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
     jobs.handle(AUTO_FULFILL, auto_fulfill.clone());
     jobs.subscribe(AUTO_FULFILL, &[ORDER_PLACED], auto_fulfill);
     let ports = kernel.ports.clone();
-    jobs.subscribe("fulfillment.send_digital_links", &[FULFILLMENT_FULFILLED], move |ctx| {
-        let ports = ports.clone();
-        async move {
-            if ctx.payload["fulfillment_type"] != "digital" || ctx.payload["notify_customer"] == false {
-                return Ok(());
+    jobs.subscribe(
+        "fulfillment.send_digital_links",
+        &[FULFILLMENT_FULFILLED],
+        move |ctx| {
+            let ports = ports.clone();
+            async move {
+                if ctx.payload["fulfillment_type"] != "digital"
+                    || ctx.payload["notify_customer"] == false
+                {
+                    return Ok(());
+                }
+                let fulfillment = id(&ctx.payload["fulfillment_id"])?;
+                ports
+                    .fulfillment
+                    .send_digital_links(ctx.tenant()?, &ports, fulfillment)
+                    .await
+                    .map_err(|err| ecom_jobs::JobError::retry(err.message))
             }
-            let fulfillment = id(&ctx.payload["fulfillment_id"])?;
-            ports
-                .fulfillment
-                .send_digital_links(ctx.tenant()?, &ports, fulfillment)
-                .await
-                .map_err(|err| ecom_jobs::JobError::retry(err.message))
-        }
-    });
+        },
+    );
     use ecom_platform::{email, retry, webhooks};
     let mailer = kernel.ports.email.clone();
     jobs.handle(email::RETRY, move |ctx| {
@@ -305,9 +382,16 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
     jobs.subscribe("webhooks.fan_out", &patterns, move |ctx| {
         let runtime = runtime.clone();
         async move {
-            webhooks::fan_out(&ctx.db, &runtime, ctx.tenant()?, ctx.id, &ctx.name, &ctx.payload)
-                .await
-                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+            webhooks::fan_out(
+                &ctx.db,
+                &runtime,
+                ctx.tenant()?,
+                ctx.id,
+                &ctx.name,
+                &ctx.payload,
+            )
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
     let runtime = kernel.ports.webhooks.clone();
@@ -315,9 +399,15 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         let runtime = runtime.clone();
         async move {
             let delivery = id(&ctx.payload["delivery_id"])?;
-            webhooks::deliver(&ctx.db, &runtime, ctx.tenant()?, delivery, retry::scheduled(&ctx.payload))
-                .await
-                .map_err(|err| ecom_jobs::JobError::retry(err.message))
+            webhooks::deliver(
+                &ctx.db,
+                &runtime,
+                ctx.tenant()?,
+                delivery,
+                retry::scheduled(&ctx.payload),
+            )
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))
         }
     });
     let runtime = kernel.ports.webhooks.clone();

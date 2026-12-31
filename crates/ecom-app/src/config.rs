@@ -198,10 +198,58 @@ pub struct PluginsConfig {
     /// such as `{"api.stripe.com" = "http://127.0.0.1:12111"}`.
     #[serde(default, deserialize_with = "host_map")]
     pub dev_http_overrides: BTreeMap<String, String>,
+    /// Publisher public keys loaded into `plugin_publisher_keys` at startup.
+    #[serde(default, deserialize_with = "trusted_key_list")]
+    pub trusted_keys: Vec<TrustedPublisherKey>,
+    /// When set, verified archives are written under this path.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPublisherKey {
+    pub publisher: String,
+    pub key_id: String,
+    pub public_key: String,
+}
+
+/// Accepts a TOML list of tables or `publisher:key_id:base64,...`.
+fn trusted_key_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<TrustedPublisherKey>, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut bits = part.splitn(3, ':');
+                let publisher = bits.next().unwrap_or("").trim();
+                let key_id = bits.next().unwrap_or("").trim();
+                let public_key = bits.next().unwrap_or("").trim();
+                if publisher.is_empty() || key_id.is_empty() || public_key.is_empty() {
+                    return Err(D::Error::custom(
+                        "trusted key must be publisher:key_id:base64",
+                    ));
+                }
+                Ok(TrustedPublisherKey {
+                    publisher: publisher.to_string(),
+                    key_id: key_id.to_string(),
+                    public_key: public_key.to_string(),
+                })
+            })
+            .collect(),
+        other => serde_json::from_value(other)
+            .map_err(|_| D::Error::custom("trusted keys must be a list of publisher keys")),
+    }
 }
 
 /// Accepts a TOML table or the environment form `host=url,host2=url2`.
-fn host_map<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+fn host_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
     use serde::de::Error;
     let entries: Vec<(String, String)> = match serde_json::Value::deserialize(deserializer)? {
         serde_json::Value::Null => Vec::new(),
@@ -314,15 +362,23 @@ pub(crate) fn host_config(config: &Config) -> Result<ecom_plugin_host::HostConfi
     }
     if let Some(from) = &config.mail.from {
         let from = from.trim();
-        let valid = from.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
-            && !from.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','));
+        let valid = from
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            && !from
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','));
         if !valid {
-            return Err(figment::Error::from("invalid configuration at mail.from: expected an email address"));
+            return Err(figment::Error::from(
+                "invalid configuration at mail.from: expected an email address",
+            ));
         }
     }
     let smtp = match &config.mail.smtp {
         Some(_) if !development && config.mail.from.is_none() => {
-            return Err(figment::Error::from("invalid configuration at mail.from: required with mail.smtp in production"));
+            return Err(figment::Error::from(
+                "invalid configuration at mail.from: required with mail.smtp in production",
+            ));
         }
         Some(smtp) => {
             let host = smtp.host.trim().to_ascii_lowercase();
@@ -386,25 +442,42 @@ fn webhook_timeout() -> String {
 
 impl Default for WebhooksConfig {
     fn default() -> Self {
-        Self { enabled: true, allowed_internal_hosts: Vec::new(), timeout: webhook_timeout() }
+        Self {
+            enabled: true,
+            allowed_internal_hosts: Vec::new(),
+            timeout: webhook_timeout(),
+        }
     }
 }
 
 /// The outbound webhook policy for this configuration.
-pub(crate) fn webhook_policy(config: &Config) -> Result<ecom_kernel::network::WebhookPolicy, figment::Error> {
+pub(crate) fn webhook_policy(
+    config: &Config,
+) -> Result<ecom_kernel::network::WebhookPolicy, figment::Error> {
     let webhooks = &config.webhooks;
     let hosts: Vec<String> = webhooks
         .allowed_internal_hosts
         .iter()
-        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase())
+        .map(|h| {
+            h.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
         .collect();
     if config.mode != "development" && !hosts.is_empty() {
         return Err(figment::Error::from(
             "invalid configuration at webhooks.allowed_internal_hosts: refused in production",
         ));
     }
-    if hosts.iter().any(|h| h.is_empty() || h.contains(['/', '*', ' '])) {
-        return Err(figment::Error::from("invalid configuration at webhooks.allowed_internal_hosts: expected host names"));
+    if hosts
+        .iter()
+        .any(|h| h.is_empty() || h.contains(['/', '*', ' ']))
+    {
+        return Err(figment::Error::from(
+            "invalid configuration at webhooks.allowed_internal_hosts: expected host names",
+        ));
     }
     let raw = webhooks.timeout.trim();
     let timeout = match (raw.strip_suffix("ms"), raw.strip_suffix('s')) {
@@ -413,8 +486,16 @@ pub(crate) fn webhook_policy(config: &Config) -> Result<ecom_kernel::network::We
         _ => raw.parse().ok().map(std::time::Duration::from_secs),
     }
     .filter(|t| !t.is_zero() && *t <= std::time::Duration::from_secs(120))
-    .ok_or_else(|| figment::Error::from("invalid configuration at webhooks.timeout: expected a duration up to 120s"))?;
-    Ok(ecom_kernel::network::WebhookPolicy { enabled: webhooks.enabled, allowed_internal_hosts: hosts, timeout })
+    .ok_or_else(|| {
+        figment::Error::from(
+            "invalid configuration at webhooks.timeout: expected a duration up to 120s",
+        )
+    })?;
+    Ok(ecom_kernel::network::WebhookPolicy {
+        enabled: webhooks.enabled,
+        allowed_internal_hosts: hosts,
+        timeout,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -498,7 +579,10 @@ fn describe(err: &figment::Error) -> String {
 }
 
 fn toml_position(message: &str) -> Option<(u32, u32)> {
-    let rest = message.lines().next()?.strip_prefix("TOML parse error at line ")?;
+    let rest = message
+        .lines()
+        .next()?
+        .strip_prefix("TOML parse error at line ")?;
     let (line, column) = rest.split_once(", column ")?;
     Some((line.parse().ok()?, column.trim().parse().ok()?))
 }
@@ -526,18 +610,31 @@ mod tests {
     #[test]
     fn config_errors_name_the_place_without_the_value() {
         let load = |figment: Figment| {
-            let err = extract_config(Figment::from(Serialized::defaults(Config::default())).merge(figment))
-                .unwrap_err();
+            let err = extract_config(
+                Figment::from(Serialized::defaults(Config::default())).merge(figment),
+            )
+            .unwrap_err();
             format!("{err} {err:?}")
         };
-        let syntax = load(Figment::from(Toml::string("[auth]\ntoken_pepper=hunter2secret\n")));
+        let syntax = load(Figment::from(Toml::string(
+            "[auth]\ntoken_pepper=hunter2secret\n",
+        )));
         assert!(!syntax.contains("hunter2secret"), "{syntax}");
         assert!(syntax.contains("line 2, column"), "{syntax}");
         let typed = load(Figment::from(Toml::string("auth = \"hunter2secret\"\n")));
         assert!(!typed.contains("hunter2secret"), "{typed}");
-        assert!(typed.contains("at auth") && typed.contains("TOML"), "{typed}");
-        let env = load(Figment::from(Serialized::default("secrets", "hunter2secret")));
-        assert!(!env.contains("hunter2secret") && env.contains("at secrets"), "{env}");
+        assert!(
+            typed.contains("at auth") && typed.contains("TOML"),
+            "{typed}"
+        );
+        let env = load(Figment::from(Serialized::default(
+            "secrets",
+            "hunter2secret",
+        )));
+        assert!(
+            !env.contains("hunter2secret") && env.contains("at secrets"),
+            "{env}"
+        );
         let mode = validate_mode("hunter2secret").unwrap_err().to_string();
         assert!(!mode.contains("hunter2secret"));
     }
@@ -554,7 +651,10 @@ mod tests {
             "10.0.0.0/8, 192.0.2.1",
         )));
         assert_eq!(trusted_proxies(&joined.server).unwrap().len(), 2);
-        let bad = extract(Figment::from(Serialized::default("server.trusted_proxies", "nope")));
+        let bad = extract(Figment::from(Serialized::default(
+            "server.trusted_proxies",
+            "nope",
+        )));
         assert!(trusted_proxies(&bad.server).is_err());
     }
 
@@ -582,7 +682,10 @@ mod tests {
              [mail.smtp]\nhost = \"smtp.test\"\npassword = \"hunter2\"\n",
         )));
         let host = host_config(&config).unwrap();
-        assert_eq!(host.dev_http_overrides["api.stripe.com"], "http://127.0.0.1:12111");
+        assert_eq!(
+            host.dev_http_overrides["api.stripe.com"],
+            "http://127.0.0.1:12111"
+        );
         assert_eq!(host.smtp.as_ref().unwrap().port, 587);
         assert!(!format!("{config:?} {host:?}").contains("hunter2"));
         config.mode = "production".into();
@@ -606,13 +709,22 @@ mod tests {
     fn webhook_settings_guard_production() {
         let policy = webhook_policy(&Config::default()).unwrap();
         assert!(policy.enabled && policy.timeout.as_secs() == 30);
-        let mut config = extract(Figment::from(Serialized::default("webhooks.allowed_internal_hosts", "LocalHost, 127.0.0.1")));
-        assert_eq!(webhook_policy(&config).unwrap().allowed_internal_hosts, ["localhost", "127.0.0.1"]);
+        let mut config = extract(Figment::from(Serialized::default(
+            "webhooks.allowed_internal_hosts",
+            "LocalHost, 127.0.0.1",
+        )));
+        assert_eq!(
+            webhook_policy(&config).unwrap().allowed_internal_hosts,
+            ["localhost", "127.0.0.1"]
+        );
         config.mode = "production".into();
         assert!(webhook_policy(&config).is_err());
         config.webhooks.allowed_internal_hosts.clear();
         for value in [serde_json::json!(45), serde_json::json!("45")] {
-            let numbered = extract(Figment::from(Serialized::default("webhooks.timeout", value)));
+            let numbered = extract(Figment::from(Serialized::default(
+                "webhooks.timeout",
+                value,
+            )));
             assert_eq!(webhook_policy(&numbered).unwrap().timeout.as_secs(), 45);
         }
         config.webhooks.timeout = "0s".into();
