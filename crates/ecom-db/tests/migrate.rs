@@ -96,6 +96,25 @@ async fn migrate_postgres_requires_system_grant() {
 }
 
 #[tokio::test]
+async fn cloned_test_databases_stay_isolated() {
+    let first = TestDb::new().await;
+    let second = TestDb::new().await;
+    ecom_test_support::seed_two_stores(first.db())
+        .await
+        .expect("seed first database");
+    let first_ids =
+        ecom_db::system::list_store_ids(first.db().conn(), first.db().dialect(), None, 10)
+            .await
+            .expect("list first stores");
+    let second_ids =
+        ecom_db::system::list_store_ids(second.db().conn(), second.db().dialect(), None, 10)
+            .await
+            .expect("list second stores");
+    assert_eq!(first_ids.len(), 2);
+    assert!(second_ids.is_empty());
+}
+
+#[tokio::test]
 async fn list_store_ids_pages_live_stores_without_a_tenant() {
     let db = TestDb::new().await;
     let (conn, dialect) = (db.db().conn(), db.db().dialect());
@@ -112,7 +131,10 @@ async fn list_store_ids_pages_live_stores_without_a_tenant() {
     let tx = db.db().begin_tenant(ids[1], "test", false).await.unwrap();
     tx.conn()
         .execute_unprepared(&match dialect {
-            Dialect::Postgres => format!("UPDATE stores SET deleted_at = now() WHERE id = '{}'", ids[1]),
+            Dialect::Postgres => format!(
+                "UPDATE stores SET deleted_at = now() WHERE id = '{}'",
+                ids[1]
+            ),
             Dialect::Sqlite => format!(
                 "UPDATE stores SET deleted_at = datetime('now') WHERE id = x'{}'",
                 ids[1].simple()

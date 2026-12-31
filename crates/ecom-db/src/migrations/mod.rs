@@ -44,6 +44,16 @@ use sea_orm_migration::prelude::*;
 
 pub struct Migrator;
 
+/// Identifies the migration set a template database was built from.
+pub fn migration_stamp() -> String {
+    let migrations = Migrator::migrations();
+    let last = migrations
+        .last()
+        .map(|migration| migration.name().to_string())
+        .unwrap_or_default();
+    format!("{}-{last}", migrations.len())
+}
+
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {

@@ -3,13 +3,14 @@ pub mod stripe_mock;
 pub use ecom_db::Dialect;
 use ecom_db::Pool;
 use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
-use uuid::Uuid;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_PG_PASSWORD: &str = "local-ecom-test";
+const POSTGRES_TEMPLATE: &str = "ecom_test_template";
 
 pub struct TestDb {
     pool: Pool,
@@ -55,11 +56,15 @@ impl TestDb {
     }
 
     async fn sqlite() -> Self {
+        let template = sqlite_template().await;
         let id = unique_id();
         let path = std::env::temp_dir().join(format!("ecom-test-{id}.sqlite"));
+        std::fs::copy(&template, &path).expect("copy sqlite template");
         let url = format!("sqlite://{}?mode=rwc", path.display());
-        ecom_db::migrate(&url).await.expect("sqlite migrate");
         let pool = ecom_db::connect(&url).await.expect("sqlite connect");
+        ecom_db::require_migrated(&pool)
+            .await
+            .expect("sqlite template is migrated");
         Self {
             pool,
             app_url: url.clone(),
@@ -80,34 +85,37 @@ impl TestDb {
             .await
             .expect("lock postgres role bootstrap");
         ensure_roles(&admin).await;
+        ensure_postgres_template(&admin).await;
         let db_name = format!("ecom_test_{}", unique_id());
         admin
-            .execute_unprepared(&format!("CREATE DATABASE {db_name} OWNER ecom_owner"))
+            .execute_unprepared(&format!(
+                "CREATE DATABASE {db_name} TEMPLATE {POSTGRES_TEMPLATE} OWNER ecom_owner"
+            ))
             .await
-            .expect("create test database");
+            .expect("clone postgres template");
         admin
             .execute_unprepared(&format!(
                 "GRANT CONNECT ON DATABASE {db_name} TO ecom_app, ecom_rls_bypass"
             ))
             .await
             .expect("grant connect");
-
-        let password = pg_password();
-        let owner_url = format!("postgres://ecom_owner:{password}@127.0.0.1:5432/{db_name}");
-        let app_url = format!("postgres://ecom_app:{password}@127.0.0.1:5432/{db_name}");
-        ecom_db::migrate(&owner_url)
-            .await
-            .expect("postgres migrate as ecom_owner");
         admin
             .execute_unprepared("SELECT pg_advisory_unlock(8811003)")
             .await
             .expect("unlock postgres role bootstrap");
+
+        let password = pg_password();
+        let owner_url = format!("postgres://ecom_owner:{password}@127.0.0.1:5432/{db_name}");
+        let app_url = format!("postgres://ecom_app:{password}@127.0.0.1:5432/{db_name}");
         let pool = ecom_db::connect(&app_url)
             .await
             .expect("connect as ecom_app");
         ecom_db::assert_app_role(&pool)
             .await
             .expect("ecom_app role");
+        ecom_db::require_migrated(&pool)
+            .await
+            .expect("postgres template is migrated");
         Self {
             pool,
             app_url,
@@ -173,7 +181,10 @@ pub async fn seed_two_stores(pool: &Pool) -> Result<TwoStores, ecom_db::DbError>
 
 async fn seed_store(pool: &Pool, store_id: Uuid, code: &str) -> Result<(), ecom_db::DbError> {
     let conn = pool.conn();
-    let txn = conn.begin().await.map_err(|e| ecom_db::DbError(e.to_string()))?;
+    let txn = conn
+        .begin()
+        .await
+        .map_err(|e| ecom_db::DbError(e.to_string()))?;
     match pool.dialect() {
         Dialect::Postgres => {
             txn.execute_raw(Statement::from_sql_and_values(
@@ -278,6 +289,94 @@ fn postgres_admin_url() -> String {
     })
 }
 
+async fn sqlite_template() -> std::path::PathBuf {
+    let stamp = ecom_db::migration_stamp();
+    let template = std::env::temp_dir().join(format!("ecom-test-template-{stamp}.sqlite"));
+    let lock_path = template.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("sqlite template lock");
+    lock.lock().expect("lock sqlite template");
+    let stamp_path = template.with_extension("stamp");
+    if template.is_file()
+        && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+    {
+        return template;
+    }
+    let building = std::env::temp_dir().join(format!("ecom-test-template-{stamp}.building.sqlite"));
+    let _ = std::fs::remove_file(&building);
+    let _ = std::fs::remove_file(format!("{}-wal", building.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", building.display()));
+    let url = format!("sqlite://{}?mode=rwc", building.display());
+    ecom_db::migrate(&url)
+        .await
+        .expect("migrate sqlite template");
+    let pool = ecom_db::connect(&url)
+        .await
+        .expect("sqlite template connect");
+    pool.conn()
+        .execute_unprepared("PRAGMA wal_checkpoint(TRUNCATE)")
+        .await
+        .expect("checkpoint sqlite template");
+    drop(pool);
+    std::fs::copy(&building, &template).expect("store sqlite template");
+    std::fs::write(&stamp_path, stamp.as_bytes()).expect("store sqlite template stamp");
+    let _ = std::fs::remove_file(&building);
+    let _ = std::fs::remove_file(format!("{}-wal", building.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", building.display()));
+    template
+}
+
+async fn ensure_postgres_template(admin: &sea_orm::DatabaseConnection) {
+    let exists = admin
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT 1 FROM pg_database WHERE datname = '{POSTGRES_TEMPLATE}'"),
+        ))
+        .await
+        .expect("lookup postgres template")
+        .is_some();
+    if exists && postgres_template_ready().await {
+        return;
+    }
+    if exists {
+        admin
+            .execute_unprepared(&format!(
+                "DROP DATABASE IF EXISTS {POSTGRES_TEMPLATE} WITH (FORCE)"
+            ))
+            .await
+            .expect("drop stale postgres template");
+    }
+    admin
+        .execute_unprepared(&format!(
+            "CREATE DATABASE {POSTGRES_TEMPLATE} OWNER ecom_owner"
+        ))
+        .await
+        .expect("create postgres template");
+    admin
+        .execute_unprepared(&format!(
+            "GRANT CONNECT ON DATABASE {POSTGRES_TEMPLATE} TO ecom_app, ecom_rls_bypass"
+        ))
+        .await
+        .expect("grant template connect");
+    let password = pg_password();
+    let owner_url = format!("postgres://ecom_owner:{password}@127.0.0.1:5432/{POSTGRES_TEMPLATE}");
+    ecom_db::migrate(&owner_url)
+        .await
+        .expect("migrate postgres template");
+}
+
+async fn postgres_template_ready() -> bool {
+    let password = pg_password();
+    let url = format!("postgres://ecom_owner:{password}@127.0.0.1:5432/{POSTGRES_TEMPLATE}");
+    let Ok(pool) = ecom_db::connect(&url).await else {
+        return false;
+    };
+    ecom_db::require_migrated(&pool).await.is_ok()
+}
+
 async fn ensure_roles(admin: &sea_orm::DatabaseConnection) {
     let password = pg_password();
     let stmts = [
@@ -324,10 +423,15 @@ impl MailSink {
 
     /// The messages written so far, oldest first.
     pub fn messages(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(&self.0) else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(&self.0) else {
+            return Vec::new();
+        };
         let mut paths: Vec<_> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
         paths.sort();
-        paths.iter().map(|p| std::fs::read_to_string(p).expect("mail")).collect()
+        paths
+            .iter()
+            .map(|p| std::fs::read_to_string(p).expect("mail"))
+            .collect()
     }
 }
 
@@ -379,7 +483,9 @@ async fn fixture_host(
         .await
         .expect("install bundled plugins");
     if stripe.is_some() {
-        host.install("bundled:ecom.stripe").await.expect("install stripe");
+        host.install("bundled:ecom.stripe")
+            .await
+            .expect("install stripe");
     }
     host.reload_installed().await.expect("reload plugins");
     std::sync::Arc::new(host.plugins())
@@ -402,6 +508,9 @@ pub async fn fixture_plugins_with_mail(
 
 /// A real plugin host with the bundled Stripe plugin installed and its API sent to `mock`.
 #[cfg(feature = "plugin-host")]
-pub async fn stripe_plugins(db: &ecom_kernel::Db, mock: &stripe_mock::StripeMock) -> std::sync::Arc<ecom_kernel::Plugins> {
+pub async fn stripe_plugins(
+    db: &ecom_kernel::Db,
+    mock: &stripe_mock::StripeMock,
+) -> std::sync::Arc<ecom_kernel::Plugins> {
     fixture_host(db, None, Some(mock)).await
 }
