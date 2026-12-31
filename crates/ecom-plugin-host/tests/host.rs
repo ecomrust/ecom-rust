@@ -964,7 +964,7 @@ fn capability_package(id: &str, version: &str, digest: &str, capabilities: &str)
         source_kind: "file",
         source_ref: digest.into(),
         bundled: false,
-        digest: Some(digest.into()),
+        digest: None,
         archive: None,
         publisher_key_id: None,
     }
@@ -1076,14 +1076,14 @@ async fn upgrade_copies_prior_grants() {
     .await
     .expect("install");
     host.approve("probe.caps", "0.1.0").await.expect("approve");
-    host.install_package(capability_package(
+    let mut upgrade = capability_package(
         "probe.caps",
         "0.2.0",
         "digest-caps-2",
         "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
-    ))
-    .await
-    .expect("upgrade");
+    );
+    upgrade.component = payments_v1();
+    host.install_package(upgrade).await.expect("upgrade");
     assert_eq!(
         capability_rows(&db, "probe.caps", "0.2.0").await,
         [
@@ -1115,14 +1115,14 @@ async fn upgrade_new_capability_stays_pending() {
         probe(&host, &tenant, "probe.granted", "tax US").await,
         "ok:[\"0.1\"]"
     );
-    host.install_package(capability_package(
+    let mut upgrade = capability_package(
         "probe.granted",
         "0.2.0",
         "digest-up-2",
         "core_services = [\"tax\"]\nhttp = [\"api.stripe.com\"]",
-    ))
-    .await
-    .expect("upgrade");
+    );
+    upgrade.component = payments_v1();
+    host.install_package(upgrade).await.expect("upgrade");
     assert_eq!(
         version_status(&db, "probe.granted", "0.2.0").await,
         "pending_approval"
@@ -1254,48 +1254,47 @@ async fn upgrade_waits_for_new_capability() {
     let host = Host::new(db.db().clone()).expect("host");
     host.attach_core_services(Arc::new(Services));
     host.install_package(capability_package(
-        "probe.granted",
+        "probe.wait",
         "0.1.0",
         "digest-wait-1",
         "core_services = [\"tax\"]",
     ))
     .await
     .expect("install");
-    host.approve("probe.granted", "0.1.0")
-        .await
-        .expect("approve");
-    host.install_package(capability_package(
-        "probe.granted",
+    host.approve("probe.wait", "0.1.0").await.expect("approve");
+    let mut upgrade = capability_package(
+        "probe.wait",
         "0.2.0",
         "digest-wait-2",
         "core_services = [\"tax\"]\nhttp = [\"api.stripe.com\"]",
+    );
+    upgrade.component = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/payment-charge-alt/component.wasm"
     ))
-    .await
-    .expect("upgrade");
+    .to_vec();
+    host.install_package(upgrade).await.expect("upgrade");
     let tenant = TenantContext::new(Uuid::now_v7(), "test");
     assert_eq!(
-        probe(&host, &tenant, "probe.granted", "tax US").await,
+        probe(&host, &tenant, "probe.wait", "tax US").await,
         "ok:[\"0.1\"]"
     );
-    host.deny_capability("probe.granted", "0.2.0", "http", "api.stripe.com")
+    host.deny_capability("probe.wait", "0.2.0", "http", "api.stripe.com")
         .await
         .expect("deny new http");
-    assert_eq!(
-        version_status(&db, "probe.granted", "0.2.0").await,
-        "active"
-    );
+    assert_eq!(version_status(&db, "probe.wait", "0.2.0").await, "active");
     assert_eq!(
         probe(
             &host,
             &tenant,
-            "probe.granted",
+            "probe.wait",
             "http https://api.stripe.com/v1"
         )
         .await,
         "denied"
     );
     assert_eq!(
-        probe(&host, &tenant, "probe.granted", "tax US").await,
+        probe(&host, &tenant, "probe.wait", "tax US").await,
         "ok:[\"0.1\"]"
     );
 }

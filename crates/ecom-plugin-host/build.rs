@@ -17,6 +17,17 @@ fn main() {
         "ecom_fixture_payment.wasm",
         &["--cfg", "ecom_plugin_payment"],
     );
+    build_fixture_guest_as(
+        &fixtures.join("payment-charge"),
+        "ecom_fixture_payment.wasm",
+        &[
+            "--cfg",
+            "ecom_plugin_payment",
+            "--cfg",
+            "ecom_plugin_payment_alt",
+        ],
+        "payment-charge-alt",
+    );
     build_fixture_guest(&fixtures.join("email-send"), "ecom_fixture_email.wasm", &[]);
     build_fixture_guest(
         &fixtures.join("delivery-rate"),
@@ -26,6 +37,19 @@ fn main() {
 }
 
 fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &[&str]) {
+    let out_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("fixture directory name");
+    build_fixture_guest_as(dir, wasm_name, rustflags, out_name);
+}
+
+fn build_fixture_guest_as(
+    dir: &std::path::Path,
+    wasm_name: &str,
+    rustflags: &[&str],
+    out_name: &str,
+) {
     println!(
         "cargo:rerun-if-changed={}",
         dir.join("Cargo.toml").display()
@@ -48,7 +72,7 @@ fn build_fixture_guest(dir: &std::path::Path, wasm_name: &str, rustflags: &[&str
     if !built.is_file() {
         panic!("fixture guest did not emit wasm");
     }
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(dir.file_name().unwrap());
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(out_name);
     fs::create_dir_all(&out).unwrap();
     fs::copy(&built, out.join("component.wasm")).expect("place fixture wasm at component.wasm");
     fs::copy(dir.join("plugin.toml"), out.join("plugin.toml")).expect("copy fixture plugin.toml");
