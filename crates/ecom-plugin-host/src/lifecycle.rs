@@ -659,6 +659,7 @@ async fn reusable_version(
     version: &str,
     digest: &str,
     uninstalled: bool,
+    upgrade: bool,
 ) -> Result<Option<Uuid>, HostError> {
     let by_digest = kept_version(conn, backend, plugin_id, "digest", digest).await?;
     let by_version = kept_version(conn, backend, plugin_id, "version", version).await?;
@@ -672,11 +673,14 @@ async fn reusable_version(
         (Some(row), _) | (None, Some(row)) => row,
         (None, None) => return Ok(None),
     };
-    if kept.version != version {
+    if kept.version != version && !upgrade {
         return Err(HostError::new(
             "invalid_package",
             "package digest already belongs to another kept version",
         ));
+    }
+    if upgrade && kept.digest == digest {
+        return Ok(Some(kept.id));
     }
     if !uninstalled {
         if kept.status == "active" && kept.digest == digest {
@@ -796,6 +800,7 @@ async fn persist_install(
                 &package.manifest.version,
                 &digest,
                 uninstalled,
+                replacing.is_some(),
             )
             .await
             {
@@ -809,7 +814,7 @@ async fn persist_install(
                     return Err(err);
                 }
             }
-            if reused && !uninstalled {
+            if reused && !uninstalled && replacing.is_none() {
                 tx.commit().await?;
                 return Ok(true);
             }
@@ -942,6 +947,7 @@ async fn persist_install(
                 &package.manifest.version,
                 &digest,
                 uninstalled,
+                replacing.is_some(),
             )
             .await
             {
@@ -955,7 +961,7 @@ async fn persist_install(
                     return Err(err);
                 }
             }
-            if reused && !uninstalled {
+            if reused && !uninstalled && replacing.is_none() {
                 tx.commit().await?;
                 return Ok(true);
             }
