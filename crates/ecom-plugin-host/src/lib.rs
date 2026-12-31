@@ -27,6 +27,7 @@ pub use package::{
     fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
     resolve_source, store_archive, verify_signed_archive,
 };
+pub use plugin_data::{apply_storage_timeout, sqlite_storage_deadline};
 pub use runtime::Runtime;
 
 #[derive(Clone)]

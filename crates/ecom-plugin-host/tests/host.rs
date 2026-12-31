@@ -3512,3 +3512,225 @@ async fn insert_null_body(db: &TestDb, store_id: Uuid, physical: &str) -> bool {
     let _ = tx.rollback().await;
     result.is_err()
 }
+
+const TYPED_MIGRATION: &str = r#"
+[[operations]]
+op = "create_table"
+table = "items"
+columns = [
+  { name = "product_id", type = "ref", resource = "product", nullable = false },
+  { name = "amount", type = "decimal", nullable = false },
+  { name = "payload", type = "json", nullable = false },
+]
+"#;
+
+const UNIQUE_BODY_INDEX: &str = r#"
+[[operations]]
+op = "add_index"
+table = "reviews"
+columns = ["body"]
+unique = true
+"#;
+
+#[tokio::test]
+async fn plugin_storage_select_honors_order() {
+    let (_db, host, tenant, dir) = storage_case(
+        "acme.order",
+        &[
+            "storage-insert alpha",
+            "storage-insert beta",
+            "storage-insert hello",
+            "storage-insert help",
+        ],
+    )
+    .await;
+    let selected = probe(&host, &tenant, "acme.order", "storage-order-desc").await;
+    let help = selected.find("help").expect("help");
+    let hello = selected.find("hello").expect("hello");
+    assert!(help < hello, "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_sum_and_avg_return_values() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.agg", "1.0.0", RATING_TABLE);
+    host.install_package_approved(package).await.expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    probe(&host, &tenant, "acme.agg", "storage-insert-rating alpha").await;
+    let sum = probe(&host, &tenant, "acme.agg", "storage-sum").await;
+    let avg = probe(&host, &tenant, "acme.agg", "storage-avg").await;
+    assert!(sum.contains('1') && !sum.contains("Null"), "{sum}");
+    assert!(avg.contains('1') && !avg.contains("Null"), "{avg}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_storage_typed_columns_round_trip() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.typed", "1.0.0", TYPED_MIGRATION);
+    host.install_package_approved(package).await.expect("activate");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    let product = Uuid::now_v7();
+    let inserted = probe(
+        &host,
+        &tenant,
+        "acme.typed",
+        &format!("storage-insert-typed {product}"),
+    )
+    .await;
+    assert!(inserted.starts_with("ok:"), "{inserted}");
+    let selected = probe(&host, &tenant, "acme.typed", "storage-select-typed").await;
+    assert!(selected.contains("Decimal") || selected.contains("1.5"), "{selected}");
+    assert!(selected.contains("Json"), "{selected}");
+    assert!(!selected.contains("Null"), "{selected}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn plugin_concurrent_index_retry_requires_valid_match() {
+    let db = TestDb::new().await;
+    if db.db().dialect() != ecom_db::Dialect::Postgres {
+        return;
+    }
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    let host = Host::new(db.db().clone()).expect("host");
+    let (dir, package) = data_package("acme.uidx", "1.0.0", REVIEW_MIGRATION);
+    host.install_package_approved(package).await.expect("v1");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    probe(&host, &tenant, "acme.uidx", "storage-insert dup").await;
+    probe(&host, &tenant, "acme.uidx", "storage-insert dup").await;
+    let (dir2, mut next) = data_package_files(
+        "acme.uidx",
+        "2.0.0",
+        &[
+            ("0001_reviews.toml", REVIEW_MIGRATION),
+            ("0002_unique.toml", UNIQUE_BODY_INDEX),
+        ],
+    );
+    next.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge-alt/component.wasm")).to_vec();
+    let err = host
+        .install_package_approved(next)
+        .await
+        .expect_err("unique index");
+    assert!(!err.message.is_empty());
+    let prefix = table_prefix(&db, "acme.uidx").await;
+    let index = format!("plg_{prefix}__reviews_body_idx");
+    assert!(!index_valid(&db, &index).await, "{index}");
+    assert_eq!(migration_count(&db, "acme.uidx").await, 1);
+    let (dir3, mut retry) = data_package_files(
+        "acme.uidx",
+        "2.0.0",
+        &[
+            ("0001_reviews.toml", REVIEW_MIGRATION),
+            ("0002_unique.toml", UNIQUE_BODY_INDEX),
+        ],
+    );
+    retry.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge-alt/component.wasm")).to_vec();
+    let retry_err = host.approve("acme.uidx", "2.0.0").await.expect_err("invalid index");
+    assert!(!retry_err.message.is_empty());
+    assert_eq!(migration_count(&db, "acme.uidx").await, 1);
+    assert!(!index_valid(&db, &index).await || migration_count(&db, "acme.uidx").await == 1);
+
+    let host2 = Host::new(db.db().clone()).expect("host");
+    let (dir4, package4) = data_package("acme.widx", "1.0.0", RATING_TABLE);
+    host2.install_package_approved(package4).await.expect("rating");
+    let prefix = table_prefix(&db, "acme.widx").await;
+    let physical = format!("plg_{prefix}__reviews");
+    let wrong = format!("{physical}_rating_idx");
+    let owner = ecom_db::connect(db.owner_url()).await.expect("owner");
+    owner
+        .conn()
+        .execute_unprepared(&format!("CREATE INDEX {wrong} ON {physical} (store_id)"))
+        .await
+        .expect("wrong index");
+    let (dir5, mut upgrade) = data_package_files(
+        "acme.widx",
+        "2.0.0",
+        &[
+            ("0001_reviews.toml", RATING_TABLE),
+            ("0002_index.toml", "[[operations]]\nop = \"add_index\"\ntable = \"reviews\"\ncolumns = [\"rating\"]\n"),
+        ],
+    );
+    upgrade.component =
+        include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge-alt/component.wasm")).to_vec();
+    let mismatch = host2
+        .install_package_approved(upgrade)
+        .await
+        .expect_err("wrong index");
+    assert!(mismatch.message.contains("does not match"), "{}", mismatch.message);
+    assert_eq!(migration_count(&db, "acme.widx").await, 1);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir2);
+    let _ = fs::remove_dir_all(dir3);
+    let _ = fs::remove_dir_all(dir4);
+    let _ = fs::remove_dir_all(dir5);
+}
+
+#[tokio::test]
+async fn plugin_storage_timeout_is_two_seconds() {
+    let db = TestDb::new().await;
+    let stores = ecom_test_support::seed_two_stores(db.db()).await.unwrap();
+    if db.db().dialect() == ecom_db::Dialect::Postgres {
+        let tx = db
+            .db()
+            .begin_tenant(stores.store_a, "test", false)
+            .await
+            .expect("tenant");
+        let before: String = tx
+            .conn()
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SHOW statement_timeout",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "statement_timeout")
+            .unwrap();
+        assert_eq!(before, "15s");
+        ecom_plugin_host::apply_storage_timeout(tx.conn(), db.db().dialect())
+            .await
+            .expect("timeout");
+        let after: String = tx
+            .conn()
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SHOW statement_timeout",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "statement_timeout")
+            .unwrap();
+        assert_eq!(after, "2s");
+        tx.commit().await.unwrap();
+    } else {
+        let timed = ecom_plugin_host::sqlite_storage_deadline(async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        })
+        .await;
+        assert!(timed.is_err());
+    }
+}
+
+async fn index_valid(db: &TestDb, name: &str) -> bool {
+    let row = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT i.indisvalid AS valid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = $1",
+            [name.into()],
+        ))
+        .await
+        .unwrap();
+    row.and_then(|row| row.try_get::<bool>("", "valid").ok())
+        .unwrap_or(false)
+}

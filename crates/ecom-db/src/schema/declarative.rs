@@ -456,6 +456,18 @@ pub fn concurrent_index_sql(
     index_sql(&physical, columns, unique, true)
 }
 
+pub fn concurrent_index_name(prefix: &str, table: &str, columns: &[String]) -> Result<String, String> {
+    let physical = physical_table(prefix, table)?;
+    for column in columns {
+        ident(column)?;
+    }
+    Ok(fit_ident(index_name(&physical, columns)))
+}
+
+pub fn drop_concurrent_index_sql(name: &str) -> String {
+    format!("DROP INDEX CONCURRENTLY IF EXISTS {name}")
+}
+
 fn index_name(physical: &str, columns: &[String]) -> String {
     format!("{physical}_{}_idx", columns.join("_"))
 }

@@ -401,6 +401,55 @@ mod probe {
                     },
                 }))
             }
+            "storage-order-desc" => show(storage::select(&storage::SelectQuery {
+                table: "reviews".into(),
+                columns: vec!["body".into()],
+                filter: vec![],
+                order: vec![storage::OrderBy {
+                    column: "body".into(),
+                    descending: true,
+                }],
+                limit: 20,
+                cursor: None,
+            })),
+            "storage-sum" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Sum,
+                    column: Some("rating".into()),
+                    alias: "total".into(),
+                }],
+                limit: 10,
+            })),
+            "storage-avg" => show(storage::aggregate_rows(&storage::AggregateQuery {
+                table: "reviews".into(),
+                filter: vec![],
+                group_by: vec![],
+                aggregates: vec![storage::Aggregate {
+                    function: storage::AggregateFn::Avg,
+                    column: Some("rating".into()),
+                    alias: "mean".into(),
+                }],
+                limit: 10,
+            })),
+            "storage-insert-typed" => show(storage::insert(
+                "items",
+                &[vec![
+                    ("product_id".into(), storage::Value::Id(arg.into())),
+                    ("amount".into(), storage::Value::Decimal("1.5".into())),
+                    ("payload".into(), storage::Value::Json("{\"a\":1}".into())),
+                ]],
+            )),
+            "storage-select-typed" => show(storage::select(&storage::SelectQuery {
+                table: "items".into(),
+                columns: vec!["product_id".into(), "amount".into(), "payload".into()],
+                filter: vec![],
+                order: vec![],
+                limit: 20,
+                cursor: None,
+            })),
             "storage-prefix" => show(storage::select(&storage::SelectQuery {
                 table: "reviews".into(),
                 columns: vec!["body".into()],

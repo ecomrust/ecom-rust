@@ -217,6 +217,26 @@ fn check_migration_numbers(files: &[(String, String)]) -> Result<(), HostError> 
     Ok(())
 }
 
+pub async fn apply_storage_timeout(
+    conn: &impl ConnectionTrait,
+    dialect: ecom_db::Dialect,
+) -> Result<(), HostError> {
+    if dialect == ecom_db::Dialect::Postgres {
+        conn.execute_unprepared("SET LOCAL statement_timeout = '2s'")
+            .await
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub async fn sqlite_storage_deadline<T>(
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, HostError> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), future)
+        .await
+        .map_err(|_| HostError::new("unavailable", "storage statement timed out"))
+}
+
 pub fn checksum(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -352,11 +372,15 @@ pub async fn apply_migrations(
             tx.commit()
                 .await
                 .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
-            for stmt in &concurrent_sql {
-                ddl.conn()
-                    .execute_unprepared(stmt)
-                    .await
-                    .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+            for operation in &operations {
+                if let Operation::AddIndex {
+                    table,
+                    columns,
+                    unique,
+                } = operation
+                {
+                    apply_concurrent_index(&ddl, &installation.1, table, columns, *unique).await?;
+                }
             }
             let tx = ddl
                 .conn()
@@ -372,6 +396,89 @@ pub async fn apply_migrations(
         continue;
     }
     Ok(())
+}
+
+async fn apply_concurrent_index(
+    ddl: &Pool,
+    prefix: &str,
+    table: &str,
+    columns: &[String],
+    unique: bool,
+) -> Result<(), HostError> {
+    let name = declarative::concurrent_index_name(prefix, table, columns)
+        .map_err(|e| HostError::new("invalid_package", e))?;
+    if let Some((valid, _)) = index_state(ddl, &name).await? {
+        if !valid {
+            ddl.conn()
+                .execute_unprepared(&declarative::drop_concurrent_index_sql(&name))
+                .await
+                .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+        }
+    }
+    let sql = declarative::concurrent_index_sql(prefix, table, columns, unique)
+        .map_err(|e| HostError::new("invalid_package", e))?;
+    ddl.conn()
+        .execute_unprepared(&sql)
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let Some((valid, unique_live)) = index_state(ddl, &name).await? else {
+        return Err(HostError::new(
+            "invalid_package",
+            "plugin index was not created",
+        ));
+    };
+    if !valid || unique_live != unique || !index_matches(ddl, &name, columns).await? {
+        return Err(HostError::new(
+            "invalid_package",
+            "plugin index does not match the migration",
+        ));
+    }
+    Ok(())
+}
+
+async fn index_state(ddl: &Pool, name: &str) -> Result<Option<(bool, bool)>, HostError> {
+    let row = ddl
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT i.indisvalid AS valid, i.indisunique AS uniq \
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+             WHERE c.relname = $1",
+            [name.into()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.try_get("", "valid")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+        row.try_get("", "uniq")
+            .map_err(|e| HostError::new("invalid_package", e.to_string()))?,
+    )))
+}
+
+async fn index_matches(ddl: &Pool, name: &str, columns: &[String]) -> Result<bool, HostError> {
+    let row = ddl
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_get_indexdef(c.oid) AS def FROM pg_class c WHERE c.relname = $1",
+            [name.into()],
+        ))
+        .await
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let def: String = row
+        .try_get("", "def")
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let mut expected = vec!["store_id".to_string()];
+    expected.extend(columns.iter().cloned());
+    let needle = format!("({})", expected.join(", "));
+    Ok(def.contains(&needle))
 }
 
 async fn record_migration(
@@ -675,6 +782,108 @@ pub mod storage_error {
     }
 }
 
+pub fn bind_column(
+    dialect: ecom_db::Dialect,
+    ty: &str,
+    value: &storage::Value,
+) -> Result<sea_orm::Value, storage_error::Error> {
+    if matches!(value, storage::Value::Null) {
+        return Ok(sea_orm::Value::String(None));
+    }
+    if ty == "decimal" {
+        let text = match value {
+            storage::Value::Decimal(text) | storage::Value::Text(text) => text.as_str(),
+            _ => return Err(storage_error::Error::Invalid("decimal")),
+        };
+        return if dialect == ecom_db::Dialect::Sqlite {
+            Ok(scale_decimal(text)?.into())
+        } else {
+            Ok(text.to_string().into())
+        };
+    }
+    if ty == "json" {
+        let text = match value {
+            storage::Value::Json(text) | storage::Value::Text(text) => text.clone(),
+            _ => return Err(storage_error::Error::Invalid("json")),
+        };
+        return Ok(text.into());
+    }
+    bind_value(dialect, value)
+}
+
+pub fn cast_placeholder(dialect: ecom_db::Dialect, index: usize, ty: &str) -> String {
+    let mark = placeholder(dialect, index);
+    if dialect != ecom_db::Dialect::Postgres {
+        return mark;
+    }
+    match ty {
+        "uuid" | "ref" | "foreign" => format!("{mark}::uuid"),
+        "decimal" => format!("{mark}::numeric"),
+        "json" => format!("{mark}::jsonb"),
+        _ => mark,
+    }
+}
+
+pub fn select_expr(dialect: ecom_db::Dialect, column: &str, ty: &str) -> String {
+    if dialect == ecom_db::Dialect::Postgres
+        && matches!(ty, "uuid" | "ref" | "foreign" | "decimal" | "json")
+    {
+        format!("{column}::text AS {column}")
+    } else {
+        column.to_string()
+    }
+}
+
+fn scale_decimal(text: &str) -> Result<i64, storage_error::Error> {
+    let negative = text.starts_with('-');
+    let text = text.trim_start_matches('-');
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) || frac.len() > 4
+        || !frac.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(storage_error::Error::Invalid("decimal"));
+    }
+    let whole: i64 = whole
+        .parse()
+        .map_err(|_| storage_error::Error::Invalid("decimal"))?;
+    let mut frac_text = frac.to_string();
+    while frac_text.len() < 4 {
+        frac_text.push('0');
+    }
+    let frac: i64 = if frac_text.is_empty() {
+        0
+    } else {
+        frac_text
+            .parse()
+            .map_err(|_| storage_error::Error::Invalid("decimal"))?
+    };
+    let scaled = whole
+        .checked_mul(10_000)
+        .and_then(|n| n.checked_add(frac))
+        .ok_or(storage_error::Error::Invalid("decimal"))?;
+    Ok(if negative { -scaled } else { scaled })
+}
+
+pub fn unscale_decimal(scaled: i64) -> String {
+    let negative = scaled < 0;
+    let scaled = scaled.abs();
+    let whole = scaled / 10_000;
+    let frac = scaled % 10_000;
+    let mut text = if frac == 0 {
+        whole.to_string()
+    } else {
+        let mut frac = format!("{frac:04}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        format!("{whole}.{frac}")
+    };
+    if negative {
+        text.insert(0, '-');
+    }
+    text
+}
+
 pub fn bind_value(
     dialect: ecom_db::Dialect,
     value: &storage::Value,
@@ -780,9 +989,10 @@ pub fn predicate_sql(
                         return Err(storage_error::Error::Invalid("values"));
                     }
                     let mut marks = Vec::new();
+                    let ty = table.columns.get(column).map(String::as_str).unwrap_or("text");
                     for value in &condition.values {
-                        binds.push(bind_value(dialect, value)?);
-                        marks.push(placeholder(dialect, binds.len()));
+                        binds.push(bind_column(dialect, ty, value)?);
+                        marks.push(cast_placeholder(dialect, binds.len(), ty));
                     }
                     let op = if condition.op == storage::Op::In {
                         "IN"
@@ -805,9 +1015,15 @@ pub fn predicate_sql(
                             };
                             binds.push(pattern.into());
                         } else {
-                            binds.push(bind_value(dialect, &condition.value)?);
+                            let ty = table.columns.get(column).map(String::as_str).unwrap_or("text");
+                            binds.push(bind_column(dialect, ty, &condition.value)?);
                         }
-                        placeholder(dialect, binds.len())
+                        let ty = table.columns.get(column).map(String::as_str).unwrap_or("text");
+                        if matches!(other, storage::Op::StartsWith | storage::Op::Contains) {
+                            placeholder(dialect, binds.len())
+                        } else {
+                            cast_placeholder(dialect, binds.len(), ty)
+                        }
                     };
                     let op = match other {
                         storage::Op::Eq => "=",
