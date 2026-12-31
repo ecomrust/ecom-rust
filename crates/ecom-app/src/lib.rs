@@ -45,6 +45,9 @@ pub async fn plugin_install_with(
     ecom_db::require_migrated(&pool).await?;
     load_publisher_keys(&pool, &config).await?;
     let host = ecom_plugin_host::Host::new(pool.clone())?;
+    if let Some(dir) = config.plugins.cache_dir.as_deref() {
+        host.set_cache_dir(dir);
+    }
     let kernel = ecom_kernel::Kernel::new(
         ecom_kernel::Db::new(pool.clone()),
         std::sync::Arc::new(host.plugins()),
@@ -117,7 +120,11 @@ async fn plugin_host() -> Result<ecom_plugin_host::Host, Box<dyn std::error::Err
         )?;
     let pool = ecom_db::connect(url).await?;
     ecom_db::require_migrated(&pool).await?;
-    Ok(ecom_plugin_host::Host::new(pool)?)
+    let host = ecom_plugin_host::Host::new(pool)?;
+    if let Some(dir) = config.plugins.cache_dir.as_deref() {
+        host.set_cache_dir(dir);
+    }
+    Ok(host)
 }
 
 pub async fn plugin_capability_grant(
@@ -159,6 +166,23 @@ pub async fn plugin_reject(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (plugin, version) = split_plugin_version(plugin_version)?;
     plugin_host().await?.reject(plugin, version).await?;
+    Ok(())
+}
+
+pub async fn plugin_rollback(plugin: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    plugin_host().await?.rollback(plugin).await?;
+    Ok(())
+}
+
+pub async fn plugin_uninstall(
+    plugin: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    plugin_host().await?.uninstall(plugin).await?;
+    Ok(())
+}
+
+pub async fn plugin_purge(plugin: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    plugin_host().await?.purge(plugin).await?;
     Ok(())
 }
 
@@ -216,6 +240,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let secrets = secrets::resolve_secrets(&config, &std::env::current_dir()?)?;
         let host = ecom_plugin_host::Host::new(pool.clone())?;
         host.configure(config::host_config(&config)?);
+        if let Some(dir) = config.plugins.cache_dir.as_deref() {
+            host.set_cache_dir(dir);
+        }
         load_publisher_keys(&pool, &config).await?;
         host.ensure_default_bundled().await?;
         host.reload_installed().await?;
@@ -264,6 +291,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// Job handlers and event subscribers the server runs, wired to the kernel ports.
 pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_jobs::Jobs {
     let mut jobs = ecom_jobs::Jobs::new(kernel.db.clone());
+    jobs.hold_plugins(kernel.plugins.clone());
     let retention = i64::from(config.outbox_retention_days) * 86_400;
     jobs.handle(ecom_jobs::PRUNE_OUTBOX, move |ctx| async move {
         ecom_jobs::prune_outbox(ctx.db.pool(), retention).await?;

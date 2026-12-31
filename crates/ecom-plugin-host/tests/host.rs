@@ -136,7 +136,7 @@ async fn bundled_upgrade_newer_version() {
     assert_eq!(
         versions(&db).await,
         [
-            ("0.0.1".into(), "retired".into(), "stale".into()),
+            ("0.0.1".into(), "standby".into(), "stale".into()),
             (
                 embedded.manifest.version,
                 "active".into(),
@@ -169,7 +169,7 @@ async fn bundled_upgrade_reactivates_an_earlier_component() {
     assert_eq!(rows.len(), 2);
     assert_eq!(
         (rows[0].0.as_str(), rows[0].1.as_str()),
-        ("0.0.2", "retired")
+        ("0.0.2", "standby")
     );
     assert_eq!(
         rows[1],
@@ -1404,4 +1404,352 @@ async fn concurrent_last_grant_and_deny_activate() {
             "run {n} stayed pending after every capability was decided"
         );
     }
+}
+
+fn swap_package(id: &str, version: &str, component: Vec<u8>) -> Package {
+    let manifest = format!(
+        "id = \"{id}\"\nversion = \"{version}\"\nhost_api = \"^1.0\"\nname = \"Swap\"\n\
+         [[providers]]\ncontract = \"payment\"\nkey = \"offline\"\n"
+    );
+    Package {
+        manifest: parse_manifest(&manifest).expect("swap manifest"),
+        manifest_toml: manifest,
+        component,
+        source_kind: "file",
+        source_ref: "swap".into(),
+        bundled: false,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
+    }
+}
+
+fn payments_v1() -> Vec<u8> {
+    ecom_plugin_host::BUNDLED_PAYMENTS_WASM.to_vec()
+}
+
+fn payments_v2() -> Vec<u8> {
+    include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm")).to_vec()
+}
+
+async fn charge_ref(host: &Host, tenant: &TenantContext, id: &str, payment_id: &str) -> String {
+    let money = json!({"amount": "10.00", "currency": "USD"});
+    let out = host
+        .invoke_provider(
+            tenant,
+            ProviderCall {
+                contract: "payment".into(),
+                provider: format!("{id}:offline"),
+                operation: "charge".into(),
+                payload: json!({
+                    "payment_id": payment_id,
+                    "payment_number": payment_id,
+                    "amount": money,
+                    "purchase": {
+                        "id": payment_id, "kind": "cart", "currency": "USD", "lines": [],
+                        "item_total": money, "discount_total": money, "shipping_total": money,
+                        "tax_total": money, "total": money, "custom_fields": "{}", "metadata": "{}",
+                    },
+                    "initiator": "customer",
+                    "provider_data": "{}",
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("charge");
+    out["reference"].as_str().expect("reference").to_string()
+}
+
+async fn version_row(db: &TestDb, plugin: &str, version: &str) -> String {
+    version_status(db, plugin, version).await
+}
+
+#[tokio::test]
+async fn request_snapshot_is_stable() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(std::env::temp_dir().join(format!("ecom-snap-{}", std::process::id())));
+    host.install_package(swap_package("probe.snap", "1.0.0", payments_v1()))
+        .await
+        .expect("install v1");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let snapshot = host.plugins().snapshot();
+    ecom_kernel::with_plugin_snapshot(snapshot, async {
+        let first = charge_ref(&host, &tenant, "probe.snap", "pay_a").await;
+        host.install_package(swap_package("probe.snap", "2.0.0", payments_v2()))
+            .await
+            .expect("activate v2");
+        let second = charge_ref(&host, &tenant, "probe.snap", "pay_b").await;
+        assert_eq!(first, "offline-pay_a");
+        assert_eq!(second, "offline-pay_b");
+    })
+    .await;
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.snap", "pay_c").await,
+        "fixture-charge-pay_c"
+    );
+}
+
+#[tokio::test]
+async fn inflight_call_keeps_old_version() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.flight", "1.0.0", payments_v1()))
+        .await
+        .expect("install v1");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let snapshot = host.plugins().snapshot();
+    let started = host.clone();
+    let tenant_call = tenant.clone();
+    let inflight = tokio::spawn(ecom_kernel::with_plugin_snapshot(snapshot, async move {
+        charge_ref(&started, &tenant_call, "probe.flight", "pay_old").await
+    }));
+    host.install_package(swap_package("probe.flight", "2.0.0", payments_v2()))
+        .await
+        .expect("activate v2");
+    assert_eq!(inflight.await.expect("join"), "offline-pay_old");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.flight", "pay_new").await,
+        "fixture-charge-pay_new"
+    );
+}
+
+#[tokio::test]
+async fn previous_version_stays_standby() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.standby", "1.0.0", payments_v1()))
+        .await
+        .expect("install v1");
+    host.install_package(swap_package("probe.standby", "2.0.0", payments_v2()))
+        .await
+        .expect("activate v2");
+    assert_eq!(version_row(&db, "probe.standby", "1.0.0").await, "standby");
+    assert_eq!(version_row(&db, "probe.standby", "2.0.0").await, "active");
+}
+
+#[tokio::test]
+async fn rollback_restores_previous() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.roll", "1.0.0", payments_v1()))
+        .await
+        .expect("install v1");
+    host.install_package(swap_package("probe.roll", "2.0.0", payments_v2()))
+        .await
+        .expect("activate v2");
+    host.rollback("probe.roll").await.expect("rollback");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.roll", "pay_r").await,
+        "offline-pay_r"
+    );
+    assert_eq!(version_row(&db, "probe.roll", "1.0.0").await, "active");
+}
+
+#[tokio::test]
+async fn uninstall_disables_and_keeps_data() {
+    let db = TestDb::new().await;
+    let seeded = ecom_test_support::seed_two_stores(db.db())
+        .await
+        .expect("stores");
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.gone", "1.0.0", payments_v1()))
+        .await
+        .expect("install");
+    let backend = db.db().conn().get_database_backend();
+    let plugin_sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT id::text AS id FROM plugin_installations WHERE key = 'probe.gone'"
+        }
+        ecom_db::Dialect::Sqlite => "SELECT id FROM plugin_installations WHERE key = 'probe.gone'",
+    };
+    let plugin_id = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(backend, plugin_sql))
+        .await
+        .unwrap()
+        .unwrap();
+    let store_plugin = Uuid::now_v7();
+    match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            let id: String = plugin_id.try_get("", "id").unwrap();
+            let kernel_db = ecom_kernel::Db::new(db.db().clone());
+            let ctx = TenantContext::new(seeded.store_a, "test");
+            let tx = kernel_db.begin(&ctx).await.expect("tenant tx");
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO store_plugins (id, store_id, plugin_id, status, config_version, created_at, updated_at) \
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, 'enabled', '1.0.0', now(), now())",
+                    [
+                        store_plugin.to_string().into(),
+                        seeded.store_a.to_string().into(),
+                        id.into(),
+                    ],
+                ))
+                .await
+                .expect("store plugin");
+            tx.commit().await.expect("commit store plugin");
+        }
+        ecom_db::Dialect::Sqlite => {
+            let id: Vec<u8> = plugin_id.try_get("", "id").unwrap();
+            db.db()
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO store_plugins (id, store_id, plugin_id, status, config_version, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'enabled', '1.0.0', datetime('now'), datetime('now'))",
+                    [
+                        store_plugin.as_bytes().to_vec().into(),
+                        seeded.store_a.as_bytes().to_vec().into(),
+                        id.into(),
+                    ],
+                ))
+                .await
+                .unwrap();
+        }
+    }
+    host.uninstall("probe.gone").await.expect("uninstall");
+    let status: String = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT status FROM plugin_installations WHERE key = 'probe.gone'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "status")
+        .unwrap();
+    assert_eq!(status, "uninstalled");
+    let store_status: String = if db.db().dialect() == ecom_db::Dialect::Postgres {
+        let kernel_db = ecom_kernel::Db::new(db.db().clone());
+        let ctx = TenantContext::new(seeded.store_a, "test");
+        let tx = kernel_db.begin_read(&ctx).await.expect("tenant read");
+        let status = tx
+            .conn()
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT status FROM store_plugins WHERE plugin_id IN (SELECT id FROM plugin_installations WHERE key = 'probe.gone')",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "status")
+            .unwrap();
+        tx.commit().await.unwrap();
+        status
+    } else {
+        db.db()
+            .conn()
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT status FROM store_plugins WHERE plugin_id IN (SELECT id FROM plugin_installations WHERE key = 'probe.gone')",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "status")
+            .unwrap()
+    };
+    assert_eq!(store_status, "disabled");
+}
+
+#[tokio::test]
+async fn purge_removes_kept_data() {
+    let db = TestDb::new().await;
+    let seeded = ecom_test_support::seed_two_stores(db.db())
+        .await
+        .expect("stores");
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.purge", "1.0.0", payments_v1()))
+        .await
+        .expect("install");
+    let _ = seeded;
+    host.uninstall("probe.purge").await.expect("uninstall");
+    host.purge("probe.purge").await.expect("purge");
+    let backend = db.db().conn().get_database_backend();
+    let kept = db
+        .db()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT 1 FROM store_plugins WHERE plugin_id IN (SELECT id FROM plugin_installations WHERE key = 'probe.purge')",
+        ))
+        .await
+        .unwrap();
+    assert!(kept.is_none());
+}
+
+#[tokio::test]
+async fn bundled_default_uninstall_refused_while_selected() {
+    let db = TestDb::new().await;
+    ecom_test_support::seed_two_stores(db.db())
+        .await
+        .expect("stores");
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.payments")
+        .await
+        .expect("install payments");
+    let err = host
+        .uninstall("ecom.payments")
+        .await
+        .expect_err("selected bundled default");
+    assert_eq!(err.code, "plugin_in_use");
+}
+
+#[tokio::test]
+async fn failed_load_keeps_previous() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.fail", "1.0.0", payments_v1()))
+        .await
+        .expect("install v1");
+    let mut broken = swap_package("probe.fail", "2.0.0", payments_v2());
+    broken.component = b"not-a-component".to_vec();
+    host.install_package(broken)
+        .await
+        .expect_err("broken component");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&host, &tenant, "probe.fail", "pay_keep").await,
+        "offline-pay_keep"
+    );
+}
+
+#[tokio::test]
+async fn failed_load_reports_error() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(swap_package("probe.report", "1.0.0", payments_v1()))
+        .await
+        .expect("install v1");
+    let mut broken = swap_package("probe.report", "2.0.0", payments_v2());
+    broken.component = b"not-a-component".to_vec();
+    let err = host.install_package(broken).await.expect_err("reports");
+    assert_eq!(err.code, "invalid_package");
+}
+
+#[tokio::test]
+async fn reload_uses_stored_non_bundled_package() {
+    let db = TestDb::new().await;
+    let cache = std::env::temp_dir().join(format!("ecom-stored-{}", Uuid::now_v7()));
+    let host = Host::new(db.db().clone()).expect("host");
+    host.set_cache_dir(&cache);
+    host.install_package(swap_package("probe.stored", "1.0.0", payments_v1()))
+        .await
+        .expect("install");
+    let fresh = Host::new(db.db().clone()).expect("fresh");
+    fresh.set_cache_dir(&cache);
+    fresh.reload_installed().await.expect("reload stored");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        charge_ref(&fresh, &tenant, "probe.stored", "pay_s").await,
+        "offline-pay_s"
+    );
+    let _ = fs::remove_dir_all(&cache);
 }

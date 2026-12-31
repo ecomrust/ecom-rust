@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use ecom_kernel::permissions::PermissionSet;
-use ecom_kernel::{Db, TenantContext};
+use ecom_kernel::{Db, PluginSnapshot, TenantContext, with_plugin_snapshot};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -19,9 +19,6 @@ pub enum Group {
     Account,
     Tenant,
 }
-
-#[derive(Clone, Debug)]
-pub struct PluginSnapshot;
 
 #[derive(Clone, Debug)]
 pub struct RequestAuth {
@@ -79,19 +76,23 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
     // LoadPermissions → LocaleContext → Authorize → Idempotency.
     let mut auth = authenticate(&state, &spec, req.headers()).await?;
     resolve_tenant(&state, &spec, req.headers(), &mut auth).await?;
-    plugin_snapshot(&mut req);
-    let (req, ticket) = match rate_limit(&state, &spec, &auth, req)? {
-        Ok(allowed) => allowed,
-        Err(refused) => return Ok(refused),
-    };
-    let Some(ticket) = ticket else {
-        return dispatch(state, spec, auth, req, next).await;
-    };
-    let limiter = state.limiter.clone();
-    let response = dispatch(state, spec, auth, req, next)
-        .await
-        .unwrap_or_else(IntoResponse::into_response);
-    Ok(ticket.settle(&limiter, response))
+    let snapshot = state.kernel.plugins.snapshot();
+    plugin_snapshot(&mut req, snapshot.clone());
+    with_plugin_snapshot(snapshot, async move {
+        let (req, ticket) = match rate_limit(&state, &spec, &auth, req)? {
+            Ok(allowed) => allowed,
+            Err(refused) => return Ok(refused),
+        };
+        let Some(ticket) = ticket else {
+            return dispatch(state, spec, auth, req, next).await;
+        };
+        let limiter = state.limiter.clone();
+        let response = dispatch(state, spec, auth, req, next)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+        Ok(ticket.settle(&limiter, response))
+    })
+    .await
 }
 
 async fn dispatch(
@@ -401,8 +402,8 @@ async fn resolve_tenant(
     }
 }
 
-fn plugin_snapshot(req: &mut Request) {
-    req.extensions_mut().insert(PluginSnapshot);
+fn plugin_snapshot(req: &mut Request, snapshot: PluginSnapshot) {
+    req.extensions_mut().insert(snapshot);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -23,6 +23,9 @@ pub const BUNDLED_PAYMENTS_MANIFEST: &str =
     include_str!("../../../plugins/ecom.payments/plugin.toml");
 pub const BUNDLED_PAYMENTS_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ecom.payments/component.wasm"));
+/// Payment guest used by lifecycle tests to tell two versions apart.
+pub const FIXTURE_PAYMENT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm"));
 
 const MAX_COMPRESSED: u64 = 64 * 1024 * 1024;
 const MAX_UNCOMPRESSED: u64 = 256 * 1024 * 1024;

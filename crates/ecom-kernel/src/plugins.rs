@@ -1,3 +1,5 @@
+use std::any::Any;
+use std::future::Future;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -7,19 +9,60 @@ use crate::context::TenantContext;
 use crate::ports::dto::{ProviderRef, TaxDestination, TaxRateInfo, WorkflowError};
 use crate::ports::{Ports, PricingPort, ProviderBindingPort};
 
-#[derive(Clone, Debug, Default)]
+tokio::task_local! {
+    static PLUGIN_SNAPSHOT: PluginSnapshot;
+}
+
+/// Immutable plugin registry captured at the start of a request or job.
+#[derive(Clone, Default)]
 pub struct PluginSnapshot {
     generation: u64,
+    payload: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for PluginSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginSnapshot")
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 impl PluginSnapshot {
     pub fn new(generation: u64) -> Self {
-        Self { generation }
+        Self {
+            generation,
+            payload: None,
+        }
+    }
+
+    pub fn with_payload(generation: u64, payload: Arc<dyn Any + Send + Sync>) -> Self {
+        Self {
+            generation,
+            payload: Some(payload),
+        }
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    pub fn payload<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.payload.as_ref()?.downcast_ref()
+    }
+}
+
+/// Runs `fut` with `snapshot` pinned for every plugin call on this task.
+pub async fn with_plugin_snapshot<F, T>(snapshot: PluginSnapshot, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    PLUGIN_SNAPSHOT.scope(snapshot, fut).await
+}
+
+/// Snapshot pinned on this task, if a request or job stored one.
+pub fn current_plugin_snapshot() -> Option<PluginSnapshot> {
+    PLUGIN_SNAPSHOT.try_with(Clone::clone).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

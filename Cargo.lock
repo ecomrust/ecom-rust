@@ -1793,6 +1793,7 @@ dependencies = [
  "apalis",
  "apalis-postgres",
  "apalis-sqlite",
+ "async-trait",
  "ecom-db",
  "ecom-kernel",
  "ecom-test-support",
