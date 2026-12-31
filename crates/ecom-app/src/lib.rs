@@ -25,6 +25,13 @@ pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    plugin_install_with(source, false).await
+}
+
+pub async fn plugin_install_with(
+    source: &str,
+    approve: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = load_config()?;
     let url = config
         .database
@@ -51,7 +58,7 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
         ecom_plugin_host::FetchedSource::Directory(package) => {
             // Unsigned packages still load only in development with plugins.allow_unsigned.
             require_unsigned_allowed(&config)?;
-            host.install_package(package).await?;
+            install_prepared(&host, package, approve).await?;
         }
         ecom_plugin_host::FetchedSource::Archive {
             bytes,
@@ -73,9 +80,85 @@ pub async fn plugin_install(source: &str) -> Result<(), Box<dyn std::error::Erro
                     .as_deref()
                     .map(std::path::Path::new),
             )?;
-            host.install_package(package).await?;
+            install_prepared(&host, package, approve).await?;
         }
     }
+    Ok(())
+}
+
+async fn install_prepared(
+    host: &ecom_plugin_host::Host,
+    package: ecom_plugin_host::Package,
+    approve: bool,
+) -> Result<(), ecom_plugin_host::HostError> {
+    if approve {
+        host.install_package_approved(package).await
+    } else {
+        host.install_package(package).await
+    }
+}
+
+fn split_plugin_version(
+    spec: &str,
+) -> Result<(&str, &str), Box<dyn std::error::Error + Send + Sync>> {
+    spec.rsplit_once('@')
+        .ok_or_else(|| "plugin version must be plugin@version".into())
+}
+
+async fn plugin_host() -> Result<ecom_plugin_host::Host, Box<dyn std::error::Error + Send + Sync>> {
+    let config = load_config()?;
+    let url = config
+        .database
+        .migration_url
+        .as_deref()
+        .or(config.database.url.as_deref())
+        .ok_or(
+            "ECOM_DATABASE__URL or ECOM_DATABASE__MIGRATION_URL is required for plugin commands",
+        )?;
+    let pool = ecom_db::connect(url).await?;
+    ecom_db::require_migrated(&pool).await?;
+    Ok(ecom_plugin_host::Host::new(pool)?)
+}
+
+pub async fn plugin_capability_grant(
+    plugin_version: &str,
+    kind: &str,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (plugin, version) = split_plugin_version(plugin_version)?;
+    plugin_host()
+        .await?
+        .grant_capability(plugin, version, kind, value)
+        .await?;
+    Ok(())
+}
+
+pub async fn plugin_capability_deny(
+    plugin_version: &str,
+    kind: &str,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (plugin, version) = split_plugin_version(plugin_version)?;
+    plugin_host()
+        .await?
+        .deny_capability(plugin, version, kind, value)
+        .await?;
+    Ok(())
+}
+
+pub async fn plugin_approve(
+    plugin_version: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (plugin, version) = split_plugin_version(plugin_version)?;
+    plugin_host().await?.approve(plugin, version).await?;
+    Ok(())
+}
+
+pub async fn plugin_reject(
+    plugin_version: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (plugin, version) = split_plugin_version(plugin_version)?;
+    plugin_host().await?.reject(plugin, version).await?;
     Ok(())
 }
 

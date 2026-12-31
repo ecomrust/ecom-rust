@@ -91,6 +91,38 @@ pub fn parse_manifest(toml_src: &str) -> Result<Manifest, HostError> {
     Ok(manifest)
 }
 
+/// One grantable row per declared capability. Boolean flags use an empty value.
+pub fn declared_capabilities(capabilities: &Capabilities) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let lists = [
+        ("data", capabilities.data.as_slice()),
+        ("http", capabilities.http.as_slice()),
+        ("events", capabilities.events.as_slice()),
+        ("smtp", capabilities.smtp.as_slice()),
+        ("core_services", capabilities.core_services.as_slice()),
+    ];
+    for (kind, values) in lists {
+        for value in values {
+            rows.push((kind.to_string(), value.clone()));
+        }
+    }
+    let flags = [
+        ("storage", capabilities.storage),
+        ("jobs", capabilities.jobs),
+        ("custom_fields", capabilities.custom_fields),
+        ("external_references", capabilities.external_references),
+        ("cache", capabilities.cache),
+        ("files", capabilities.files),
+        ("publish_events", capabilities.publish_events),
+    ];
+    for (kind, on) in flags {
+        if on {
+            rows.push((kind.to_string(), String::new()));
+        }
+    }
+    rows
+}
+
 pub fn host_api_matches(requirement: &str) -> Result<(), HostError> {
     let req = VersionReq::parse(requirement).map_err(|e| {
         HostError::new(

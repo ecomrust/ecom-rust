@@ -344,6 +344,9 @@ async fn private_address_refused() {
     ))
     .await
     .expect("install probe");
+    host.approve("probe.granted", "0.1.0")
+        .await
+        .expect("approve probe grants");
     let tenant = TenantContext::new(Uuid::now_v7(), "test");
     let run = |command: String| {
         let (host, tenant) = (&host, &tenant);
@@ -454,6 +457,9 @@ async fn smtp_send_uses_the_relay_or_the_development_sink() {
     })
     .await
     .expect("install email probe");
+    host.approve("ecom.fixture.email", "0.1.0")
+        .await
+        .expect("approve email grants");
     let tenant = TenantContext::new(Uuid::now_v7(), "test");
     let send = |relay: &str| {
         host.invoke_provider(
@@ -942,4 +948,460 @@ async fn named_component_size_limit_refused() {
     let err = ecom_plugin_host::archive_is_signed(&bytes).expect_err("named component limit");
     assert_eq!(err.code, "invalid_package");
     assert!(err.message.contains("component exceeds"));
+}
+
+fn capability_package(id: &str, version: &str, digest: &str, capabilities: &str) -> Package {
+    let manifest = format!(
+        "id = \"{id}\"\nversion = \"{version}\"\nhost_api = \"^1.0\"\nname = \"Probe\"\n\
+         [capabilities]\n{capabilities}\n\
+         [[providers]]\ncontract = \"payment\"\nkey = \"offline\"\nsecrets = [\"secret_key\"]\n"
+    );
+    Package {
+        manifest: parse_manifest(&manifest).expect("capability manifest"),
+        manifest_toml: manifest,
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/payment-charge/component.wasm"))
+            .to_vec(),
+        source_kind: "file",
+        source_ref: digest.into(),
+        bundled: false,
+        digest: Some(digest.into()),
+        archive: None,
+        publisher_key_id: None,
+    }
+}
+
+async fn capability_rows(
+    db: &TestDb,
+    plugin: &str,
+    version: &str,
+) -> Vec<(String, String, String)> {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT c.kind AS kind, c.value AS value, c.status AS status FROM plugin_capabilities c \
+             JOIN plugin_versions v ON v.id = c.plugin_version_id \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.version = $2 ORDER BY c.kind, c.value"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT c.kind AS kind, c.value AS value, c.status AS status FROM plugin_capabilities c \
+             JOIN plugin_versions v ON v.id = c.plugin_version_id \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.version = ? ORDER BY c.kind, c.value"
+        }
+    };
+    db.db()
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [plugin.into(), version.into()],
+        ))
+        .await
+        .expect("capability rows")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "kind").unwrap(),
+                row.try_get("", "value").unwrap(),
+                row.try_get("", "status").unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn version_status(db: &TestDb, plugin: &str, version: &str) -> String {
+    let backend = db.db().conn().get_database_backend();
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT v.status AS status FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.version = $2"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT v.status AS status FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.version = ?"
+        }
+    };
+    db.db()
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [plugin.into(), version.into()],
+        ))
+        .await
+        .expect("version status")
+        .expect("version row")
+        .try_get("", "status")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn install_records_requested_capabilities() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.caps",
+        "0.1.0",
+        "digest-caps-1",
+        "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    assert_eq!(
+        capability_rows(&db, "probe.caps", "0.1.0").await,
+        [
+            ("core_services".into(), "tax".into(), "requested".into()),
+            ("http".into(), "api.stripe.com".into(), "requested".into()),
+        ]
+    );
+    assert_eq!(
+        version_status(&db, "probe.caps", "0.1.0").await,
+        "pending_approval"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_copies_prior_grants() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.caps",
+        "0.1.0",
+        "digest-caps-1",
+        "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.approve("probe.caps", "0.1.0").await.expect("approve");
+    host.install_package(capability_package(
+        "probe.caps",
+        "0.2.0",
+        "digest-caps-2",
+        "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+    ))
+    .await
+    .expect("upgrade");
+    assert_eq!(
+        capability_rows(&db, "probe.caps", "0.2.0").await,
+        [
+            ("core_services".into(), "tax".into(), "granted".into()),
+            ("http".into(), "api.stripe.com".into(), "granted".into()),
+        ]
+    );
+    assert_eq!(version_status(&db, "probe.caps", "0.2.0").await, "active");
+}
+
+#[tokio::test]
+async fn upgrade_new_capability_stays_pending() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install_package(capability_package(
+        "probe.granted",
+        "0.1.0",
+        "digest-up-1",
+        "core_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.approve("probe.granted", "0.1.0")
+        .await
+        .expect("approve");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        probe(&host, &tenant, "probe.granted", "tax US").await,
+        "ok:[\"0.1\"]"
+    );
+    host.install_package(capability_package(
+        "probe.granted",
+        "0.2.0",
+        "digest-up-2",
+        "core_services = [\"tax\"]\nhttp = [\"api.stripe.com\"]",
+    ))
+    .await
+    .expect("upgrade");
+    assert_eq!(
+        version_status(&db, "probe.granted", "0.2.0").await,
+        "pending_approval"
+    );
+    assert_eq!(
+        version_status(&db, "probe.granted", "0.1.0").await,
+        "active"
+    );
+    assert_eq!(
+        capability_rows(&db, "probe.granted", "0.2.0").await,
+        [
+            ("core_services".into(), "tax".into(), "granted".into()),
+            ("http".into(), "api.stripe.com".into(), "requested".into()),
+        ]
+    );
+    assert_eq!(
+        probe(&host, &tenant, "probe.granted", "tax US").await,
+        "ok:[\"0.1\"]"
+    );
+}
+
+#[tokio::test]
+async fn deny_one_grant_other_activates() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.caps",
+        "0.1.0",
+        "digest-mix-1",
+        "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.grant_capability("probe.caps", "0.1.0", "core_services", "tax")
+        .await
+        .expect("grant tax");
+    assert_eq!(
+        version_status(&db, "probe.caps", "0.1.0").await,
+        "pending_approval"
+    );
+    host.deny_capability("probe.caps", "0.1.0", "http", "api.stripe.com")
+        .await
+        .expect("deny http");
+    assert_eq!(version_status(&db, "probe.caps", "0.1.0").await, "active");
+}
+
+#[tokio::test]
+async fn activation_blocked_while_requested() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.caps",
+        "0.1.0",
+        "digest-block-1",
+        "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.grant_capability("probe.caps", "0.1.0", "core_services", "tax")
+        .await
+        .expect("grant tax");
+    assert_eq!(
+        version_status(&db, "probe.caps", "0.1.0").await,
+        "pending_approval"
+    );
+}
+
+#[tokio::test]
+async fn deny_does_not_block_activation() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.caps",
+        "0.1.0",
+        "digest-deny-1",
+        "http = [\"api.stripe.com\"]",
+    ))
+    .await
+    .expect("install");
+    host.deny_capability("probe.caps", "0.1.0", "http", "api.stripe.com")
+        .await
+        .expect("deny");
+    assert_eq!(version_status(&db, "probe.caps", "0.1.0").await, "active");
+    assert_eq!(
+        capability_rows(&db, "probe.caps", "0.1.0").await,
+        [("http".into(), "api.stripe.com".into(), "denied".into())]
+    );
+}
+
+#[tokio::test]
+async fn denied_import_fails_granted_import_works() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install_package(capability_package(
+        "probe.granted",
+        "0.1.0",
+        "digest-deny-import",
+        "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.grant_capability("probe.granted", "0.1.0", "core_services", "tax")
+        .await
+        .expect("grant tax");
+    host.deny_capability("probe.granted", "0.1.0", "http", "api.stripe.com")
+        .await
+        .expect("deny http");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        probe(
+            &host,
+            &tenant,
+            "probe.granted",
+            "http https://api.stripe.com/v1"
+        )
+        .await,
+        "denied"
+    );
+    assert_eq!(
+        probe(&host, &tenant, "probe.granted", "tax US").await,
+        "ok:[\"0.1\"]"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_waits_for_new_capability() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install_package(capability_package(
+        "probe.granted",
+        "0.1.0",
+        "digest-wait-1",
+        "core_services = [\"tax\"]",
+    ))
+    .await
+    .expect("install");
+    host.approve("probe.granted", "0.1.0")
+        .await
+        .expect("approve");
+    host.install_package(capability_package(
+        "probe.granted",
+        "0.2.0",
+        "digest-wait-2",
+        "core_services = [\"tax\"]\nhttp = [\"api.stripe.com\"]",
+    ))
+    .await
+    .expect("upgrade");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        probe(&host, &tenant, "probe.granted", "tax US").await,
+        "ok:[\"0.1\"]"
+    );
+    host.deny_capability("probe.granted", "0.2.0", "http", "api.stripe.com")
+        .await
+        .expect("deny new http");
+    assert_eq!(
+        version_status(&db, "probe.granted", "0.2.0").await,
+        "active"
+    );
+    assert_eq!(
+        probe(
+            &host,
+            &tenant,
+            "probe.granted",
+            "http https://api.stripe.com/v1"
+        )
+        .await,
+        "denied"
+    );
+    assert_eq!(
+        probe(&host, &tenant, "probe.granted", "tax US").await,
+        "ok:[\"0.1\"]"
+    );
+}
+
+#[tokio::test]
+async fn manifest_flag_alone_does_not_grant() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(capability_package(
+        "probe.granted",
+        "0.1.0",
+        "digest-flag-1",
+        "http = [\"api.stripe.com\"]",
+    ))
+    .await
+    .expect("install");
+    host.deny_capability("probe.granted", "0.1.0", "http", "api.stripe.com")
+        .await
+        .expect("deny declared host");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    assert_eq!(
+        probe(
+            &host,
+            &tenant,
+            "probe.granted",
+            "http https://api.stripe.com/v1"
+        )
+        .await,
+        "denied"
+    );
+}
+
+#[tokio::test]
+async fn already_active_bundled_plugin_without_grants_keeps_tax() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install("bundled:ecom.tax").await.expect("install");
+    exec(&db, "DELETE FROM plugin_capabilities").await;
+
+    let host = Host::new(db.db().clone()).expect("fresh host");
+    host.attach_core_services(Arc::new(Services));
+    host.ensure_bundled("ecom.tax")
+        .await
+        .expect("ensure already-active tax");
+    host.reload_installed().await.expect("reload");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let usd = |amount: &str| json!({"amount": amount, "currency": "USD"});
+    let out = host
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "tax".into(),
+                provider: "ecom.tax:internal".into(),
+                operation: "estimate".into(),
+                payload: json!({
+                    "purchase": {
+                        "id": "cart", "kind": "cart", "currency": "USD", "lines": [],
+                        "item_total": usd("20.00"), "discount_total": usd("0.00"),
+                        "shipping_total": usd("0.00"), "tax_total": usd("0.00"), "total": usd("20.00"),
+                        "custom_fields": "{}", "metadata": "{}",
+                    },
+                    "items": [{
+                        "id": "line", "kind": "line_item", "quantity": 1,
+                        "amount": usd("20.00"), "discount": usd("0.00"),
+                        "tax_category_id": Uuid::now_v7(),
+                        "destination": {"line1": "", "city": "Austin", "country": "US"},
+                    }],
+                    "tax_date": "2026-01-01",
+                    "exemptions": [],
+                    "inclusive": false,
+                    "context": {"exponent": 2},
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tax after grant backfill");
+    assert_eq!(out[0]["lines"][0]["amount"], usd("2.00"));
+}
+
+#[tokio::test]
+async fn concurrent_last_grant_and_deny_activate() {
+    let db = TestDb::new().await;
+    if db.db().dialect() != ecom_db::Dialect::Postgres {
+        return;
+    }
+    for n in 0..20 {
+        let host = Host::new(db.db().clone()).expect("host");
+        let id = format!("probe.race{n}");
+        host.install_package(capability_package(
+            &id,
+            "0.1.0",
+            &format!("digest-race-{n}"),
+            "http = [\"api.stripe.com\"]\ncore_services = [\"tax\"]",
+        ))
+        .await
+        .expect("install");
+        let grant = host.grant_capability(&id, "0.1.0", "core_services", "tax");
+        let deny = host.deny_capability(&id, "0.1.0", "http", "api.stripe.com");
+        let (granted, denied) = tokio::join!(grant, deny);
+        granted.expect("grant tax");
+        denied.expect("deny http");
+        assert_eq!(
+            version_status(&db, &id, "0.1.0").await,
+            "active",
+            "run {n} stayed pending after every capability was decided"
+        );
+    }
 }

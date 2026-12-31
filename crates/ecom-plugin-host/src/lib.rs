@@ -15,7 +15,7 @@ use ecom_kernel::{
 use std::sync::Arc;
 
 pub use error::HostError;
-pub use manifest::{HOST_API_VERSION, host_api_matches, parse_manifest};
+pub use manifest::{HOST_API_VERSION, declared_capabilities, host_api_matches, parse_manifest};
 pub use outbound::{HostConfig, SmtpRelay, override_target};
 #[cfg(feature = "test-fetch")]
 pub use package::permit_loopback_package_fetch;
@@ -65,6 +65,44 @@ impl Host {
         self.inner.install(package, "cli").await
     }
 
+    pub async fn install_package_approved(&self, package: Package) -> Result<(), HostError> {
+        self.inner.install_with(package, "cli", true).await
+    }
+
+    pub async fn grant_capability(
+        &self,
+        plugin: &str,
+        version: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<(), HostError> {
+        self.inner
+            .decide_capability(plugin, version, kind, value, true, "cli")
+            .await?;
+        Ok(())
+    }
+
+    pub async fn deny_capability(
+        &self,
+        plugin: &str,
+        version: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<(), HostError> {
+        self.inner
+            .decide_capability(plugin, version, kind, value, false, "cli")
+            .await?;
+        Ok(())
+    }
+
+    pub async fn approve(&self, plugin: &str, version: &str) -> Result<(), HostError> {
+        self.inner.approve_version(plugin, version, "cli").await
+    }
+
+    pub async fn reject(&self, plugin: &str, version: &str) -> Result<(), HostError> {
+        self.inner.reject_version(plugin, version).await
+    }
+
     pub async fn reload_installed(&self) -> Result<(), HostError> {
         self.inner.reload_installed().await
     }
@@ -83,6 +121,7 @@ impl Host {
     pub async fn ensure_bundled(&self, key: &str) -> Result<(), HostError> {
         let package = bundled_package(key)?;
         if self.is_active(key).await? {
+            self.inner.backfill_bundled_grants(key).await?;
             return Ok(());
         }
         match self.inner.install(package, "system").await {
@@ -146,7 +185,15 @@ impl PluginHost for Host {
             .ok_or_else(|| unavailable("provider is unavailable".into()))?;
         self.inner
             .runtime
-            .invoke(&pre, plugin.manifest, contract, &key, tenant, call)
+            .invoke(
+                &pre,
+                plugin.manifest,
+                plugin.grants,
+                contract,
+                &key,
+                tenant,
+                call,
+            )
             .await
             .map_err(|err| PluginInvokeError {
                 code: err.code,

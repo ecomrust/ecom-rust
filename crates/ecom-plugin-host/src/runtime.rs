@@ -63,7 +63,11 @@ pub(crate) fn contract_name(contract: &str) -> Option<&'static str> {
 }
 
 fn budget(contract: &str) -> Duration {
-    Duration::from_secs(if matches!(contract, "payment" | "email-delivery") { 10 } else { 2 })
+    Duration::from_secs(if matches!(contract, "payment" | "email-delivery") {
+        10
+    } else {
+        2
+    })
 }
 
 fn moves_money(contract: &str, operation: &str) -> bool {
@@ -189,6 +193,7 @@ impl Runtime {
         &self,
         pre: &InstancePre<CallState>,
         manifest: Arc<Manifest>,
+        grants: Arc<Vec<(String, String)>>,
         contract: &'static str,
         provider: &str,
         tenant: &TenantContext,
@@ -223,6 +228,7 @@ impl Runtime {
         store.data_mut().call = Some(Call {
             tenant: tenant.clone(),
             manifest,
+            grants,
             contract,
             provider: provider.to_string(),
             owner_id: request.owner_id,

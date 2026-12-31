@@ -44,6 +44,7 @@ const MAX_SMTP_SENDS: u32 = 3;
 pub(crate) struct Call {
     pub tenant: TenantContext,
     pub manifest: Arc<Manifest>,
+    pub grants: Arc<Vec<(String, String)>>,
     pub contract: &'static str,
     pub provider: String,
     pub owner_id: Option<String>,
@@ -95,12 +96,22 @@ impl Call {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    fn has_core_service(&self, name: &str) -> bool {
-        self.manifest
-            .capabilities
-            .core_services
+    fn granted(&self, kind: &str, value: &str) -> bool {
+        self.grants
             .iter()
-            .any(|service| service == name)
+            .any(|(granted_kind, granted_value)| granted_kind == kind && granted_value == value)
+    }
+
+    fn granted_values(&self, kind: &str) -> Vec<String> {
+        self.grants
+            .iter()
+            .filter(|(granted_kind, _)| granted_kind == kind)
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
+    fn has_core_service(&self, name: &str) -> bool {
+        self.granted("core_services", name)
     }
 
     async fn secret(&mut self, key: &str) -> Result<Option<String>, HostError> {
@@ -201,7 +212,8 @@ impl config::Host for CallState {
 impl http::Host for CallState {
     async fn send(&mut self, request: http::Request) -> Result<http::Response, HostError> {
         let call = self.call()?;
-        if call.manifest.capabilities.http.is_empty() {
+        let allowlist = call.granted_values("http");
+        if allowlist.is_empty() {
             return Err(denied("http.send"));
         }
         if call.http_requests >= MAX_HTTP_REQUESTS {
@@ -209,14 +221,7 @@ impl http::Host for CallState {
         }
         call.http_requests += 1;
         let config = call.services.config();
-        send_http(
-            &config,
-            &call.manifest.capabilities.http,
-            &call.config,
-            request,
-            call.remaining(),
-        )
-        .await
+        send_http(&config, &allowlist, &call.config, request, call.remaining()).await
     }
 
     fn send_all(&mut self, requests: Vec<http::Request>) -> Vec<Result<http::Response, HostError>> {
@@ -316,13 +321,9 @@ impl core_services::Host for CallState {
             return Err(HostError::LimitExceeded("too many smtp sends".into()));
         }
         call.smtp_sends += 1;
+        let allowlist = call.granted_values("smtp");
         let config = call.services.config();
-        let relay = choose_relay(
-            &config,
-            &call.manifest.capabilities.smtp,
-            &call.config,
-            &message,
-        )?;
+        let relay = choose_relay(&config, &allowlist, &call.config, &message)?;
         let password = match (&relay, message.password_secret.clone()) {
             (Relay::Guest, Some(key)) => Some(call.secret(&key).await?.ok_or(HostError::NotFound)?),
             _ => None,
