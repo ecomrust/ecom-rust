@@ -316,24 +316,25 @@ pub(crate) async fn handle_route(
         code: "record_not_found",
         message: "plugin was not found".into(),
     })?;
-    let status = store_status(host, tenant, plugin_id)
+    let gate = policy::gate_call(host, tenant, plugin_id)
         .await
         .map_err(invoke_err)?;
-    if status.as_deref() != Some("enabled") && status.as_deref() != Some("suspended") {
+    if gate == policy::CallGate::Absent {
         return Err(PluginInvokeError {
             code: "record_not_found",
             message: "plugin was not found".into(),
         });
     }
-    if status.as_deref() == Some("suspended") {
-        let decided = decide(host, plugin_id, "route").await;
-        if decided.policy == "skip" {
-            return Ok(json!({ "status": 204, "body": Value::Null }));
+    if gate == policy::CallGate::Blocked {
+        match blocked_policy(host, plugin_id, "route").await? {
+            None => return Ok(json!({ "status": 204, "body": Value::Null })),
+            Some(_) => {
+                return Err(PluginInvokeError {
+                    code: "plugin_unavailable",
+                    message: "plugin is suspended".into(),
+                });
+            }
         }
-        return Err(PluginInvokeError {
-            code: "plugin_unavailable",
-            message: "plugin is suspended".into(),
-        });
     }
     let route = match_route(&plugin, surface, method, rest).ok_or_else(|| PluginInvokeError {
         code: "route_not_found",
@@ -363,25 +364,25 @@ pub(crate) async fn handle_route(
         code: "plugin_unavailable",
         message: "plugin route transaction was lost".into(),
     })?;
+    // Finish the route transaction before the breaker write. SQLite has one
+    // connection, and a breaker update started while that transaction is open waits.
+    let commit_route = match &called {
+        Ok(_) => true,
+        Err(err) if policy::normal_outcome(err.code) => false,
+        Err(_) => decide(host, plugin_id, "route").await.policy == "skip",
+    };
+    if commit_route {
+        tx.commit().await.map_err(|e| PluginInvokeError {
+            code: "plugin_unavailable",
+            message: e.to_string(),
+        })?;
+    } else {
+        let _ = tx.rollback().await;
+    }
     let response = match after_call(host, tenant, plugin_id, "route", called).await {
-        Ok(Some(response)) => {
-            tx.commit().await.map_err(|e| PluginInvokeError {
-                code: "plugin_unavailable",
-                message: e.to_string(),
-            })?;
-            response
-        }
-        Ok(None) => {
-            tx.commit().await.map_err(|e| PluginInvokeError {
-                code: "plugin_unavailable",
-                message: e.to_string(),
-            })?;
-            json!({ "status": 204, "body": Value::Null })
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            return Err(invoke_err(err));
-        }
+        Ok(Some(response)) => response,
+        Ok(None) => json!({ "status": 204, "body": Value::Null }),
+        Err(err) => return Err(invoke_err(err)),
     };
     Ok(json!({
         "status": response.get("status").cloned().unwrap_or(json!(200)),
@@ -477,6 +478,17 @@ pub(crate) async fn compute_calculator(
     key: &str,
     purchase: Value,
 ) -> Result<Value, PluginInvokeError> {
+    compute_calculator_with_fallback(host, tenant, plugin_id, key, purchase, true).await
+}
+
+async fn compute_calculator_with_fallback(
+    host: &HostInner,
+    tenant: &TenantContext,
+    plugin_id: &str,
+    key: &str,
+    purchase: Value,
+    allow_fallback: bool,
+) -> Result<Value, PluginInvokeError> {
     let plugin = plugin_of(host, plugin_id).ok_or_else(|| PluginInvokeError {
         code: "plugin_unavailable",
         message: "plugin is unavailable".into(),
@@ -500,8 +512,14 @@ pub(crate) async fn compute_calculator(
     if gate == policy::CallGate::Blocked {
         match blocked_policy(host, plugin_id, &declared_point).await? {
             None => return Ok(json!([])),
-            Some(decided) => {
+            Some(decided) if allow_fallback => {
                 return calculator_fallback(host, tenant, plugin_id, key, purchase, &decided).await;
+            }
+            Some(_) => {
+                return Err(PluginInvokeError {
+                    code: "plugin_unavailable",
+                    message: "calculator fallback is unavailable".into(),
+                });
             }
         }
     }
@@ -549,8 +567,14 @@ pub(crate) async fn compute_calculator(
         Ok(None) => Ok(json!([])),
         Err(err) => {
             let decided = decide(host, plugin_id, &point).await;
-            if decided.policy == "fallback" {
+            if allow_fallback && decided.policy == "fallback" {
                 return calculator_fallback(host, tenant, plugin_id, key, purchase, &decided).await;
+            }
+            if !allow_fallback {
+                return Err(PluginInvokeError {
+                    code: "plugin_unavailable",
+                    message: "calculator fallback is unavailable".into(),
+                });
             }
             Err(invoke_err(err))
         }
@@ -600,14 +624,22 @@ async fn calculator_fallback(
             message: "calculator fallback is unavailable".into(),
         });
     }
-    Box::pin(compute_calculator(
+    match Box::pin(compute_calculator_with_fallback(
         host,
         tenant,
         &fallback_plugin,
         &fallback_key,
         purchase,
+        false,
     ))
     .await
+    {
+        Ok(value) => Ok(value),
+        Err(_) => Err(PluginInvokeError {
+            code: "plugin_unavailable",
+            message: "calculator fallback is unavailable".into(),
+        }),
+    }
 }
 
 pub(crate) async fn checkout_requirements(
@@ -631,7 +663,23 @@ pub(crate) async fn checkout_requirements(
     for (id, plugin) in plugins {
         if let Some(enabled) = ecom_kernel::current_enabled_plugins() {
             if !enabled.iter().any(|plugin| plugin == &id) {
-                continue;
+                let gate = policy::gate_call(host, tenant, &id)
+                    .await
+                    .map_err(invoke_err)?;
+                if gate == policy::CallGate::Absent || gate == policy::CallGate::Proceed {
+                    continue;
+                }
+                if gate == policy::CallGate::Blocked {
+                    match blocked_policy(host, &id, "checkout_requirement").await? {
+                        None => continue,
+                        Some(_) => {
+                            return Err(PluginInvokeError {
+                                code: "plugin_unavailable",
+                                message: "plugin is suspended".into(),
+                            });
+                        }
+                    }
+                }
             }
         } else {
             let gate = policy::gate_call(host, tenant, &id)

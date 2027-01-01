@@ -153,14 +153,12 @@ pub async fn effective_policy(
             });
         }
     }
-    if !sqlite_checkout_holds_connection(host) {
-        if let Some(found) = lookup_override(host, plugin, point).await? {
+    if let Some(found) = lookup_override(host, plugin, point).await? {
+        return Ok(found);
+    }
+    if point != "*" {
+        if let Some(found) = lookup_override(host, plugin, "*").await? {
             return Ok(found);
-        }
-        if point != "*" {
-            if let Some(found) = lookup_override(host, plugin, "*").await? {
-                return Ok(found);
-            }
         }
     }
     Ok(EffectivePolicy {
@@ -176,7 +174,6 @@ async fn lookup_override(
 ) -> Result<Option<EffectivePolicy>, HostError> {
     let dialect = host.pool.dialect();
     let backend = backend(dialect);
-    let tx = host.pool.begin_global().await?;
     let sql = match dialect {
         ecom_db::Dialect::Postgres => {
             "SELECT o.policy AS policy, o.fallback_ref AS fallback_ref \
@@ -191,16 +188,24 @@ async fn lookup_override(
              WHERE i.key = ? AND o.point = ?"
         }
     };
-    let row = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
-            backend,
-            sql,
-            [plugin.into(), point.into()],
-        ))
-        .await
-        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
-    tx.rollback().await?;
+    let values = [plugin.into(), point.into()];
+    let row = if dialect == ecom_db::Dialect::Sqlite && ecom_kernel::sqlite_tx_held() {
+        let tx = ecom_kernel::current_held_tx()
+            .ok_or_else(|| HostError::new("plugin_unavailable", "checkout transaction is missing"))?;
+        tx.conn()
+            .query_one_raw(Statement::from_sql_and_values(backend, sql, values))
+            .await
+            .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?
+    } else {
+        let tx = host.pool.begin_global().await?;
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(backend, sql, values))
+            .await
+            .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+        tx.rollback().await?;
+        row
+    };
     let Some(row) = row else {
         return Ok(None);
     };
@@ -224,18 +229,32 @@ pub async fn store_plugin_status(
     // Cached provider unit tests use an unmigrated pool. A missing store_plugins
     // table means there is no store row, not a failed call.
     let row = if dialect == ecom_db::Dialect::Sqlite {
-        match host
-            .pool
-            .conn()
-            .query_one_raw(Statement::from_sql_and_values(
-                backend(dialect),
-                "SELECT sp.status FROM store_plugins sp \
-                 JOIN plugin_installations i ON i.id = sp.plugin_id \
-                 WHERE sp.store_id = ? AND i.key = ?",
-                [tenant.store_id().as_bytes().to_vec().into(), plugin.into()],
-            ))
-            .await
-        {
+        let sql = "SELECT sp.status FROM store_plugins sp \
+                   JOIN plugin_installations i ON i.id = sp.plugin_id \
+                   WHERE sp.store_id = ? AND i.key = ?";
+        let values = [
+            tenant.store_id().as_bytes().to_vec().into(),
+            plugin.into(),
+        ];
+        let queried = if let Some(tx) = ecom_kernel::current_held_tx() {
+            tx.conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    backend(dialect),
+                    sql,
+                    values,
+                ))
+                .await
+        } else {
+            host.pool
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    backend(dialect),
+                    sql,
+                    values,
+                ))
+                .await
+        };
+        match queried {
             Ok(row) => row,
             Err(_) => return Ok(None),
         }
@@ -263,8 +282,7 @@ pub async fn store_plugin_status(
 }
 
 pub fn sqlite_checkout_holds_connection(host: &HostInner) -> bool {
-    host.pool.dialect() == ecom_db::Dialect::Sqlite
-        && ecom_kernel::current_enabled_plugins().is_some()
+    host.pool.dialect() == ecom_db::Dialect::Sqlite && ecom_kernel::sqlite_tx_held()
 }
 
 pub async fn record_success(
@@ -333,18 +351,19 @@ pub async fn gate_call(
     plugin: &str,
 ) -> Result<CallGate, HostError> {
     if sqlite_checkout_holds_connection(host) {
-        let enabled = ecom_kernel::current_enabled_plugins().unwrap_or_default();
-        return Ok(if enabled.iter().any(|id| id == plugin) {
-            CallGate::Proceed
-        } else {
-            CallGate::Absent
-        });
+        if let Some(enabled) = ecom_kernel::current_enabled_plugins() {
+            if enabled.iter().any(|id| id == plugin) {
+                return Ok(CallGate::Proceed);
+            }
+        }
     }
     let status = store_plugin_status(host, tenant, plugin).await?;
     match status.as_deref() {
         Some("enabled") => Ok(CallGate::Proceed),
         Some("suspended") => {
-            if claim_probe(&host.pool, tenant, plugin).await? {
+            if sqlite_checkout_holds_connection(host) {
+                Ok(CallGate::Blocked)
+            } else if claim_probe(&host.pool, tenant, plugin).await? {
                 Ok(CallGate::Probe)
             } else {
                 Ok(CallGate::Blocked)
@@ -612,7 +631,9 @@ async fn update_breaker(
         }
     };
     let probe = status == "half_open";
-    let open = failure.is_some() && !bundled && (probe || count >= OPEN_AFTER);
+    let open = failure.is_some()
+        && !bundled
+        && (probe || (status == "closed" && count >= OPEN_AFTER));
     if failure.is_none() {
         let reset = match dialect {
             ecom_db::Dialect::Postgres => {

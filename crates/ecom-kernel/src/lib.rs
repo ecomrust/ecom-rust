@@ -18,7 +18,7 @@ pub use plugins::{
 };
 pub use ports::Ports;
 pub use secrets::SecretBox;
-pub use tx::{Db, GlobalTx, Tx};
+pub use tx::{Db, GlobalTx, Tx, current_held_tx, sqlite_tx_held, with_held_tx};
 
 #[derive(Clone)]
 pub struct Kernel {

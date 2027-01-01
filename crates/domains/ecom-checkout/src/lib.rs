@@ -1419,7 +1419,10 @@ async fn evaluate(
         call,
         ecom_kernel::with_enabled_plugins(
             enabled.clone(),
-            ports.plugins.checkout_requirements(&tenant, cart, completing),
+            ecom_kernel::with_held_tx(
+                tx,
+                ports.plugins.checkout_requirements(&tenant, cart, completing),
+            ),
         ),
     )
     .await
