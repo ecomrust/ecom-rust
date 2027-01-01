@@ -683,6 +683,55 @@ fn commerce_nav_order() {
 }
 
 #[test]
+fn parented_plugin_entry_stays_under_core_nav() {
+    let all = perms(&[
+        "write_products",
+        "read_categories",
+        "read_orders",
+        "read_stock",
+        "read_customers",
+        "read_gift_cards",
+        "read_store_credits",
+        "read_promotions",
+        "read_settings",
+    ]);
+    let core = navigation(&all);
+    let nav = with_plugin_nav(
+        &core,
+        &[PluginNavChild {
+            parent: "products".into(),
+            label: "Desk".into(),
+            path: "x/acme.desk/desk.nav".into(),
+        }],
+    );
+    let products = nav
+        .iter()
+        .find(|entry| entry.key == "products")
+        .expect("products");
+    assert!(
+        products
+            .children
+            .iter()
+            .any(|child| child.label.as_deref() == Some("Desk")
+                && child.path == "x/acme.desk/desk.nav"),
+        "{products:?}"
+    );
+    assert!(
+        products
+            .children
+            .iter()
+            .any(|child| child.key == "categories"),
+        "{products:?}"
+    );
+    assert_eq!(
+        nav.iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        core.iter().map(|entry| entry.key).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn nav_hides_unregistered_pages() {
     let all = perms(&[
         "write_products",

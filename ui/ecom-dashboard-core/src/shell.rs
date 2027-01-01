@@ -13,20 +13,25 @@ use leptos_router::components::{Router, Routes};
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::{
-    AdminClient, BASE_PATH, ClientError, Matched, NavEntry, PageFn, Permissions, Route, RouteCtx,
-    SessionState, TenantCtx, guard, match_path, registered_navigation, text,
+    AdminClient, BASE_PATH, ClientError, Matched, PageFn, Permissions, PluginNavChild, Route,
+    RouteCtx, SessionState, SidebarEntry, TenantCtx, guard, match_path, registered_navigation,
+    text, with_plugin_nav,
 };
 
 const LAST_STORE: &str = "ecom.last_tenant.admin";
 
-pub(crate) fn shell(client: AdminClient, pages: HashMap<Route, PageFn>) -> impl IntoView {
+pub(crate) fn shell(
+    client: AdminClient,
+    pages: HashMap<Route, PageFn>,
+    plugin_nav: Option<SendWrapper<Rc<dyn Fn() -> Vec<PluginNavChild>>>>,
+) -> impl IntoView {
     // leptos_router only commits link clicks to the address bar once a <Routes> handles them.
     view! {
         <Router>
             <Routes fallback=|| ()>
                 <leptos_router::components::Route path=leptos_router::path!("/*any") view=|| ()/>
             </Routes>
-            {root(client, Arc::new(pages))}
+            {root(client, Arc::new(pages), plugin_nav)}
         </Router>
     }
 }
@@ -35,6 +40,7 @@ pub(crate) fn shell(client: AdminClient, pages: HashMap<Route, PageFn>) -> impl 
 struct App {
     client: AdminClient,
     pages: Arc<HashMap<Route, PageFn>>,
+    plugin_nav: Option<SendWrapper<Rc<dyn Fn() -> Vec<PluginNavChild>>>>,
     go: SendWrapper<Rc<dyn Fn(String, bool)>>,
 }
 
@@ -65,13 +71,18 @@ impl App {
     }
 }
 
-fn root(client: AdminClient, pages: Arc<HashMap<Route, PageFn>>) -> impl IntoView {
+fn root(
+    client: AdminClient,
+    pages: Arc<HashMap<Route, PageFn>>,
+    plugin_nav: Option<SendWrapper<Rc<dyn Fn() -> Vec<PluginNavChild>>>>,
+) -> impl IntoView {
     let navigate = use_navigate();
     let location = use_location();
     let pathname = location.pathname;
     let app = StoredValue::new(App {
         client: client.clone(),
         pages,
+        plugin_nav,
         go: SendWrapper::new(Rc::new(move |path, replace| {
             navigate(
                 &path,
@@ -273,17 +284,26 @@ fn store_shell(app: App, store: String, stores: usize, pathname: Memo<String>) -
 }
 
 fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
-    let nav = registered_navigation(&tenant.permissions, |route| app.pages.contains_key(&route));
-    let home = nav.first().map(|entry| tenant.href(entry.path));
+    let core = registered_navigation(&tenant.permissions, |route| app.pages.contains_key(&route));
+    let plugins = app
+        .plugin_nav
+        .as_ref()
+        .map(|source| source())
+        .unwrap_or_default();
+    let nav = with_plugin_nav(&core, &plugins);
+    let home = nav.first().map(|entry| tenant.href(&entry.path));
     let store_name = tenant.me.current.as_ref().map(|store| store.name.clone());
 
     let items = nav
         .into_iter()
         .map(|entry| {
             let current = {
-                let href = tenant.href(entry.path);
-                let children: Vec<String> =
-                    entry.children.iter().map(|child| tenant.href(child.path)).collect();
+                let href = tenant.href(&entry.path);
+                let children: Vec<String> = entry
+                    .children
+                    .iter()
+                    .map(|child| tenant.href(&child.path))
+                    .collect();
                 Signal::derive(move || {
                     let path = pathname.get();
                     is_under(&path, &href) && !children.iter().any(|child| is_under(&path, child))
@@ -291,17 +311,17 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
             };
             if entry.children.is_empty() {
                 return view! {
-                    <SidebarItem label=text_nav(entry.key) href=tenant.href(entry.path) active=current/>
+                    <SidebarItem label=nav_label(&entry) href=tenant.href(&entry.path) active=current/>
                 }
                 .into_any();
             }
             let children: Vec<_> = entry
                 .children
                 .iter()
-                .map(|child: &NavEntry| (text_nav(child.key), tenant.href(child.path)))
+                .map(|child: &SidebarEntry| (nav_label(child), tenant.href(&child.path)))
                 .collect();
             view! {
-                <SidebarItem label=text_nav(entry.key) href=tenant.href(entry.path) active=current>
+                <SidebarItem label=nav_label(&entry) href=tenant.href(&entry.path) active=current>
                     {children
                         .into_iter()
                         .map(|(label, href)| {
@@ -375,8 +395,11 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
     .into_any()
 }
 
-fn text_nav(key: &'static str) -> String {
-    text(&format!("nav.{key}"))
+fn nav_label(entry: &SidebarEntry) -> String {
+    entry
+        .label
+        .clone()
+        .unwrap_or_else(|| text(&format!("nav.{}", entry.key)))
 }
 
 fn is_under(path: &str, prefix: &str) -> bool {

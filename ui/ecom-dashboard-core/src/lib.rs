@@ -61,6 +61,7 @@ impl Dashboard {
 pub struct DashboardBuilder {
     pages: HashMap<Route, PageFn>,
     client: Option<AdminClient>,
+    plugin_nav: Option<SendWrapper<std::rc::Rc<dyn Fn() -> Vec<PluginNavChild>>>>,
 }
 
 impl DashboardBuilder {
@@ -82,10 +83,17 @@ impl DashboardBuilder {
         self
     }
 
+    /// Runtime plugin rows the shell places under a named core nav key.
+    pub fn plugin_nav(mut self, source: impl Fn() -> Vec<PluginNavChild> + 'static) -> Self {
+        self.plugin_nav = Some(SendWrapper::new(std::rc::Rc::new(source)));
+        self
+    }
+
     pub fn mount(self) {
         let client = self.client.unwrap_or_else(AdminClient::browser);
         let pages = self.pages;
-        leptos::mount::mount_to_body(move || shell::shell(client, pages));
+        let plugin_nav = self.plugin_nav;
+        leptos::mount::mount_to_body(move || shell::shell(client, pages, plugin_nav));
     }
 }
 

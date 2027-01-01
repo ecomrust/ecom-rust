@@ -318,6 +318,61 @@ pub struct NavEntry {
     pub children: Vec<NavEntry>,
 }
 
+/// A runtime plugin sidebar row placed under a core nav key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginNavChild {
+    pub parent: String,
+    pub label: String,
+    pub path: String,
+}
+
+/// Sidebar row after plugin entries are attached. Core rows leave `label` empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarEntry {
+    pub key: String,
+    pub label: Option<String>,
+    pub path: String,
+    pub children: Vec<SidebarEntry>,
+}
+
+fn sidebar_from_core(entry: &NavEntry) -> SidebarEntry {
+    SidebarEntry {
+        key: entry.key.to_string(),
+        label: None,
+        path: entry.path.to_string(),
+        children: entry.children.iter().map(sidebar_from_core).collect(),
+    }
+}
+
+fn find_nav_key<'a>(entries: &'a mut [SidebarEntry], key: &str) -> Option<&'a mut SidebarEntry> {
+    for entry in entries {
+        if entry.key == key {
+            return Some(entry);
+        }
+        if let Some(found) = find_nav_key(&mut entry.children, key) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Keep the core sidebar and place each plugin entry under its named core nav key.
+pub fn with_plugin_nav(core: &[NavEntry], plugins: &[PluginNavChild]) -> Vec<SidebarEntry> {
+    let mut nav: Vec<SidebarEntry> = core.iter().map(sidebar_from_core).collect();
+    for plugin in plugins {
+        let Some(parent) = find_nav_key(&mut nav, &plugin.parent) else {
+            continue;
+        };
+        parent.children.push(SidebarEntry {
+            key: plugin.path.clone(),
+            label: Some(plugin.label.clone()),
+            path: plugin.path.clone(),
+            children: Vec::new(),
+        });
+    }
+    nav
+}
+
 /// Every sidebar entry these permissions open.
 pub fn navigation(permissions: &Permissions) -> Vec<NavEntry> {
     registered_navigation(permissions, |_| true)
