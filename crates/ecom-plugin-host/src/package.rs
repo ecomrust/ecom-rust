@@ -43,6 +43,8 @@ pub const FIXTURE_TRAP_DELIVERY_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trap-delivery/component.wasm"));
 pub const FIXTURE_TRAP_PAYMENT_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trap-payment/component.wasm"));
+pub const FIXTURE_TRAP_CALCULATOR_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trap-calculator/component.wasm"));
 pub const DESK_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/acme.desk/component.wasm"));
 pub const DESK_MANIFEST: &str = include_str!("../../../plugins/acme.desk/plugin.toml");
 

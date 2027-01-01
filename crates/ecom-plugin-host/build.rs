@@ -64,6 +64,11 @@ fn main() {
         "ecom_fixture_trap_payment.wasm",
         &["--cfg", "ecom_plugin_payment"],
     );
+    build_fixture_guest(
+        &fixtures.join("trap-calculator"),
+        "ecom_fixture_trap_calculator.wasm",
+        &[],
+    );
     build_guest(&repo, "acme.desk", "acme_desk.wasm");
 }
 

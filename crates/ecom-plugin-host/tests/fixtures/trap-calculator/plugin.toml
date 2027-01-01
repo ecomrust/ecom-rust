@@ -1,0 +1,9 @@
+id = "acme.shipcalc"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Trap calculator"
+component = "component.wasm"
+
+[[extensions]]
+point = "calculator:shipping"
+key = "trap"

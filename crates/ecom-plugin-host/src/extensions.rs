@@ -120,9 +120,36 @@ async fn after_call(
             match decided.policy.as_str() {
                 "skip" => Ok(None),
                 "retry" => Err(HostError::new("retry", err.message)),
+                "fail" if point == "job" || point.starts_with("job:") => {
+                    Err(HostError::new("fatal", err.message))
+                }
                 _ => Err(err),
             }
         }
+    }
+}
+
+async fn blocked_policy(
+    host: &HostInner,
+    plugin: &str,
+    point: &str,
+) -> Result<Option<EffectivePolicy>, PluginInvokeError> {
+    let decided = decide(host, plugin, point).await;
+    match decided.policy.as_str() {
+        "skip" => Ok(None),
+        "retry" => Err(PluginInvokeError {
+            code: "retry",
+            message: "plugin is suspended".into(),
+        }),
+        "fail" if point == "job" || point.starts_with("job:") => Err(PluginInvokeError {
+            code: "fatal",
+            message: "plugin is suspended".into(),
+        }),
+        "fallback" => Ok(Some(decided)),
+        _ => Err(PluginInvokeError {
+            code: "plugin_unavailable",
+            message: "plugin is suspended".into(),
+        }),
     }
 }
 
@@ -206,8 +233,10 @@ pub(crate) async fn dispatch_hook(
     let mut order = Vec::new();
     let mut context = json!({});
     for (_, id, plugin) in hooks {
-        let status = store_status(host, tenant, &id).await.map_err(invoke_err)?;
-        if status.as_deref() != Some("enabled") && status.as_deref() != Some("suspended") {
+        let gate = policy::gate_call(host, tenant, &id)
+            .await
+            .map_err(invoke_err)?;
+        if gate == policy::CallGate::Absent {
             continue;
         }
         let point_name = if point.starts_with("hook:") {
@@ -215,15 +244,16 @@ pub(crate) async fn dispatch_hook(
         } else {
             format!("hook:{key}")
         };
-        if status.as_deref() == Some("suspended") {
-            let decided = decide(host, &id, &point_name).await;
-            if decided.policy == "skip" {
-                continue;
+        if gate == policy::CallGate::Blocked {
+            match blocked_policy(host, &id, &point_name).await? {
+                None => continue,
+                Some(_) => {
+                    return Err(PluginInvokeError {
+                        code: "plugin_unavailable",
+                        message: "plugin is suspended".into(),
+                    });
+                }
             }
-            return Err(PluginInvokeError {
-                code: "plugin_unavailable",
-                message: "plugin is suspended".into(),
-            });
         }
         let input = json!({
             "key": key,
@@ -390,20 +420,25 @@ pub(crate) async fn run_job(
             message: "job is not declared".into(),
         });
     }
-    let status = store_status(host, tenant, plugin_id)
+    let gate = policy::gate_call(host, tenant, plugin_id)
         .await
         .map_err(invoke_err)?;
-    if status.as_deref() != Some("enabled") && status.as_deref() != Some("suspended") {
+    if gate == policy::CallGate::Absent {
         return Err(PluginInvokeError {
             code: "plugin_unavailable",
             message: "plugin is not enabled".into(),
         });
     }
-    if status.as_deref() == Some("suspended") {
-        return Err(PluginInvokeError {
-            code: "retry",
-            message: "plugin is suspended".into(),
-        });
+    if gate == policy::CallGate::Blocked {
+        match blocked_policy(host, plugin_id, "job").await? {
+            None => return Ok(json!("skipped")),
+            Some(_) => {
+                return Err(PluginInvokeError {
+                    code: "plugin_unavailable",
+                    message: "plugin is suspended".into(),
+                });
+            }
+        }
     }
     let job_id = payload
         .get("id")
@@ -446,25 +481,29 @@ pub(crate) async fn compute_calculator(
         code: "plugin_unavailable",
         message: "plugin is unavailable".into(),
     })?;
-    let status = store_status(host, tenant, plugin_id)
+    let declared_point = plugin
+        .manifest
+        .extensions
+        .iter()
+        .find(|ext| ext.point.starts_with("calculator:") && ext.key == key)
+        .map(|ext| ext.point.clone())
+        .unwrap_or_else(|| format!("calculator:{key}"));
+    let gate = policy::gate_call(host, tenant, plugin_id)
         .await
         .map_err(invoke_err)?;
-    if status.as_deref() != Some("enabled") && status.as_deref() != Some("suspended") {
+    if gate == policy::CallGate::Absent {
         return Err(PluginInvokeError {
             code: "plugin_unavailable",
             message: "plugin is unavailable".into(),
         });
     }
-    if status.as_deref() == Some("suspended") {
-        let point = format!("calculator:{key}");
-        let decided = decide(host, plugin_id, &point).await;
-        if decided.policy == "skip" {
-            return Ok(json!([]));
+    if gate == policy::CallGate::Blocked {
+        match blocked_policy(host, plugin_id, &declared_point).await? {
+            None => return Ok(json!([])),
+            Some(decided) => {
+                return calculator_fallback(host, tenant, plugin_id, key, purchase, &decided).await;
+            }
         }
-        return Err(PluginInvokeError {
-            code: "plugin_unavailable",
-            message: "plugin is suspended".into(),
-        });
     }
     let declared = plugin
         .manifest
@@ -508,8 +547,67 @@ pub(crate) async fn compute_calculator(
     {
         Ok(Some(results)) => Ok(results),
         Ok(None) => Ok(json!([])),
-        Err(err) => Err(invoke_err(err)),
+        Err(err) => {
+            let decided = decide(host, plugin_id, &point).await;
+            if decided.policy == "fallback" {
+                return calculator_fallback(host, tenant, plugin_id, key, purchase, &decided).await;
+            }
+            Err(invoke_err(err))
+        }
     }
+}
+
+async fn calculator_fallback(
+    host: &HostInner,
+    tenant: &TenantContext,
+    plugin_id: &str,
+    key: &str,
+    purchase: Value,
+    decided: &EffectivePolicy,
+) -> Result<Value, PluginInvokeError> {
+    let (fallback_plugin, fallback_key) = if let Some(reference) = decided.fallback_ref.as_deref() {
+        match reference.split_once(':') {
+            Some((plugin, key)) => (plugin.to_string(), key.to_string()),
+            None => (reference.to_string(), key.to_string()),
+        }
+    } else {
+        snapshot_plugins(host, &pinned(host))
+            .into_iter()
+            .find(|(id, plugin)| {
+                id != plugin_id
+                    && plugin.manifest.extensions.iter().any(|ext| {
+                        ext.point == "calculator:shipping" || ext.point.starts_with("calculator:")
+                    })
+            })
+            .map(|(id, plugin)| {
+                let key = plugin
+                    .manifest
+                    .extensions
+                    .iter()
+                    .find(|ext| ext.point.starts_with("calculator:"))
+                    .map(|ext| ext.key.clone())
+                    .unwrap_or_else(|| "default".into());
+                (id, key)
+            })
+            .ok_or_else(|| PluginInvokeError {
+                code: "plugin_unavailable",
+                message: "calculator fallback is unavailable".into(),
+            })?
+    };
+    if fallback_plugin == plugin_id && fallback_key == key {
+        return Err(PluginInvokeError {
+            code: "plugin_unavailable",
+            message: "calculator fallback is unavailable".into(),
+        });
+    }
+    Box::pin(compute_calculator(
+        host,
+        tenant,
+        &fallback_plugin,
+        &fallback_key,
+        purchase,
+    ))
+    .await
 }
 
 pub(crate) async fn checkout_requirements(
@@ -531,23 +629,28 @@ pub(crate) async fn checkout_requirements(
         .collect();
     plugins.sort_by(|a, b| a.0.cmp(&b.0));
     for (id, plugin) in plugins {
-        let enabled = match ecom_kernel::current_enabled_plugins() {
-            Some(enabled) => enabled.iter().any(|plugin| plugin == &id),
-            None => store_enabled(host, tenant, &id).await.map_err(invoke_err)?,
-        };
-        let status = store_status(host, tenant, &id).await.map_err(invoke_err)?;
-        if !enabled && status.as_deref() != Some("suspended") {
-            continue;
-        }
-        if status.as_deref() == Some("suspended") {
-            let decided = decide(host, &id, "checkout_requirement").await;
-            if decided.policy == "skip" {
+        if let Some(enabled) = ecom_kernel::current_enabled_plugins() {
+            if !enabled.iter().any(|plugin| plugin == &id) {
                 continue;
             }
-            return Err(PluginInvokeError {
-                code: "plugin_unavailable",
-                message: "plugin is suspended".into(),
-            });
+        } else {
+            let gate = policy::gate_call(host, tenant, &id)
+                .await
+                .map_err(invoke_err)?;
+            if gate == policy::CallGate::Absent {
+                continue;
+            }
+            if gate == policy::CallGate::Blocked {
+                match blocked_policy(host, &id, "checkout_requirement").await? {
+                    None => continue,
+                    Some(_) => {
+                        return Err(PluginInvokeError {
+                            code: "plugin_unavailable",
+                            message: "plugin is suspended".into(),
+                        });
+                    }
+                }
+            }
         }
         let binding = json!({ "key": "default", "config": "{}" });
         let rows = match after_call(

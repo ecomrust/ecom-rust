@@ -153,12 +153,14 @@ pub async fn effective_policy(
             });
         }
     }
-    if let Some(found) = lookup_override(host, plugin, point).await? {
-        return Ok(found);
-    }
-    if point != "*" {
-        if let Some(found) = lookup_override(host, plugin, "*").await? {
+    if !sqlite_checkout_holds_connection(host) {
+        if let Some(found) = lookup_override(host, plugin, point).await? {
             return Ok(found);
+        }
+        if point != "*" {
+            if let Some(found) = lookup_override(host, plugin, "*").await? {
+                return Ok(found);
+            }
         }
     }
     Ok(EffectivePolicy {
@@ -260,12 +262,21 @@ pub async fn store_plugin_status(
     Ok(row.and_then(|row| row.try_get::<String>("", "status").ok()))
 }
 
+pub fn sqlite_checkout_holds_connection(host: &HostInner) -> bool {
+    host.pool.dialect() == ecom_db::Dialect::Sqlite
+        && ecom_kernel::current_enabled_plugins().is_some()
+}
+
 pub async fn record_success(
     host: &HostInner,
     tenant: &TenantContext,
     plugin: &str,
 ) -> Result<(), HostError> {
-    update_breaker(host, tenant, plugin, None).await
+    if sqlite_checkout_holds_connection(host) {
+        defer_breaker(host.pool.clone(), tenant.clone(), plugin.to_string(), None);
+        return Ok(());
+    }
+    update_breaker(&host.pool, tenant, plugin, None).await
 }
 
 pub async fn record_failure(
@@ -277,20 +288,158 @@ pub async fn record_failure(
     if !counts_toward_breaker(err.code) {
         return Ok(());
     }
-    update_breaker(host, tenant, plugin, Some(err)).await
+    if sqlite_checkout_holds_connection(host) {
+        defer_breaker(
+            host.pool.clone(),
+            tenant.clone(),
+            plugin.to_string(),
+            Some(err.clone()),
+        );
+        return Ok(());
+    }
+    update_breaker(&host.pool, tenant, plugin, Some(err)).await
+}
+
+fn defer_breaker(
+    pool: ecom_db::Pool,
+    tenant: TenantContext,
+    plugin: String,
+    failure: Option<HostError>,
+) {
+    tokio::spawn(async move {
+        for _ in 0..50 {
+            if update_breaker(&pool, &tenant, &plugin, failure.as_ref())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallGate {
+    Proceed,
+    Probe,
+    Blocked,
+    Absent,
+}
+
+pub async fn gate_call(
+    host: &HostInner,
+    tenant: &TenantContext,
+    plugin: &str,
+) -> Result<CallGate, HostError> {
+    if sqlite_checkout_holds_connection(host) {
+        let enabled = ecom_kernel::current_enabled_plugins().unwrap_or_default();
+        return Ok(if enabled.iter().any(|id| id == plugin) {
+            CallGate::Proceed
+        } else {
+            CallGate::Absent
+        });
+    }
+    let status = store_plugin_status(host, tenant, plugin).await?;
+    match status.as_deref() {
+        Some("enabled") => Ok(CallGate::Proceed),
+        Some("suspended") => {
+            if claim_probe(&host.pool, tenant, plugin).await? {
+                Ok(CallGate::Probe)
+            } else {
+                Ok(CallGate::Blocked)
+            }
+        }
+        _ => Ok(CallGate::Absent),
+    }
+}
+
+async fn claim_probe(
+    pool: &ecom_db::Pool,
+    tenant: &TenantContext,
+    plugin: &str,
+) -> Result<bool, HostError> {
+    let dialect = pool.dialect();
+    let db = ecom_kernel::Db::new(pool.clone());
+    let Ok(tx) = db.begin(tenant).await else {
+        return Ok(false);
+    };
+    let backend = backend(dialect);
+    let lookup = match dialect {
+        ecom_db::Dialect::Postgres => {
+            "SELECT sp.id::text AS id FROM store_plugins sp \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE sp.store_id = $1::uuid AND i.key = $2"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT sp.id AS id FROM store_plugins sp \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE sp.store_id = ? AND i.key = ?"
+        }
+    };
+    let Some(row) = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            lookup,
+            match dialect {
+                ecom_db::Dialect::Postgres => {
+                    vec![tenant.store_id().to_string().into(), plugin.into()]
+                }
+                ecom_db::Dialect::Sqlite => {
+                    vec![tenant.store_id().as_bytes().to_vec().into(), plugin.into()]
+                }
+            },
+        ))
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?
+    else {
+        let _ = tx.commit().await;
+        return Ok(false);
+    };
+    let store_plugin_id = read_uuid(dialect, &row, "id")?;
+    let claim = match dialect {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE plugin_circuit_breakers SET status = 'half_open', updated_at = now() \
+             WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid \
+               AND status = 'open' AND retry_at IS NOT NULL AND retry_at <= now()"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE plugin_circuit_breakers SET status = 'half_open', updated_at = datetime('now') \
+             WHERE store_id = ? AND store_plugin_id = ? \
+               AND status = 'open' AND retry_at IS NOT NULL AND retry_at <= datetime('now')"
+        }
+    };
+    let result = tx
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            claim,
+            [
+                uuid_val(dialect, tenant.store_id()),
+                uuid_val(dialect, store_plugin_id),
+            ],
+        ))
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    Ok(result.rows_affected() == 1)
 }
 
 async fn update_breaker(
-    host: &HostInner,
+    pool: &ecom_db::Pool,
     tenant: &TenantContext,
     plugin: &str,
     failure: Option<&HostError>,
 ) -> Result<(), HostError> {
-    let dialect = host.pool.dialect();
-    let db = ecom_kernel::Db::new(host.pool.clone());
-    let Ok(tx) = db.begin(tenant).await else {
-        return Ok(());
-    };
+    let dialect = pool.dialect();
+    let db = ecom_kernel::Db::new(pool.clone());
+    let tx = db
+        .begin(tenant)
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
     let backend = backend(dialect);
     let lookup = match dialect {
         ecom_db::Dialect::Postgres => {
@@ -337,103 +486,199 @@ async fn update_breaker(
         ecom_db::Dialect::Postgres => row.try_get::<bool>("", "bundled").unwrap_or(false),
         ecom_db::Dialect::Sqlite => row.try_get::<i32>("", "bundled").unwrap_or(0) != 0,
     };
-    let existing = match dialect {
+    let insert = match dialect {
         ecom_db::Dialect::Postgres => {
-            "SELECT failure_count FROM plugin_circuit_breakers \
-             WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid"
+            "INSERT INTO plugin_circuit_breakers \
+             (id, store_id, store_plugin_id, status, failure_count, open_count, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, 'closed', 0, 0, now(), now()) \
+             ON CONFLICT (store_id, store_plugin_id) DO NOTHING"
         }
         ecom_db::Dialect::Sqlite => {
-            "SELECT failure_count FROM plugin_circuit_breakers \
-             WHERE store_id = ? AND store_plugin_id = ?"
+            "INSERT INTO plugin_circuit_breakers \
+             (id, store_id, store_plugin_id, status, failure_count, open_count, created_at, updated_at) \
+             VALUES (?, ?, ?, 'closed', 0, 0, datetime('now'), datetime('now')) \
+             ON CONFLICT (store_id, store_plugin_id) DO NOTHING"
         }
     };
-    let current = tx
-        .conn()
-        .query_one_raw(Statement::from_sql_and_values(
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
             backend,
-            existing,
+            insert,
             [
+                uuid_val(dialect, Uuid::now_v7()),
                 uuid_val(dialect, tenant.store_id()),
                 uuid_val(dialect, store_plugin_id),
             ],
         ))
         .await
         .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
-    let mut count = current
-        .and_then(|row| row.try_get::<i32>("", "failure_count").ok())
-        .unwrap_or(0);
-    match failure {
-        None => count = 0,
-        Some(_) => count += 1,
-    }
-    let open = failure.is_some() && count >= OPEN_AFTER && !bundled;
-    let status = if open { "open" } else { "closed" };
-    let error_code = failure.map(|err| err.code.to_string());
-    let error_text = failure.map(|err| err.message.chars().take(255).collect::<String>());
-    let upsert = match dialect {
+    let lock = match dialect {
         ecom_db::Dialect::Postgres => {
-            "INSERT INTO plugin_circuit_breakers \
-             (id, store_id, store_plugin_id, status, failure_count, opened_at, last_error_code, last_error, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, CASE WHEN $4 = 'open' THEN now() ELSE NULL END, $6, $7, now(), now()) \
-             ON CONFLICT (store_id, store_plugin_id) DO UPDATE SET \
-             status = EXCLUDED.status, failure_count = EXCLUDED.failure_count, \
-             opened_at = CASE WHEN EXCLUDED.status = 'open' THEN now() ELSE plugin_circuit_breakers.opened_at END, \
-             last_error_code = EXCLUDED.last_error_code, last_error = EXCLUDED.last_error, updated_at = now()"
+            "SELECT failure_count, status, open_count FROM plugin_circuit_breakers \
+             WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid FOR UPDATE"
         }
         ecom_db::Dialect::Sqlite => {
-            "INSERT INTO plugin_circuit_breakers \
-             (id, store_id, store_plugin_id, status, failure_count, opened_at, last_error_code, last_error, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, CASE WHEN ? = 'open' THEN datetime('now') ELSE NULL END, ?, ?, datetime('now'), datetime('now')) \
-             ON CONFLICT (store_id, store_plugin_id) DO UPDATE SET \
-             status = excluded.status, failure_count = excluded.failure_count, \
-             opened_at = CASE WHEN excluded.status = 'open' THEN datetime('now') ELSE plugin_circuit_breakers.opened_at END, \
-             last_error_code = excluded.last_error_code, last_error = excluded.last_error, updated_at = datetime('now')"
+            "SELECT failure_count, status, open_count FROM plugin_circuit_breakers \
+             WHERE store_id = ? AND store_plugin_id = ?"
         }
     };
-    let values = match dialect {
-        ecom_db::Dialect::Postgres => vec![
-            uuid_val(dialect, Uuid::now_v7()),
-            uuid_val(dialect, tenant.store_id()),
-            uuid_val(dialect, store_plugin_id),
-            status.into(),
-            count.into(),
-            error_code
-                .clone()
-                .map(|value| value.into())
-                .unwrap_or(sea_orm::Value::String(None)),
-            error_text
-                .clone()
-                .map(|value| value.into())
-                .unwrap_or(sea_orm::Value::String(None)),
-        ],
-        ecom_db::Dialect::Sqlite => vec![
-            uuid_val(dialect, Uuid::now_v7()),
-            uuid_val(dialect, tenant.store_id()),
-            uuid_val(dialect, store_plugin_id),
-            status.into(),
-            count.into(),
-            status.into(),
-            error_code
-                .map(|value| value.into())
-                .unwrap_or(sea_orm::Value::String(None)),
-            error_text
-                .map(|value| value.into())
-                .unwrap_or(sea_orm::Value::String(None)),
-        ],
-    };
-    tx.conn()
-        .execute_raw(Statement::from_sql_and_values(backend, upsert, values))
+    let locked = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            lock,
+            [
+                uuid_val(dialect, tenant.store_id()),
+                uuid_val(dialect, store_plugin_id),
+            ],
+        ))
         .await
-        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?
+        .ok_or_else(|| HostError::new("plugin_unavailable", "breaker row is missing"))?;
+    let status: String = locked
+        .try_get("", "status")
+        .unwrap_or_else(|_| "closed".into());
+    let mut open_count: i32 = locked.try_get("", "open_count").unwrap_or(0);
+    let error_code = failure.map(|err| err.code.to_string());
+    let error_text = failure.map(|err| err.message.chars().take(255).collect::<String>());
+    let count = if failure.is_none() {
+        0
+    } else {
+        let bump = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "UPDATE plugin_circuit_breakers SET failure_count = failure_count + 1, \
+                 last_error_code = $3, last_error = $4, updated_at = now() \
+                 WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid \
+                 RETURNING failure_count"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "UPDATE plugin_circuit_breakers SET failure_count = failure_count + 1, \
+                 last_error_code = ?, last_error = ?, updated_at = datetime('now') \
+                 WHERE store_id = ? AND store_plugin_id = ?"
+            }
+        };
+        let values = match dialect {
+            ecom_db::Dialect::Postgres => vec![
+                uuid_val(dialect, tenant.store_id()),
+                uuid_val(dialect, store_plugin_id),
+                error_code
+                    .clone()
+                    .map(|value| value.into())
+                    .unwrap_or(sea_orm::Value::String(None)),
+                error_text
+                    .clone()
+                    .map(|value| value.into())
+                    .unwrap_or(sea_orm::Value::String(None)),
+            ],
+            ecom_db::Dialect::Sqlite => vec![
+                error_code
+                    .clone()
+                    .map(|value| value.into())
+                    .unwrap_or(sea_orm::Value::String(None)),
+                error_text
+                    .clone()
+                    .map(|value| value.into())
+                    .unwrap_or(sea_orm::Value::String(None)),
+                uuid_val(dialect, tenant.store_id()),
+                uuid_val(dialect, store_plugin_id),
+            ],
+        };
+        if dialect == ecom_db::Dialect::Postgres {
+            tx.conn()
+                .query_one_raw(Statement::from_sql_and_values(backend, bump, values))
+                .await
+                .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?
+                .and_then(|row| row.try_get::<i32>("", "failure_count").ok())
+                .unwrap_or(0)
+        } else {
+            tx.conn()
+                .execute_raw(Statement::from_sql_and_values(backend, bump, values))
+                .await
+                .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+            tx.conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    backend,
+                    "SELECT failure_count FROM plugin_circuit_breakers \
+                     WHERE store_id = ? AND store_plugin_id = ?",
+                    [
+                        uuid_val(dialect, tenant.store_id()),
+                        uuid_val(dialect, store_plugin_id),
+                    ],
+                ))
+                .await
+                .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?
+                .and_then(|row| row.try_get::<i32>("", "failure_count").ok())
+                .unwrap_or(0)
+        }
+    };
+    let probe = status == "half_open";
+    let open = failure.is_some() && !bundled && (probe || count >= OPEN_AFTER);
+    if failure.is_none() {
+        let reset = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "UPDATE plugin_circuit_breakers SET status = 'closed', failure_count = 0, \
+                 open_count = 0, retry_at = NULL, opened_at = NULL, updated_at = now() \
+                 WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "UPDATE plugin_circuit_breakers SET status = 'closed', failure_count = 0, \
+                 open_count = 0, retry_at = NULL, opened_at = NULL, updated_at = datetime('now') \
+                 WHERE store_id = ? AND store_plugin_id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend,
+                reset,
+                [
+                    uuid_val(dialect, tenant.store_id()),
+                    uuid_val(dialect, store_plugin_id),
+                ],
+            ))
+            .await
+            .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    } else if open {
+        let delay = (30i64 * 2i64.pow(open_count.max(0) as u32)).min(15 * 60);
+        open_count += 1;
+        let open_sql = match dialect {
+            ecom_db::Dialect::Postgres => format!(
+                "UPDATE plugin_circuit_breakers SET status = 'open', open_count = $3, \
+                 opened_at = now(), retry_at = now() + interval '{delay} seconds', updated_at = now() \
+                 WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid"
+            ),
+            ecom_db::Dialect::Sqlite => format!(
+                "UPDATE plugin_circuit_breakers SET status = 'open', open_count = ?, \
+                 opened_at = datetime('now'), retry_at = datetime('now', '+{delay} seconds'), \
+                 updated_at = datetime('now') \
+                 WHERE store_id = ? AND store_plugin_id = ?"
+            ),
+        };
+        let values = match dialect {
+            ecom_db::Dialect::Postgres => vec![
+                uuid_val(dialect, tenant.store_id()),
+                uuid_val(dialect, store_plugin_id),
+                open_count.into(),
+            ],
+            ecom_db::Dialect::Sqlite => vec![
+                open_count.into(),
+                uuid_val(dialect, tenant.store_id()),
+                uuid_val(dialect, store_plugin_id),
+            ],
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(backend, &open_sql, values))
+            .await
+            .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    }
     if open {
         let suspend = match dialect {
             ecom_db::Dialect::Postgres => {
                 "UPDATE store_plugins SET status = 'suspended', updated_at = now() \
-                 WHERE store_id = $1::uuid AND id = $2::uuid AND status = 'enabled'"
+                 WHERE store_id = $1::uuid AND id = $2::uuid AND status IN ('enabled', 'suspended')"
             }
             ecom_db::Dialect::Sqlite => {
                 "UPDATE store_plugins SET status = 'suspended', updated_at = datetime('now') \
-                 WHERE store_id = ? AND id = ? AND status = 'enabled'"
+                 WHERE store_id = ? AND id = ? AND status IN ('enabled', 'suspended')"
             }
         };
         tx.conn()

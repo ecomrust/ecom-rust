@@ -25,11 +25,12 @@ pub use package::permit_loopback_package_fetch;
 pub use package::{
     BUNDLED_PAYMENTS_MANIFEST, BUNDLED_PAYMENTS_WASM, BUNDLED_PLUGINS, BUNDLED_TAX_MANIFEST,
     BUNDLED_TAX_WASM, BundledPlugin, DESK_MANIFEST, DESK_WASM, FIXTURE_EMAIL_WASM,
-    FIXTURE_EXTENSION_WASM, FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, FIXTURE_TRAP_DELIVERY_WASM,
-    FIXTURE_TRAP_HOOK_WASM, FIXTURE_TRAP_JOB_WASM, FIXTURE_TRAP_PAYMENT_WASM, FetchedSource,
-    Package, TrustedKey, archive_is_signed, bundled_package, bundled_source, digest_hex,
-    fetch_source, load_trusted_keys, open_unsigned_archive, read_archive_file, read_package_dir,
-    resolve_source, store_archive, verify_signed_archive,
+    FIXTURE_EXTENSION_WASM, FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, FIXTURE_TRAP_CALCULATOR_WASM,
+    FIXTURE_TRAP_DELIVERY_WASM, FIXTURE_TRAP_HOOK_WASM, FIXTURE_TRAP_JOB_WASM,
+    FIXTURE_TRAP_PAYMENT_WASM, FetchedSource, Package, TrustedKey, archive_is_signed,
+    bundled_package, bundled_source, digest_hex, fetch_source, load_trusted_keys,
+    open_unsigned_archive, read_archive_file, read_package_dir, resolve_source, store_archive,
+    verify_signed_archive,
 };
 pub use plugin_data::{apply_storage_timeout, sqlite_storage_deadline};
 pub use policy::default_policy;
@@ -264,12 +265,39 @@ impl PluginHost for Host {
         let (plugin, key) = found.ok_or_else(|| unavailable("provider is unavailable".into()))?;
         let plugin_id = plugin.manifest.id.clone();
         let point = policy::provider_point(contract);
-        match policy::store_plugin_status(&self.inner, tenant, &plugin_id).await {
-            Ok(Some(status)) if status == "enabled" => {}
-            Ok(Some(status)) if status == "suspended" => {
+        match policy::gate_call(&self.inner, tenant, &plugin_id).await {
+            Ok(policy::CallGate::Proceed | policy::CallGate::Probe) => {}
+            Ok(policy::CallGate::Blocked) => {
+                let decided = policy::effective_policy(
+                    &self.inner,
+                    &plugin_id,
+                    &point,
+                    Some(contract),
+                    Some(&call.operation),
+                )
+                .await
+                .unwrap_or(policy::EffectivePolicy {
+                    policy: policy::default_policy(&point).into(),
+                    fallback_ref: None,
+                });
+                if decided.policy == "fallback" {
+                    let fallback = decided
+                        .fallback_ref
+                        .or_else(|| policy::bundled_fallback(contract).map(str::to_string));
+                    if let Some(fallback) = fallback {
+                        if fallback != call.provider {
+                            let mut next = call;
+                            next.provider = fallback;
+                            return self.invoke_provider(tenant, next).await;
+                        }
+                    }
+                }
+                if decided.policy == "skip" {
+                    return Ok(serde_json::Value::Null);
+                }
                 return Err(unavailable("plugin is suspended".into()));
             }
-            Ok(_) => {}
+            Ok(policy::CallGate::Absent) => {}
             Err(err) => return Err(unavailable(err.message)),
         }
         let pre = plugin
