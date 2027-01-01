@@ -39,7 +39,13 @@ async fn shop() -> Shop {
     .await
     .expect("setup");
     let files = std::env::temp_dir().join(format!("ecom-trade-channel-{}", setup.store_id));
-    let app = build_router(AppState::commerce(db.clone(), keys.clone(), files));
+    let plugins = ecom_test_support::fixture_plugins(&db).await;
+    let app = build_router(AppState::commerce_with_plugins(
+        db.clone(),
+        keys.clone(),
+        files,
+        plugins,
+    ));
     Shop {
         db: test_db,
         kernel_db: db,
@@ -523,4 +529,213 @@ async fn login_required_trade_channel_gates_catalog() {
     .await;
     assert_eq!(status, 200, "{allowed}");
     assert_eq!(allowed["price"]["amount"], "11.00", "{allowed}");
+}
+
+fn hidden_return_amounts(body: &serde_json::Value) {
+    assert!(body["refund_total"].is_null(), "{body}");
+    assert!(body["refundable_total"].is_null(), "{body}");
+    assert!(body["settlement_amount"].is_null(), "{body}");
+    let lines = body["lines"].as_array().expect("return lines");
+    assert!(!lines.is_empty(), "{body}");
+    for line in lines {
+        assert!(line["pre_tax_amount"].is_null(), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn prices_hidden_return_hides_refund_amounts() {
+    let shop = shop().await;
+    let (status, created) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/products",
+        &admin(&shop),
+        Some(serde_json::json!({
+            "name": "Return Bolt",
+            "price": { "amount": "8.00", "currency": "USD" },
+            "stock": 8
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let product = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let variant = created["default_variant_id"].as_str().unwrap().to_string();
+    let (status, activated) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/admin/products/{product}/activate"),
+        &admin(&shop),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{activated}");
+    let channel = trade_channel(&shop, "prices_hidden").await;
+    publish(&shop, product, channel).await;
+    let key = unbound_key(&shop).await;
+    let (status, registered) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/register",
+        &store(&shop, &key),
+        Some(serde_json::json!({
+            "email": "return-buyer@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{registered}");
+    let mut customer = store(&shop, &key);
+    customer.push((
+        "authorization",
+        format!("Bearer {}", registered["access_token"].as_str().unwrap()),
+    ));
+    let (status, shown) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/products/{product}"),
+        &customer,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{shown}");
+    no_amount(&shown);
+
+    let (status, cart) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/carts",
+        &customer,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{cart}");
+    let cart_id = cart["id"].as_str().unwrap().to_string();
+    let mut cart_headers = customer.clone();
+    cart_headers.push(("x-ecom-cart-token", cart["token"].as_str().unwrap().to_string()));
+    let (status, added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/items"),
+        &cart_headers,
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{added}");
+    assert!(added["items"][0]["price"].is_null(), "{added}");
+    let (status, associated) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/associate"),
+        &cart_headers,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{associated}");
+    let (status, methods) = call(
+        shop.app.clone(),
+        "GET",
+        "/api/v1/store/delivery_methods",
+        &customer,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{methods}");
+    let method = methods["data"][0]["id"].as_str().unwrap();
+    let (status, patched) = call(
+        shop.app.clone(),
+        "PATCH",
+        &format!("/api/v1/store/carts/{cart_id}"),
+        &cart_headers,
+        Some(serde_json::json!({
+            "email": "return-buyer@example.com",
+            "delivery_method_id": method,
+            "shipping_address": {
+                "first_name": "Ada",
+                "last_name": "Buyer",
+                "address1": "1 Main",
+                "city": "Austin",
+                "postal_code": "78701",
+                "country_code": "US"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{patched}");
+    let (status, paid) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/payments"),
+        &cart_headers,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{paid}");
+    let (status, done) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/complete"),
+        &cart_headers,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    let order = done["order"]["id"].as_str().unwrap().to_string();
+    let (status, order_read) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/orders/{order}"),
+        &cart_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{order_read}");
+    assert!(order_read["total"].is_null(), "{order_read}");
+
+    let (status, listed) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/admin/orders/{order}/fulfillments"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    let fulfillment = listed["data"]
+        .as_array()
+        .and_then(|rows| rows[0]["id"].as_str())
+        .or_else(|| listed[0]["id"].as_str())
+        .unwrap()
+        .to_string();
+    let (status, shipped) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/admin/orders/{order}/fulfillments/{fulfillment}/fulfill"),
+        &admin(&shop),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{shipped}");
+    let item = shipped["items"][0]["id"].as_str().unwrap();
+    let (status, requested) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/orders/{order}/returns"),
+        &customer,
+        Some(serde_json::json!({
+            "items": [{ "fulfillment_item_id": item, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{requested}");
+    hidden_return_amounts(&requested);
+    let (status, returns) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/orders/{order}/returns"),
+        &customer,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{returns}");
+    hidden_return_amounts(&returns["data"][0]);
 }

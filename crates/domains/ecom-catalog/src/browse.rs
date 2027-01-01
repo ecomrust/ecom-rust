@@ -80,24 +80,47 @@ pub async fn store_products_for(
             kept.push(id);
         }
     }
-    let mut products = load_products(tx, ports, &kept).await?;
-    products.retain(|product| product.status == "active");
-    crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
-    products.sort_by_key(|product| product.id);
-    if !query.prices_hidden {
-        products.retain(|product| price_in_range(product, query.price_gte.as_deref(), query.price_lte.as_deref()));
+    let price_filter = !query.prices_hidden && (query.price_gte.is_some() || query.price_lte.is_some());
+    if price_filter {
+        let mut products = load_products(tx, ports, &kept).await?;
+        products.retain(|product| product.status == "active");
+        crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
+        products.sort_by_key(|product| product.id);
+        products.retain(|product| {
+            price_in_range(product, query.price_gte.as_deref(), query.price_lte.as_deref())
+        });
+        let total_count = products.len();
+        if let Some(cursor) = query.cursor {
+            products.retain(|product| product.id > cursor);
+        }
+        let has_more = products.len() > STORE_PAGE_SIZE;
+        products.truncate(STORE_PAGE_SIZE);
+        let next_cursor = if has_more {
+            products.last().map(|product| product.id)
+        } else {
+            None
+        };
+        return Ok(StoreProductPage {
+            products,
+            next_cursor,
+            has_more,
+            total_count,
+        });
     }
-    let total_count = products.len();
+    let total_count = kept.len();
     if let Some(cursor) = query.cursor {
-        products.retain(|product| product.id > cursor);
+        kept.retain(|id| *id > cursor);
     }
-    let has_more = products.len() > STORE_PAGE_SIZE;
-    products.truncate(STORE_PAGE_SIZE);
+    let has_more = kept.len() > STORE_PAGE_SIZE;
+    kept.truncate(STORE_PAGE_SIZE);
     let next_cursor = if has_more {
-        products.last().map(|product| product.id)
+        kept.last().copied()
     } else {
         None
     };
+    let mut products = load_products(tx, ports, &kept).await?;
+    products.retain(|product| product.status == "active");
+    crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
     Ok(StoreProductPage {
         products,
         next_cursor,

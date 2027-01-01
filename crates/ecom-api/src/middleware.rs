@@ -1403,6 +1403,10 @@ fn money_key(key: &str) -> bool {
             | "store_credit_total"
             | "amount_due"
             | "refundable_amount"
+            | "refund_total"
+            | "refundable_total"
+            | "settlement_amount"
+            | "pre_tax_amount"
     )
 }
 
