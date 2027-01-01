@@ -274,16 +274,28 @@ async fn orderable_variants(
         .catalog_domain
         .visible_products(tx, channel_id, &published)
         .await?;
-    let prices = ports.pricing.base_prices(tx, &live).await?;
+    let tenant = TenantContext::new(tx.store_id(), "storefront");
+    let quotes = ecom_kernel::with_held_tx(
+        tx,
+        ports.pricing.prices(
+            &tenant,
+            &ecom_kernel::ports::dto::PriceRequest {
+                variant_ids: live.clone(),
+                currency: currency.to_string(),
+            },
+        ),
+    )
+    .await?;
+    let prices: HashMap<Uuid, String> = quotes
+        .into_iter()
+        .map(|quote| (quote.variant_id, quote.amount))
+        .collect();
     for (id, variant) in variants {
         if !visible.contains(&variant.product_id) {
             continue;
         }
-        let price = prices
-            .get(&id)
-            .and_then(|rows| rows.iter().find(|row| row.currency == currency));
-        if let Some(price) = price {
-            out.insert(id, (variant, price.amount.clone()));
+        if let Some(price) = prices.get(&id) {
+            out.insert(id, (variant, price.clone()));
         }
     }
     Ok(out)
