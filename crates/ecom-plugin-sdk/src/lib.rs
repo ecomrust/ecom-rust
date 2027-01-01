@@ -380,3 +380,32 @@ macro_rules! export_plugin {
         $crate::export!($ty with_types_in $crate);
     };
 }
+
+/// Native test harness. The fake host denies an import that was not granted.
+#[cfg(all(feature = "test", not(target_arch = "wasm32")))]
+pub mod test {
+    /// In-memory host used by plugin unit tests.
+    #[derive(Clone, Debug, Default)]
+    pub struct FakeHost {
+        grants: Vec<(String, String)>,
+    }
+
+    impl FakeHost {
+        pub fn grant(mut self, kind: &str, value: &str) -> Self {
+            self.grants.push((kind.to_string(), value.to_string()));
+            self
+        }
+
+        pub fn http_send(&self, host: &str) -> Result<(), &'static str> {
+            if self
+                .grants
+                .iter()
+                .any(|(kind, value)| kind == "http" && value == host)
+            {
+                Ok(())
+            } else {
+                Err("capability_denied")
+            }
+        }
+    }
+}

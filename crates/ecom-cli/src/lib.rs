@@ -118,6 +118,32 @@ enum PluginCommand {
         #[arg(long)]
         fallback: Option<String>,
     },
+    /// Write a Rust plugin project
+    New {
+        /// Plugin id, as publisher.name
+        id: String,
+        /// Directory to create. Defaults to the plugin id.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Compile, checksum, and sign a plugin package
+    Build {
+        /// Plugin project directory
+        #[arg(default_value = ".")]
+        path: String,
+        /// 32-byte signing key. Defaults to keys/local.sec
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Rebuild a local plugin and install it into a development server
+    Dev {
+        /// Plugin project directory
+        #[arg(default_value = ".")]
+        path: String,
+        /// Build and install once, then exit
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -233,12 +259,59 @@ pub fn run() -> ExitCode {
             &policy,
             fallback.as_deref(),
         )),
+        Some(Command::Plugin {
+            command: PluginCommand::New { id, path },
+        }) => match plugin_new(&id, path.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Plugin {
+            command: PluginCommand::Build { path, key },
+        }) => match plugin_build(&path, key.as_deref()) {
+            Ok(out) => {
+                println!("{}", out.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Plugin {
+            command: PluginCommand::Dev { path, once },
+        }) => run_async(ecom_app::plugin_dev(&path, once)),
         None => {
             let _ = <Cli as clap::CommandFactory>::command().print_help();
             println!();
             ExitCode::SUCCESS
         }
     }
+}
+
+/// Writes a plugin project. Tests call this without parsing argv.
+pub fn plugin_new(
+    id: &str,
+    path: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = std::path::PathBuf::from(path.unwrap_or(id));
+    let sdk = ecom_plugin_host::find_sdk(&std::env::current_dir()?)?;
+    ecom_plugin_host::plugin_new(id, &dir, &sdk)?;
+    Ok(())
+}
+
+/// Builds and signs a plugin package.
+pub fn plugin_build(
+    path: &str,
+    key: Option<&str>,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    let out = ecom_plugin_host::plugin_build(
+        std::path::Path::new(path),
+        key.map(std::path::Path::new),
+    )?;
+    Ok(out)
 }
 
 fn run_async(

@@ -1,3 +1,4 @@
+mod authoring;
 mod convert;
 mod error;
 mod extensions;
@@ -9,6 +10,8 @@ mod package;
 mod plugin_data;
 mod policy;
 mod runtime;
+
+pub use authoring::{find_sdk, guest_source, plugin_build, plugin_new};
 
 use ecom_db::Pool;
 use ecom_kernel::{
@@ -30,8 +33,8 @@ pub use package::{
     FIXTURE_TRAP_JOB_WASM, FIXTURE_TRAP_PAYMENT_WASM, FetchedSource, Package, TrustedKey,
     archive_is_signed,
     bundled_package, bundled_source, digest_hex, fetch_source, load_trusted_keys,
-    open_unsigned_archive, read_archive_file, read_package_dir, resolve_source, store_archive,
-    verify_signed_archive,
+    archive_file, open_unsigned_archive, pack_signed_archive, read_archive_file, read_package_dir,
+    resolve_source, store_archive, verify_signed_archive,
 };
 pub use plugin_data::{apply_storage_timeout, sqlite_storage_deadline};
 pub use policy::default_policy;

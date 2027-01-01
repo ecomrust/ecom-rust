@@ -43,6 +43,9 @@ uuid = { workspace = true }
 ecom-pricing = { path = "../domains/ecom-pricing" }
 ecom-types = { path = "../ecom-types" }
 ecom-plugin-host = { path = "../ecom-plugin-host", features = ["test-fetch"] }
+ecom-identity = { path = "../domains/ecom-identity" }
+ecom-kernel = { path = "../ecom-kernel" }
+ecom-db = { path = "../ecom-db" }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }

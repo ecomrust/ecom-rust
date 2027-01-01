@@ -12,4 +12,8 @@ path = "src/lib.rs"
 [dependencies]
 clap = { workspace = true }
 ecom-app = { path = "../ecom-app" }
+ecom-plugin-host = { path = "../ecom-plugin-host" }
 tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

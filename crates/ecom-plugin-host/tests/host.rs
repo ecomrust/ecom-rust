@@ -5801,3 +5801,44 @@ async fn bundled_search_invokes() {
     assert_eq!(out["product_ids"].as_array().expect("ids").len(), 1);
     assert_eq!(out["total"], 1);
 }
+
+#[tokio::test]
+async fn plugin_new_then_build_self_tests() {
+    let db = TestDb::new().await;
+    let dir = std::env::temp_dir().join(format!(
+        "ecom-author-{}-{}",
+        std::process::id(),
+        uuid_stamp()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ecom-plugin-sdk");
+    ecom_plugin_host::plugin_new("acme.built", &dir, &sdk).expect("plugin new");
+    let package_path = ecom_plugin_host::plugin_build(&dir, None).expect("plugin build");
+    let bytes = fs::read(&package_path).expect("package");
+    let public = fs::read(dir.join("keys/local.pub")).expect("public key");
+    load_trusted_keys(
+        db.db(),
+        &[TrustedKey {
+            publisher: "acme".into(),
+            key_id: "local".into(),
+            public_key: public,
+        }],
+    )
+    .await
+    .expect("trusted key");
+    let package = verify_signed_archive(db.db(), &bytes, "file", package_path.display().to_string())
+        .await
+        .expect("verify");
+    let host = Host::new(db.db().clone()).expect("host");
+    host.install_package(package)
+        .await
+        .expect("host self-test");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn uuid_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
