@@ -5544,6 +5544,19 @@ async fn probed_desk_requirement_stays_on_checkout() {
     host.enable_for_store(&tenant, "acme.desk")
         .await
         .expect("enable desk");
+    let plugins = ecom_test_support::fixture_plugins(&shop.kernel_db).await;
+    let mut ports = ecom_api::commerce_ports(shop.kernel_db.clone(), plugins.clone());
+    ports.file = shop.ports.file.clone();
+    let kernel = Kernel::with_ports(shop.kernel_db.clone(), plugins, ports.clone());
+    shop.ports = ports;
+    shop.app = build_router(AppState::new(
+        shop.kernel_db.clone(),
+        shop.keys.clone(),
+        kernel,
+    ));
+    let variant = live_variant(&shop, "Probe Tote", 2).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
     let tx = shop.kernel_db.begin(&tenant).await.expect("suspend");
     let lookup = match shop.kernel_db.pool().dialect() {
         ecom_db::Dialect::Postgres => {
@@ -5605,64 +5618,88 @@ async fn probed_desk_requirement_stays_on_checkout() {
         ))
         .await
         .expect("suspend");
-    let insert = match shop.kernel_db.pool().dialect() {
+    let open = match shop.kernel_db.pool().dialect() {
         ecom_db::Dialect::Postgres => {
-            "INSERT INTO plugin_circuit_breakers \
-             (id, store_id, store_plugin_id, status, failure_count, open_count, retry_at, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, $3::uuid, 'open', 5, 1, now() - interval '1 second', now(), now())"
+            "UPDATE plugin_circuit_breakers SET status = 'open', failure_count = 5, open_count = 1, \
+             retry_at = now() - interval '1 second', updated_at = now() \
+             WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid"
         }
         ecom_db::Dialect::Sqlite => {
-            "INSERT INTO plugin_circuit_breakers \
-             (id, store_id, store_plugin_id, status, failure_count, open_count, retry_at, created_at, updated_at) \
-             VALUES (?, ?, ?, 'open', 5, 1, datetime('now', '-1 second'), datetime('now'), datetime('now'))"
+            "UPDATE plugin_circuit_breakers SET status = 'open', failure_count = 5, open_count = 1, \
+             retry_at = datetime('now', '-1 second'), updated_at = datetime('now') \
+             WHERE store_id = ? AND store_plugin_id = ?"
         }
     };
-    let breaker_id = Uuid::now_v7();
-    let insert_values = match shop.kernel_db.pool().dialect() {
+    let open_values = match shop.kernel_db.pool().dialect() {
         ecom_db::Dialect::Postgres => vec![
-            breaker_id.to_string().into(),
             shop.store_id.to_string().into(),
             store_plugin_id.to_string().into(),
         ],
         ecom_db::Dialect::Sqlite => vec![
-            breaker_id.as_bytes().to_vec().into(),
             shop.store_id.as_bytes().to_vec().into(),
             store_plugin_id.as_bytes().to_vec().into(),
         ],
     };
-    tx.conn()
+    let updated = tx
+        .conn()
         .execute_raw(Statement::from_sql_and_values(
             shop.kernel_db.pool().conn().get_database_backend(),
-            insert,
-            insert_values,
+            open,
+            open_values.clone(),
         ))
         .await
-        .expect("breaker");
+        .expect("open breaker");
+    if updated.rows_affected() == 0 {
+        let insert = match shop.kernel_db.pool().dialect() {
+            ecom_db::Dialect::Postgres => {
+                "INSERT INTO plugin_circuit_breakers \
+                 (id, store_id, store_plugin_id, status, failure_count, open_count, retry_at, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, $3::uuid, 'open', 5, 1, now() - interval '1 second', now(), now())"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "INSERT INTO plugin_circuit_breakers \
+                 (id, store_id, store_plugin_id, status, failure_count, open_count, retry_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'open', 5, 1, datetime('now', '-1 second'), datetime('now'), datetime('now'))"
+            }
+        };
+        let breaker_id = Uuid::now_v7();
+        let insert_values = match shop.kernel_db.pool().dialect() {
+            ecom_db::Dialect::Postgres => vec![
+                breaker_id.to_string().into(),
+                shop.store_id.to_string().into(),
+                store_plugin_id.to_string().into(),
+            ],
+            ecom_db::Dialect::Sqlite => vec![
+                breaker_id.as_bytes().to_vec().into(),
+                shop.store_id.as_bytes().to_vec().into(),
+                store_plugin_id.as_bytes().to_vec().into(),
+            ],
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                shop.kernel_db.pool().conn().get_database_backend(),
+                insert,
+                insert_values,
+            ))
+            .await
+            .expect("breaker");
+    }
     tx.commit().await.expect("commit suspend");
-    let plugins = ecom_test_support::fixture_plugins(&shop.kernel_db).await;
-    let mut ports = ecom_api::commerce_ports(shop.kernel_db.clone(), plugins.clone());
-    ports.file = shop.ports.file.clone();
-    let kernel = Kernel::with_ports(shop.kernel_db.clone(), plugins, ports.clone());
-    shop.ports = ports;
-    shop.app = build_router(AppState::new(
-        shop.kernel_db.clone(),
-        shop.keys.clone(),
-        kernel,
-    ));
-
-    let variant = live_variant(&shop, "Probe Tote", 2).await;
-    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
-    let cart = cart_of(&shop, &cart_id, &token).await;
-    let requirements = cart["requirements"].as_array().expect("requirements");
+    // This cart read is the first checkout after retry_at. Complete later
+    // reloads requirements after the probe has already restored enabled, so
+    // the first response is the one that must still carry the desk requirement.
+    let probed = cart_of(&shop, &cart_id, &token).await;
+    let requirements = probed["requirements"].as_array().expect("requirements");
     assert!(
         requirements
             .iter()
             .any(|row| row["code"] == "acme.desk.desk_required"),
-        "{cart}"
+        "{probed}"
     );
     let (status, refused) = complete(&shop, &cart_id, &token).await;
     assert_eq!(status, 422, "{refused}");
     assert_eq!(refused["error"]["code"], "checkout_incomplete");
+    assert_ne!(refused["kind"], "order");
     let details = refused["error"]["details"]["requirements"]
         .as_array()
         .expect("complete requirements");
@@ -5672,4 +5709,6 @@ async fn probed_desk_requirement_stays_on_checkout() {
             .any(|row| row["code"] == "acme.desk.desk_required"),
         "{refused}"
     );
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert!(cart["order_id"].is_null(), "{cart}");
 }
