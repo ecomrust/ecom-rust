@@ -15,7 +15,7 @@ use leptos_router::hooks::{use_location, use_navigate};
 use crate::{
     AdminClient, BASE_PATH, ClientError, Matched, PageFn, Permissions, PluginNavChild, Route,
     RouteCtx, SessionState, SidebarEntry, TenantCtx, guard, match_path, registered_navigation,
-    text, with_plugin_nav,
+    store_href, text, with_plugin_nav,
 };
 
 const LAST_STORE: &str = "ecom.last_tenant.admin";
@@ -294,47 +294,15 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
     let home = nav.first().map(|entry| tenant.href(&entry.path));
     let store_name = tenant.me.current.as_ref().map(|store| store.name.clone());
 
-    let items = nav
+    let items = shell_nav_rows(&nav, tenant.api.store_id())
         .into_iter()
-        .map(|entry| {
-            let current = {
-                let href = tenant.href(&entry.path);
-                let children: Vec<String> = entry
-                    .children
-                    .iter()
-                    .map(|child| tenant.href(&child.path))
-                    .collect();
-                Signal::derive(move || {
-                    let path = pathname.get();
-                    is_under(&path, &href) && !children.iter().any(|child| is_under(&path, child))
-                })
-            };
-            if entry.children.is_empty() {
-                return view! {
-                    <SidebarItem label=nav_label(&entry) href=tenant.href(&entry.path) active=current/>
-                }
-                .into_any();
-            }
-            let children: Vec<_> = entry
+        .map(|row| {
+            let exclude: Vec<String> = row
                 .children
                 .iter()
-                .map(|child: &SidebarEntry| (nav_label(child), tenant.href(&child.path)))
+                .map(|child| child.href.clone())
                 .collect();
-            view! {
-                <SidebarItem label=nav_label(&entry) href=tenant.href(&entry.path) active=current>
-                    {children
-                        .into_iter()
-                        .map(|(label, href)| {
-                            let active = {
-                                let href = href.clone();
-                                Signal::derive(move || pathname.with(|path| is_under(path, &href)))
-                            };
-                            view! { <SidebarItem label=label href=href active=active/> }
-                        })
-                        .collect_view()}
-                </SidebarItem>
-            }
-            .into_any()
+            nav_item(row, pathname, exclude)
         })
         .collect_view();
 
@@ -393,6 +361,81 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+/// Labels and hrefs the shell draws, including nested plugin rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShellNavRow {
+    pub label: String,
+    pub href: String,
+    pub children: Vec<ShellNavRow>,
+}
+
+pub(crate) fn shell_nav_rows(entries: &[SidebarEntry], store: &str) -> Vec<ShellNavRow> {
+    entries
+        .iter()
+        .map(|entry| ShellNavRow {
+            label: nav_label(entry),
+            href: store_href(store, &entry.path),
+            children: shell_nav_rows(&entry.children, store),
+        })
+        .collect()
+}
+
+fn nav_item(row: ShellNavRow, pathname: Memo<String>, exclude: Vec<String>) -> AnyView {
+    let label = row.label;
+    let href = row.href;
+    #[cfg(test)]
+    DRAWN_NAV.with(|drawn| {
+        drawn.borrow_mut().push((label.clone(), href.clone()));
+    });
+    let active = {
+        let href = href.clone();
+        Signal::derive(move || {
+            let path = pathname.get();
+            is_under(&path, &href) && !exclude.iter().any(|child| is_under(&path, child))
+        })
+    };
+    if row.children.is_empty() {
+        return view! {
+            <SidebarItem label=label href=href active=active/>
+        }
+        .into_any();
+    }
+    let children = row
+        .children
+        .into_iter()
+        .map(|child| nav_item(child, pathname, Vec::new()))
+        .collect_view();
+    view! {
+        <SidebarItem label=label href=href active=active>
+            {children}
+        </SidebarItem>
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN_NAV: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn drawn_nav_links(entries: &[SidebarEntry], store: &str) -> Vec<(String, String)> {
+    DRAWN_NAV.with(|drawn| drawn.borrow_mut().clear());
+    Owner::new().with(|| {
+        let pathname = Memo::new(|_| String::new());
+        for row in shell_nav_rows(entries, store) {
+            let exclude: Vec<String> = row
+                .children
+                .iter()
+                .map(|child| child.href.clone())
+                .collect();
+            let _ = nav_item(row, pathname, exclude);
+        }
+    });
+    DRAWN_NAV.with(|drawn| drawn.borrow().clone())
 }
 
 fn nav_label(entry: &SidebarEntry) -> String {
