@@ -339,19 +339,14 @@ pub async fn create(
     load(tx, id).await
 }
 
-fn subtree_height(tx_depth: i32, max_depth: i32) -> i32 {
-    max_depth - tx_depth
+fn subtree_height(node_depth: i32, subtree_max_depth: i32) -> i32 {
+    subtree_max_depth - node_depth
 }
 
-async fn max_depth(tx: &Tx, id: Uuid) -> Res<i32> {
-    let row = one(
-        tx,
-        "SELECT MAX(depth) AS depth FROM companies WHERE store_id = $1 AND (id = $2 OR root_id = (SELECT root_id FROM companies WHERE store_id = $1 AND id = $2))",
-        args![id],
-    )
-    .await?
-    .ok_or_else(missing)?;
-    Ok(sql::get::<Option<i32>>(&row, "depth")?.unwrap_or(1))
+/// Deepest node in this company and its descendants only.
+async fn subtree_max_depth(tx: &Tx, id: Uuid) -> Res<i32> {
+    let nodes = descendants(tx, id).await?;
+    Ok(nodes.into_iter().map(|(_, depth)| depth).max().unwrap_or(1))
 }
 
 async fn is_descendant(tx: &Tx, ancestor: Uuid, node: Uuid) -> Res<bool> {
@@ -385,7 +380,7 @@ pub async fn update(
         }
         lock_root(tx, new_parent).await?;
         let parent = load(tx, new_parent).await?;
-        let height = subtree_height(current.depth, max_depth(tx, id).await?);
+        let height = subtree_height(current.depth, subtree_max_depth(tx, id).await?);
         if parent.depth + 1 + height > 5 {
             return Err(refused("company_too_deep", "a company tree is at most 5 levels"));
         }
@@ -405,11 +400,14 @@ pub async fn update(
         .await?;
         rewrite_move(tx, id, new_parent, parent.root_id, parent.depth + 1, current.depth).await?;
     } else if parent_id == Some(None) {
-        if current.kind != "company" && kind != Some("company") {
-            return Err(refused(
-                "root_must_be_company",
-                "a root company cannot be a division",
-            ));
+        // A detached node becomes a root, and a root is kind company.
+        if let Some(old) = current.parent_id {
+            exec(
+                tx,
+                "UPDATE companies SET children_count = CASE WHEN children_count > 0 THEN children_count - 1 ELSE 0 END, updated_at = now() WHERE store_id = $1 AND id = $2",
+                args![old],
+            )
+            .await?;
         }
         rewrite_detach(tx, id, current.depth).await?;
     }
@@ -530,19 +528,37 @@ async fn rewrite_detach(tx: &Tx, id: Uuid, old_depth: i32) -> Res<()> {
 async fn rewrite_move_root(tx: &Tx, id: Uuid, old_depth: i32) -> Res<()> {
     let delta = 1 - old_depth;
     let nodes = descendants(tx, id).await?;
+    // Root CHECK requires parent null, kind company, depth 1, and root_id = id together.
     exec(
         tx,
-        "UPDATE companies SET parent_id = NULL, kind = 'company', updated_at = now() WHERE store_id = $1 AND id = $2",
+        "UPDATE companies SET parent_id = NULL, kind = 'company', root_id = $2, depth = 1, updated_at = now() WHERE store_id = $1 AND id = $2",
         args![id],
     )
     .await?;
-    for (node, depth) in nodes {
+    for (node, depth) in &nodes {
+        if *node == id {
+            continue;
+        }
         exec(
             tx,
             "UPDATE companies SET root_id = $3, depth = $4, updated_at = now() WHERE store_id = $1 AND id = $2",
-            args![node, id, depth + delta],
+            args![*node, id, depth + delta],
         )
         .await?;
+    }
+    for (node, _) in &nodes {
+        exec(
+            tx,
+            "DELETE FROM company_paths WHERE store_id = $1 AND descendant_id = $2",
+            args![*node],
+        )
+        .await?;
+        write_self_path(tx, *node).await?;
+    }
+    for (node, _) in nodes {
+        if let Some(parent) = parent_of(tx, node).await? {
+            copy_parent_paths(tx, parent, node).await?;
+        }
     }
     Ok(())
 }
@@ -864,13 +880,17 @@ pub async fn accept_invitation(tx: &mut Tx, token: &str, customer: Uuid) -> Res<
     let digest = digest_token(token);
     let row = one(
         tx,
-        "SELECT id, company_id, role_id, email, status FROM invitations WHERE store_id = $1 AND token_digest = $2",
+        "SELECT id, company_id, role_id, email, status, CASE WHEN expires_at <= now() THEN 1 ELSE 0 END AS expired \
+         FROM invitations WHERE store_id = $1 AND token_digest = $2",
         args![digest],
     )
     .await?
     .ok_or_else(|| WorkflowError::new("not_found", "invitation was not found"))?;
     let status: String = sql::get(&row, "status")?;
     if status != "pending" {
+        return Err(refused("invitation_invalid", "invitation is not pending"));
+    }
+    if sql::flag(&row, "expired").unwrap_or(false) {
         return Err(refused("invitation_invalid", "invitation is not pending"));
     }
     let company = sql::id(tx, &row, "company_id")?;
@@ -906,7 +926,7 @@ pub async fn accept_invitation(tx: &mut Tx, token: &str, customer: Uuid) -> Res<
 async fn memberships(tx: &Tx, customer: Uuid) -> Res<Vec<(Uuid, bool, String)>> {
     let rows = sql::all(
         tx,
-        "SELECT a.company_id, r.is_owner, r.permissions FROM role_assignments a \
+        "SELECT a.company_id, r.is_owner, r.permissions::text AS permissions FROM role_assignments a \
          JOIN roles r ON r.store_id = a.store_id AND r.id = a.role_id \
          WHERE a.store_id = $1 AND a.customer_id = $2",
         args![customer],
@@ -1003,6 +1023,15 @@ impl CompanyPort for Companies {
         customer: Uuid,
     ) -> Result<bool, WorkflowError> {
         self.purchasable_by_read(tx, id, customer).await
+    }
+
+    async fn purchasable_by_read(
+        &self,
+        tx: &Tx,
+        id: Uuid,
+        customer: Uuid,
+    ) -> Result<bool, WorkflowError> {
+        Companies::purchasable_by_read(self, tx, id, customer).await
     }
 
     async fn is_member(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError> {

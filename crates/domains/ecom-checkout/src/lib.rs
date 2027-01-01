@@ -224,14 +224,20 @@ pub async fn add_item(
         variant_id,
         wanted,
         cart.customer_id,
-        cart.company_id,
+        price_company(tx, ports, cart.customer_id, cart.company_id).await?,
     )
     .await?;
     ports
         .pricing
         .quantity_allowed(
             tx,
-            &price_request(variant_id, &cart.currency, wanted, cart.customer_id, cart.company_id),
+            &price_request(
+                variant_id,
+                &cart.currency,
+                wanted,
+                cart.customer_id,
+                price_company(tx, ports, cart.customer_id, cart.company_id).await?,
+            ),
             variant_id,
             wanted,
         )
@@ -603,6 +609,79 @@ pub async fn associate(
         reserve_cart(tx, ports, cart_id).await?;
     }
     load_body(tx, ports, cart_id, false).await
+}
+
+/// Company used for catalog prices. A signed-in customer who can no longer buy
+/// for the stored company is priced without that company.
+pub(crate) async fn price_company(
+    tx: &Tx,
+    ports: &Ports,
+    customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
+) -> Result<Option<Uuid>, WorkflowError> {
+    let Some(company_id) = company_id else {
+        return Ok(None);
+    };
+    let Some(customer_id) = customer_id else {
+        return Ok(Some(company_id));
+    };
+    let Some(port) = ports.company.as_ref() else {
+        return Ok(None);
+    };
+    if port
+        .purchasable_by_read(tx, company_id, customer_id)
+        .await?
+    {
+        Ok(Some(company_id))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Drop company catalog prices when the customer can no longer buy for the cart company.
+pub async fn settle_company(
+    db: &Db,
+    ports: &Ports,
+    ctx: &ecom_kernel::TenantContext,
+    cart_id: Uuid,
+) -> Result<(), WorkflowError> {
+    let mut tx = db
+        .begin(ctx)
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    let cart = load_access(&tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    let priced = price_company(&tx, ports, cart.customer_id, cart.company_id).await?;
+    if cart.company_id.is_none() || cart.customer_id.is_none() || priced.is_some() {
+        tx.commit()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        return Ok(());
+    }
+    lock_cart(&mut tx, cart_id).await?;
+    let lines = load_lines(&tx, cart_id).await?;
+    for line in lines {
+        if let Ok((_, price)) = orderable(
+            &tx,
+            ports,
+            cart.channel_id,
+            &cart.currency,
+            line.variant_id,
+            line.quantity.max(1),
+            cart.customer_id,
+            None,
+        )
+        .await
+        {
+            set_line_price(&mut tx, cart_id, line.variant_id, &price).await?;
+        }
+    }
+    recalculate(&mut tx, cart_id).await?;
+    tx.commit()
+        .await
+        .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+    Ok(())
 }
 
 async fn apply_company(
@@ -1357,12 +1436,14 @@ async fn read_body(
     );
     let customer_id = opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?;
     let company_id = opt_uuid(dialect, &row, "company_id").map_err(parse_err)?;
+    let priced_company = price_company(tx, ports, customer_id, company_id).await?;
+    let company_lost = company_id.is_some() && priced_company.is_none() && customer_id.is_some();
     let completed_at: Option<String> = row.try_get("", "completed_at").map_err(db_err)?;
     let channel_id = parse_uuid(dialect, &row, "channel_id").map_err(parse_err)?;
     let catalog = completed_at
         .is_none()
         .then_some((ports, channel_id, currency.as_str()));
-    let requirements = evaluate(
+    let mut requirements = evaluate(
         tx,
         ports,
         catalog,
@@ -1379,9 +1460,12 @@ async fn read_body(
         &shipping_total,
         &tax_total,
         customer_id,
-        company_id,
+        priced_company,
     )
     .await?;
+    if company_lost {
+        requirements.insert(0, req("cart", "company_not_purchasable"));
+    }
     let order_id = opt_uuid(dialect, &row, "order_id").map_err(parse_err)?;
     let fulfillments = delivery::cart_fulfillments(tx, ports, cart_id, order_id).await?;
     let current_step = current_step(&requirements);
@@ -1405,7 +1489,7 @@ async fn read_body(
         customer_id: opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?,
         company_id,
         po_number: row.try_get("", "po_number").ok(),
-        po_number_required: match company_id {
+        po_number_required: match priced_company {
             Some(id) => match &ports.company {
                 Some(port) => port.po_number_required(tx, id).await.unwrap_or(false),
                 None => false,
@@ -2174,6 +2258,9 @@ async fn complete_as(
     .await?;
     tx.commit().await.map_err(internal)?;
     // A session payment pays the total its session was opened with.
+    if open {
+        settle_company(db, ports, ctx, cart_id).await?;
+    }
     if open && payment.is_none() && let Err(err) = refresh_totals(db, ports, ctx, cart_id).await {
         let tx = db.begin(ctx).await.map_err(internal)?;
         let settled = !matches!(replay_complete(&tx, ports, cart_id).await, Ok(Replay::None));

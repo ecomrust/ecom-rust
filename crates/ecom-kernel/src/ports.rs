@@ -736,6 +736,12 @@ pub trait CompanyPort: Send + Sync {
         id: Uuid,
         customer: Uuid,
     ) -> Result<bool, WorkflowError>;
+    async fn purchasable_by_read(
+        &self,
+        tx: &Tx,
+        id: Uuid,
+        customer: Uuid,
+    ) -> Result<bool, WorkflowError>;
     async fn is_member(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError>;
     async fn po_number_required(&self, tx: &Tx, id: Uuid) -> Result<bool, WorkflowError>;
 }

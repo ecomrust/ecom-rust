@@ -220,6 +220,11 @@ impl ApiError {
                 "company_cycle",
                 "A company cannot move under its descendant",
             ),
+            "company_not_purchasable" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "company_not_purchasable",
+                "Company is no longer purchasable",
+            ),
             "root_must_be_company" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "root_must_be_company",

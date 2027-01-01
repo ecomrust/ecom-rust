@@ -17,9 +17,16 @@ type Reply = Result<Json<Value>, ApiError>;
 pub struct CompanyBody {
     pub name: Option<String>,
     pub kind: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<String>)]
-    pub parent_id: Option<Uuid>,
+    pub parent_id: Option<Option<Uuid>>,
     pub po_number_required: Option<bool>,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -85,7 +92,7 @@ pub async fn companies_create(
         &mut tx,
         &name,
         input.kind.as_deref(),
-        input.parent_id,
+        input.parent_id.flatten(),
         input.po_number_required.unwrap_or(false),
     )
     .await
@@ -111,27 +118,18 @@ pub async fn companies_update(
     req: Request,
 ) -> Reply {
     let (mut tx, input): (Tx, CompanyBody) = write_with(&state, req).await?;
-    let parent = if req_has_parent(&input) {
-        Some(input.parent_id)
-    } else {
-        None
-    };
     let company = ecom_customers::companies::update(
         &mut tx,
         id,
         input.name.as_deref(),
         input.kind.as_deref(),
-        parent,
+        input.parent_id,
         input.po_number_required,
     )
     .await
     .map_err(ApiError::from_workflow)?;
     commit(tx).await?;
     Ok(Json(json!(company)))
-}
-
-fn req_has_parent(input: &CompanyBody) -> bool {
-    input.parent_id.is_some()
 }
 
 #[utoipa::path(delete, path = "/api/v1/admin/companies/{id}", responses((status = 204, description = "Company deleted")), tag = "admin")]

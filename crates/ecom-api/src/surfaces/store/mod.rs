@@ -585,6 +585,14 @@ pub async fn cart_show(
     ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    ecom_checkout::settle_company(&state.db, &state.kernel.ports, &ctx, cart_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    ecom_checkout::authorize(&tx, cart_id, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
     let cart = ecom_checkout::get(&tx, &state.kernel.ports, cart_id, false)
         .await
         .map_err(ApiError::from_workflow)?;
