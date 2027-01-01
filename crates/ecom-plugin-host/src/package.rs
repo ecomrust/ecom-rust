@@ -35,8 +35,15 @@ pub const FIXTURE_EXTENSION_WASM: &[u8] =
 /// Hook-only guest that exports lifecycle and hook.
 pub const FIXTURE_HOOK_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/extension-hook/component.wasm"));
-pub const DESK_WASM: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/acme.desk/component.wasm"));
+pub const FIXTURE_TRAP_HOOK_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trap-hook/component.wasm"));
+pub const FIXTURE_TRAP_JOB_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trap-job/component.wasm"));
+pub const FIXTURE_TRAP_DELIVERY_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trap-delivery/component.wasm"));
+pub const FIXTURE_TRAP_PAYMENT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trap-payment/component.wasm"));
+pub const DESK_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/acme.desk/component.wasm"));
 pub const DESK_MANIFEST: &str = include_str!("../../../plugins/acme.desk/plugin.toml");
 
 const MAX_COMPRESSED: u64 = 64 * 1024 * 1024;
@@ -148,7 +155,9 @@ fn read_migration_dir(dir: &Path) -> Result<Vec<(String, String)>, HostError> {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    for entry in fs::read_dir(&migrations).map_err(|e| HostError::new("invalid_package", e.to_string()))? {
+    for entry in
+        fs::read_dir(&migrations).map_err(|e| HostError::new("invalid_package", e.to_string()))?
+    {
         let entry = entry.map_err(|e| HostError::new("invalid_package", e.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".toml") {
@@ -179,7 +188,9 @@ fn check_migration_numbers(files: &[(String, String)]) -> Result<(), HostError> 
     Ok(())
 }
 
-fn migrations_from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(String, String)>, HostError> {
+fn migrations_from_files(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<(String, String)>, HostError> {
     let mut out = Vec::new();
     for (path, bytes) in files {
         let Some(name) = path.strip_prefix("migrations/") else {

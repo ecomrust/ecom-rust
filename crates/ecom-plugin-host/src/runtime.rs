@@ -9,13 +9,17 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, InstancePre, Linker, Val};
-use wasmtime::{Cache, CacheConfig, Config, Engine, PoolingAllocationConfig, Store};
+use wasmtime::{
+    Cache, CacheConfig, Config, Engine, PoolingAllocationConfig, Store, StoreLimits,
+    StoreLimitsBuilder,
+};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
 
 pub struct CallState {
     wasi: WasiCtx,
     table: ResourceTable,
     pub(crate) call: Option<Call>,
+    limits: StoreLimits,
 }
 
 impl WasiView for CallState {
@@ -467,7 +471,10 @@ fn context_val(ctx: &bindings::ecom::plugin::types::CallContext) -> Val {
     let text = |value: &str| Val::String(value.to_string());
     Val::Record(vec![
         ("store-id".into(), text(&ctx.store_id)),
-        ("surface".into(), Val::Enum(surface_name(ctx.surface).into())),
+        (
+            "surface".into(),
+            Val::Enum(surface_name(ctx.surface).into()),
+        ),
         (
             "actor".into(),
             Val::Record(vec![
@@ -567,8 +574,13 @@ fn fresh_store(engine: &Engine, limit: Duration) -> Result<Store<CallState>, Hos
             wasi: wasi.build(),
             table: ResourceTable::new(),
             call: None,
+            limits: StoreLimitsBuilder::new()
+                .memory_size(64 * 1024 * 1024)
+                .trap_on_grow_failure(true)
+                .build(),
         },
     );
+    store.limiter(|state| &mut state.limits);
     store
         .set_fuel(50_000_000)
         .map_err(|e| HostError::new("self_test_failed", e.to_string()))?;

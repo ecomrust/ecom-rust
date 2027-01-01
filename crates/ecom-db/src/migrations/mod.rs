@@ -40,6 +40,7 @@ mod m20261229_000095_csv_imports_exports;
 mod m20261229_000100_returns;
 mod m20261231_000101_plugin_publisher_keys;
 mod m20261231_000102_plugin_data;
+mod m20261231_000103_plugin_failure_policy;
 
 use sea_orm_migration::prelude::*;
 use sha2::{Digest, Sha256};
@@ -92,6 +93,7 @@ const MIGRATION_SOURCES: &[&str] = &[
     include_str!("m20261229_000100_returns.rs"),
     include_str!("m20261231_000101_plugin_publisher_keys.rs"),
     include_str!("m20261231_000102_plugin_data.rs"),
+    include_str!("m20261231_000103_plugin_failure_policy.rs"),
 ];
 
 /// Identifies the migration set a template database was built from.
@@ -162,6 +164,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000100_returns::Migration),
             Box::new(m20261231_000101_plugin_publisher_keys::Migration),
             Box::new(m20261231_000102_plugin_data::Migration),
+            Box::new(m20261231_000103_plugin_failure_policy::Migration),
         ]
     }
 }

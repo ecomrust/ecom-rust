@@ -1,0 +1,9 @@
+id = "acme.paytrap"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Trap payment"
+component = "component.wasm"
+
+[[providers]]
+contract = "payment"
+key = "offline"

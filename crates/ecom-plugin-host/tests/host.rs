@@ -1,6 +1,8 @@
 use ecom_plugin_host::{
     BUNDLED_PLUGINS, BUNDLED_TAX_WASM, DESK_MANIFEST, DESK_WASM, FIXTURE_EXTENSION_WASM,
-    FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, Host, Package, parse_manifest, read_package_dir,
+    FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, FIXTURE_TRAP_DELIVERY_WASM, FIXTURE_TRAP_HOOK_WASM,
+    FIXTURE_TRAP_JOB_WASM, FIXTURE_TRAP_PAYMENT_WASM, Host, Package, default_policy, parse_manifest,
+    read_package_dir,
 };
 use ecom_test_support::TestDb;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -4204,4 +4206,441 @@ async fn plugin_job_receives_outbox_id() {
     let mut jobs = ecom_jobs::Jobs::new(ecom_kernel::Db::new(db.db().clone()));
     jobs.hold_plugins(plugins);
     jobs.run_once().await.expect("run job");
+}
+
+fn trap_hook_manifest(id: &str, point: &str) -> String {
+    format!(
+        "id = \"{id}\"\nversion = \"0.1.0\"\nhost_api = \"^1.0\"\nname = \"Trap hook\"\n\
+         component = \"component.wasm\"\n\
+         [[extensions]]\npoint = \"{point}\"\npriority = 100\n"
+    )
+}
+
+async fn store_plugin_status(db: &TestDb, store: uuid::Uuid, plugin: &str) -> String {
+    let kernel = ecom_kernel::Db::new(db.db().clone());
+    let tenant = TenantContext::new(store, "test");
+    let tx = kernel.begin_read(&tenant).await.expect("tenant");
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT sp.status AS status FROM store_plugins sp \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE sp.store_id = $1::uuid AND i.key = $2"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT sp.status AS status FROM store_plugins sp \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE sp.store_id = ? AND i.key = ?"
+        }
+    };
+    let values = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => vec![store.to_string().into(), plugin.into()],
+        ecom_db::Dialect::Sqlite => vec![store.as_bytes().to_vec().into(), plugin.into()],
+    };
+    let status = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            db.db().conn().get_database_backend(),
+            sql,
+            values,
+        ))
+        .await
+        .expect("status")
+        .expect("row")
+        .try_get("", "status")
+        .expect("status");
+    tx.rollback().await.expect("rollback");
+    status
+}
+
+#[tokio::test]
+async fn default_policy_by_point() {
+    assert_eq!(default_policy("hook:carts.add_item.validate"), "fail");
+    assert_eq!(default_policy("route"), "fail");
+    assert_eq!(default_policy("checkout_requirement"), "fail");
+    assert_eq!(default_policy("hook:carts.add_item.observe"), "skip");
+    assert_eq!(default_policy("calculator:promotion"), "skip");
+    assert_eq!(default_policy("provider:search"), "fallback");
+    assert_eq!(default_policy("provider:delivery_rate"), "fallback");
+    assert_eq!(default_policy("job"), "retry");
+}
+
+#[tokio::test]
+async fn operator_override_wins() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = trap_hook_manifest("acme.trap", "hook:carts.add_item.validate");
+    host.install_package_approved(extension_package(
+        "acme.trap",
+        FIXTURE_TRAP_HOOK_WASM,
+        &manifest,
+    ))
+    .await
+    .expect("install");
+    host.set_policy("acme.trap", "hook:carts.add_item.validate", "skip", None)
+        .await
+        .expect("override");
+    assert_eq!(
+        host.effective_policy("acme.trap", "hook:carts.add_item.validate")
+            .await
+            .expect("policy"),
+        "skip"
+    );
+    let tenant = enable_points(&host, &db, "acme.trap").await;
+    let out = host
+        .plugins()
+        .dispatch_hook(
+            &tenant,
+            "hook:carts.add_item.validate",
+            serde_json::json!("trap"),
+        )
+        .await
+        .expect("skip continues");
+    assert_eq!(out["order"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn money_moving_calls_stay_fail() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = include_str!("fixtures/trap-payment/plugin.toml");
+    host.install_package_approved(extension_package(
+        "acme.paytrap",
+        FIXTURE_TRAP_PAYMENT_WASM,
+        manifest,
+    ))
+    .await
+    .expect("install");
+    host.set_policy("acme.paytrap", "provider:payment", "skip", None)
+        .await
+        .expect("override ignored");
+    let tenant = enable_points(&host, &db, "acme.paytrap").await;
+    let err = host
+        .plugins()
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "payment".into(),
+                provider: "acme.paytrap:offline".into(),
+                owner_id: Some("pm_1".into()),
+                config: serde_json::json!({}),
+                operation: "charge".into(),
+                idempotency_key: "pay-1".into(),
+                payload: serde_json::json!({
+                    "payment_id": "pay-1",
+                    "payment_number": "pay-1",
+                    "amount": {"amount": "10.00", "currency": "USD"},
+                    "purchase": purchase(),
+                    "initiator": "customer",
+                    "provider_data": "{}",
+                }),
+            },
+        )
+        .await
+        .expect_err("money-moving trap stays fail");
+    assert_eq!(err.code, "ambiguous");
+}
+
+#[tokio::test]
+async fn fail_hook_trap_fails_operation() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = trap_hook_manifest("acme.trap", "hook:carts.add_item.validate");
+    host.install_package_approved(extension_package(
+        "acme.trap",
+        FIXTURE_TRAP_HOOK_WASM,
+        &manifest,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.trap").await;
+    let err = host
+        .plugins()
+        .dispatch_hook(
+            &tenant,
+            "hook:carts.add_item.validate",
+            serde_json::json!("trap"),
+        )
+        .await
+        .expect_err("fail hook");
+    assert_eq!(err.code, "plugin_unavailable");
+}
+
+#[tokio::test]
+async fn skip_hook_trap_continues() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = trap_hook_manifest("acme.skip", "hook:carts.add_item.observe");
+    host.install_package_approved(extension_package(
+        "acme.skip",
+        FIXTURE_TRAP_HOOK_WASM,
+        &manifest,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.skip").await;
+    let out = host
+        .plugins()
+        .dispatch_hook(
+            &tenant,
+            "hook:carts.add_item.observe",
+            serde_json::json!("trap"),
+        )
+        .await
+        .expect("skip continues");
+    assert_eq!(out["order"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn fallback_provider_trap_uses_alternative() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let working = include_str!(concat!(env!("OUT_DIR"), "/delivery-rate/plugin.toml"));
+    host.install_package(Package {
+        manifest: parse_manifest(working).unwrap(),
+        manifest_toml: working.into(),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/delivery-rate/component.wasm"))
+            .to_vec(),
+        source_kind: "file",
+        source_ref: "delivery".into(),
+        bundled: false,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
+        migrations: Vec::new(),
+    })
+    .await
+    .expect("working delivery");
+    let manifest = include_str!("fixtures/trap-delivery/plugin.toml");
+    host.install_package_approved(extension_package(
+        "acme.rates",
+        FIXTURE_TRAP_DELIVERY_WASM,
+        manifest,
+    ))
+    .await
+    .expect("install");
+    host.set_policy(
+        "acme.rates",
+        "provider:delivery_rate",
+        "fallback",
+        Some("ecom.fixture.delivery:internal"),
+    )
+    .await
+    .expect("fallback");
+    let tenant = enable_points(&host, &db, "acme.rates").await;
+    host.enable_for_store(&tenant, "ecom.fixture.delivery")
+        .await
+        .expect("enable fallback");
+    let request = serde_json::json!({
+        "parcel": {
+            "key": "p1",
+            "stock_location_id": "loc",
+            "origin": {"line1": "1 Main", "city": "Town", "country": "US"},
+            "items": [],
+            "currency": "USD",
+        },
+        "calculator_amount": {"amount": "5.00", "currency": "USD"},
+    });
+    let out = host
+        .plugins()
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "delivery-rate".into(),
+                provider: "acme.rates:trap".into(),
+                owner_id: Some("dm_1".into()),
+                operation: "estimates".into(),
+                payload: serde_json::json!([request]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fallback estimates");
+    assert!(out.is_array(), "{out}");
+}
+
+#[tokio::test]
+async fn retry_job_trap_requeues() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = include_str!("fixtures/trap-job/plugin.toml");
+    host.install_package_approved(extension_package(
+        "acme.trapjob",
+        FIXTURE_TRAP_JOB_WASM,
+        manifest,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.trapjob").await;
+    let kernel = ecom_kernel::Db::new(db.db().clone());
+    let mut tx = kernel.begin(&tenant).await.expect("enqueue tx");
+    tx.enqueue(
+        "plugins.run_job",
+        &serde_json::json!({"plugin":"acme.trapjob","job":"once","payload":{}}).to_string(),
+    )
+    .await
+    .expect("enqueue");
+    tx.commit().await.expect("commit");
+    let plugins = std::sync::Arc::new(host.plugins());
+    let mut jobs = ecom_jobs::Jobs::new(ecom_kernel::Db::new(db.db().clone()));
+    jobs.hold_plugins(plugins);
+    let err = jobs.run_once().await.expect_err("trap requeues");
+    assert!(!err.to_string().is_empty());
+    let tx = kernel.begin_read(&tenant).await.expect("read");
+    let sql = match db.db().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT status, attempts FROM outbox_events WHERE name = 'plugins.run_job'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT status, attempts FROM outbox_events WHERE name = 'plugins.run_job'"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_string(
+            db.db().conn().get_database_backend(),
+            sql,
+        ))
+        .await
+        .expect("outbox")
+        .expect("row");
+    let status: String = row.try_get("", "status").expect("status");
+    tx.rollback().await.expect("rollback");
+    assert_ne!(status, "failed");
+    assert_ne!(status, "done");
+}
+
+#[tokio::test]
+async fn breaker_suspends_one_store() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = trap_hook_manifest("acme.break", "hook:carts.add_item.validate");
+    host.install_package_approved(extension_package(
+        "acme.break",
+        FIXTURE_TRAP_HOOK_WASM,
+        &manifest,
+    ))
+    .await
+    .expect("install");
+    let stores = ecom_test_support::seed_two_stores(db.db())
+        .await
+        .expect("stores");
+    let a = TenantContext::new(stores.store_a, "test");
+    let b = TenantContext::new(stores.store_b, "test");
+    host.enable_for_store(&a, "acme.break").await.expect("a");
+    host.enable_for_store(&b, "acme.break").await.expect("b");
+    for _ in 0..5 {
+        let _ = host
+            .plugins()
+            .dispatch_hook(
+                &a,
+                "hook:carts.add_item.validate",
+                serde_json::json!("trap"),
+            )
+            .await;
+    }
+    assert_eq!(
+        store_plugin_status(&db, stores.store_a, "acme.break").await,
+        "suspended"
+    );
+    assert_eq!(
+        store_plugin_status(&db, stores.store_b, "acme.break").await,
+        "enabled"
+    );
+    let still = host
+        .plugins()
+        .dispatch_hook(&b, "hook:carts.add_item.validate", serde_json::json!("ok"))
+        .await
+        .expect("store b still runs");
+    assert_eq!(still["order"], serde_json::json!(["acme.break"]));
+}
+
+#[tokio::test]
+async fn breaker_leaves_process_up() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = trap_hook_manifest("acme.up", "hook:carts.add_item.validate");
+    host.install_package_approved(extension_package(
+        "acme.up",
+        FIXTURE_TRAP_HOOK_WASM,
+        &manifest,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.up").await;
+    for _ in 0..5 {
+        let _ = host
+            .plugins()
+            .dispatch_hook(
+                &tenant,
+                "hook:carts.add_item.validate",
+                serde_json::json!("trap"),
+            )
+            .await;
+    }
+    host.plugins()
+        .dispatch_hook(
+            &tenant,
+            "hook:carts.add_item.validate",
+            serde_json::json!("ok"),
+        )
+        .await
+        .expect_err("suspended fail hook");
+}
+
+#[tokio::test]
+async fn bundled_default_not_suspended() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.ensure_bundled("ecom.tax").await.expect("tax");
+    let stores = ecom_test_support::seed_two_stores(db.db())
+        .await
+        .expect("stores");
+    let tenant = TenantContext::new(stores.store_a, "test");
+    host.enable_for_store(&tenant, "ecom.tax")
+        .await
+        .expect("enable tax");
+    for _ in 0..5 {
+        let _ = host
+            .plugins()
+            .invoke_provider(
+                &tenant,
+                ProviderCall {
+                    contract: "tax".into(),
+                    provider: "internal".into(),
+                    operation: "missing-op".into(),
+                    payload: serde_json::json!({}),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    assert_eq!(
+        store_plugin_status(&db, stores.store_a, "ecom.tax").await,
+        "enabled"
+    );
+}
+
+#[tokio::test]
+async fn memory_limit_traps_growth() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    let manifest = trap_hook_manifest("acme.mem", "hook:carts.add_item.observe");
+    host.install_package_approved(extension_package(
+        "acme.mem",
+        FIXTURE_TRAP_HOOK_WASM,
+        &manifest,
+    ))
+    .await
+    .expect("install");
+    let tenant = enable_points(&host, &db, "acme.mem").await;
+    let out = host
+        .plugins()
+        .dispatch_hook(
+            &tenant,
+            "hook:carts.add_item.observe",
+            serde_json::json!("grow"),
+        )
+        .await
+        .expect("memory trap follows skip");
+    assert_eq!(out["order"], serde_json::json!([]));
 }

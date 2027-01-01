@@ -44,6 +44,26 @@ fn main() {
         "ecom_fixture_hook.wasm",
         &[],
     );
+    build_fixture_guest(
+        &fixtures.join("trap-hook"),
+        "ecom_fixture_trap_hook.wasm",
+        &[],
+    );
+    build_fixture_guest(
+        &fixtures.join("trap-job"),
+        "ecom_fixture_trap_job.wasm",
+        &[],
+    );
+    build_fixture_guest(
+        &fixtures.join("trap-delivery"),
+        "ecom_fixture_trap_delivery.wasm",
+        &[],
+    );
+    build_fixture_guest(
+        &fixtures.join("trap-payment"),
+        "ecom_fixture_trap_payment.wasm",
+        &["--cfg", "ecom_plugin_payment"],
+    );
     build_guest(&repo, "acme.desk", "acme_desk.wasm");
 }
 

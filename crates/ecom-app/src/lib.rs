@@ -186,6 +186,19 @@ pub async fn plugin_purge(plugin: &str) -> Result<(), Box<dyn std::error::Error 
     Ok(())
 }
 
+pub async fn plugin_policy(
+    plugin: &str,
+    point: &str,
+    policy: &str,
+    fallback: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    plugin_host()
+        .await?
+        .set_policy(plugin, point, policy, fallback)
+        .await?;
+    Ok(())
+}
+
 fn require_unsigned_allowed(
     config: &Config,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

@@ -1,0 +1,9 @@
+id = "acme.rates"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Trap delivery"
+component = "component.wasm"
+
+[[providers]]
+contract = "delivery_rate"
+key = "trap"
