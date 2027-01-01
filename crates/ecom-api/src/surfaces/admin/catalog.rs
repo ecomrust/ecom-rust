@@ -11,8 +11,9 @@ use ecom_catalog::{
     UpdateMedia, destroy_media, list_media, media_for_file, update_media,
     UpdateOptionType, archive_product, destroy_product, draft_product, update_option_type,
     activate_product, attach_media, create_category, create_option_type, create_product,
-    create_variant, destroy_variant, get_product, list_categories, list_option_types,
-    list_products, update_product, update_variant, CreateProduct, CreateVariant, UpdateProduct,
+    create_variant, destroy_variant, get_product_for, list_categories, list_option_types,
+    list_products_for, update_product, update_variant, CreateProduct, CreateVariant, PriceBuyer,
+    UpdateProduct,
     UpdateVariant,
 };
 use ecom_kernel::ports::dto::FileMeta;
@@ -253,6 +254,21 @@ async fn commit(tx: ecom_kernel::Tx) -> Result<(), ApiError> {
     tx.commit().await.map_err(|_| ApiError::internal())
 }
 
+fn price_buyer(pairs: &[(String, String)]) -> Result<PriceBuyer, ApiError> {
+    let parse = |key: &str| -> Result<Option<Uuid>, ApiError> {
+        match query_value(pairs, key) {
+            Some(raw) if !raw.is_empty() => Uuid::parse_str(raw)
+                .map(Some)
+                .map_err(|_| ApiError::validation()),
+            _ => Ok(None),
+        }
+    };
+    Ok(PriceBuyer {
+        customer_id: parse("customer_id")?,
+        company_id: parse("company_id")?,
+    })
+}
+
 fn option_pairs(picks: Vec<OptionPick>) -> Vec<(Uuid, Uuid)> {
     picks
         .into_iter()
@@ -273,7 +289,8 @@ pub async fn products_index(
         .map_err(|_| ApiError::internal())?;
     let pairs = query_pairs(&req);
     let search = query_value(&pairs, "filter[search][contains]");
-    let rows = list_products(&tx, &state.kernel.ports, search)
+    let buyer = price_buyer(&pairs)?;
+    let rows = list_products_for(&tx, &state.kernel.ports, search, buyer)
         .await
         .map_err(ApiError::from_workflow)?;
     let mut data = Vec::new();
@@ -326,7 +343,8 @@ pub async fn products_show(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let product = get_product(&tx, &state.kernel.ports, id)
+    let buyer = price_buyer(&query_pairs(&req))?;
+    let product = get_product_for(&tx, &state.kernel.ports, id, buyer)
         .await
         .map_err(ApiError::from_workflow)?;
     let body = product_body_with_fields(&tx, product).await?;

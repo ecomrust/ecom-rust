@@ -127,10 +127,7 @@ async fn checkout_prices_through_host() {
         .pricing
         .prices(
             &tenant,
-            &PriceRequest {
-                variant_ids: vec![first, second],
-                currency: "USD".into(),
-            },
+            &PriceRequest::of(vec![first, second], "USD"),
         )
         .await
         .expect("batched prices");
@@ -323,10 +320,7 @@ async fn disabled_store_pricing_does_not_return_plugin_prices() {
         .pricing
         .prices(
             &tenant,
-            &PriceRequest {
-                variant_ids: vec![variant],
-                currency: "USD".into(),
-            },
+            &PriceRequest::of(vec![variant], "USD"),
         )
         .await
         .expect("enabled prices");
@@ -341,10 +335,7 @@ async fn disabled_store_pricing_does_not_return_plugin_prices() {
         .pricing
         .prices(
             &tenant,
-            &PriceRequest {
-                variant_ids: vec![variant],
-                currency: "USD".into(),
-            },
+            &PriceRequest::of(vec![variant], "USD"),
         )
         .await;
     assert!(

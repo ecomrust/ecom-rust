@@ -171,6 +171,30 @@ pub mod dto {
     pub struct PriceRequest {
         pub variant_ids: Vec<Uuid>,
         pub currency: String,
+        pub customer_id: Option<Uuid>,
+        pub company_id: Option<Uuid>,
+        /// Parallel to `variant_ids`. An empty list prices every item at quantity 1.
+        pub quantities: Vec<i32>,
+    }
+
+    impl PriceRequest {
+        pub fn of(variant_ids: Vec<Uuid>, currency: impl Into<String>) -> Self {
+            Self {
+                variant_ids,
+                currency: currency.into(),
+                customer_id: None,
+                company_id: None,
+                quantities: Vec::new(),
+            }
+        }
+
+        pub fn quantity_at(&self, index: usize) -> i32 {
+            self.quantities
+                .get(index)
+                .copied()
+                .unwrap_or(1)
+                .max(1)
+        }
     }
 
     /// Decimal amount as a string, matching the money wire format.
@@ -890,6 +914,36 @@ pub trait PricingPort: Send + Sync {
         tx: &Tx,
         variants: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<BasePrice>>, WorkflowError>;
+    /// Resolve prices on the caller's transaction, including a catalog list when one applies.
+    async fn resolved_prices(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+    ) -> Result<Vec<PriceQuote>, WorkflowError> {
+        let _ = (tx, req);
+        Err(missing("PricingPort"))
+    }
+    /// Refuse a quantity the buyer's catalog does not allow. No catalog is a no-op.
+    async fn quantity_allowed(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+        variant_id: Uuid,
+        quantity: i32,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, req, variant_id, quantity);
+        Ok(())
+    }
+    /// True when a narrowing catalog assortment excludes the product.
+    async fn catalog_blocks_product(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+        product_id: Uuid,
+    ) -> Result<bool, WorkflowError> {
+        let _ = (tx, req, product_id);
+        Ok(false)
+    }
     async fn replace_base_prices(
         &self,
         tx: &mut Tx,

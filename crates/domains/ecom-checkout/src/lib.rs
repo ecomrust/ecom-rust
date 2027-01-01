@@ -208,9 +208,28 @@ pub async fn add_item(
     let cart = load_access(tx, cart_id)
         .await?
         .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
-    let (variant, price) = orderable(tx, ports, channel_id, &cart.currency, variant_id).await?;
     let existing = line_qty(tx, cart_id, variant_id).await?;
     let wanted = existing + quantity;
+    let (variant, price) = orderable(
+        tx,
+        ports,
+        channel_id,
+        &cart.currency,
+        variant_id,
+        wanted,
+        cart.customer_id,
+        cart.company_id,
+    )
+    .await?;
+    ports
+        .pricing
+        .quantity_allowed(
+            tx,
+            &price_request(variant_id, &cart.currency, wanted, cart.customer_id, cart.company_id),
+            variant_id,
+            wanted,
+        )
+        .await?;
     // Availability opens its own read transaction. SQLite serializes writers, so
     // the stock check stays on this cart transaction.
     if stock_short(tx, cart_id, variant_id, wanted, true).await? {
@@ -238,6 +257,7 @@ pub async fn add_item(
         )
         .await?;
     }
+    set_line_price(tx, cart_id, variant_id, &price).await?;
     recalculate(tx, cart_id).await?;
     if in_checkout(&cart) {
         reserve_cart(tx, ports, cart_id).await?;
@@ -247,12 +267,31 @@ pub async fn add_item(
 
 /// The live variants among `ids` that shoppers on `channel_id` may buy in `currency`, with prices.
 /// Reads only through the caller's transaction and takes no catalog locks.
+pub(crate) fn price_request(
+    variant_id: Uuid,
+    currency: &str,
+    quantity: i32,
+    customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
+) -> ecom_kernel::ports::dto::PriceRequest {
+    ecom_kernel::ports::dto::PriceRequest {
+        variant_ids: vec![variant_id],
+        currency: currency.to_string(),
+        customer_id,
+        company_id,
+        quantities: vec![quantity],
+    }
+}
+
 async fn orderable_variants(
     tx: &Tx,
     ports: &Ports,
     channel_id: Uuid,
     currency: &str,
     ids: &[Uuid],
+    quantities: &[i32],
+    customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
 ) -> Result<HashMap<Uuid, (VariantInfo, String)>, WorkflowError> {
     let mut out = HashMap::new();
     if ids.is_empty() {
@@ -282,6 +321,17 @@ async fn orderable_variants(
             &ecom_kernel::ports::dto::PriceRequest {
                 variant_ids: live.clone(),
                 currency: currency.to_string(),
+                customer_id,
+                company_id,
+                quantities: live
+                    .iter()
+                    .map(|id| {
+                        ids.iter()
+                            .position(|wanted| wanted == id)
+                            .and_then(|index| quantities.get(index).copied())
+                            .unwrap_or(1)
+                    })
+                    .collect(),
             },
         ),
     )
@@ -307,11 +357,23 @@ async fn orderable(
     channel_id: Uuid,
     currency: &str,
     variant_id: Uuid,
+    quantity: i32,
+    customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
 ) -> Result<(VariantInfo, String), WorkflowError> {
-    orderable_variants(tx, ports, channel_id, currency, &[variant_id])
-        .await?
-        .remove(&variant_id)
-        .ok_or_else(|| WorkflowError::new("not_orderable", "variant is not orderable"))
+    orderable_variants(
+        tx,
+        ports,
+        channel_id,
+        currency,
+        &[variant_id],
+        &[quantity],
+        customer_id,
+        company_id,
+    )
+    .await?
+    .remove(&variant_id)
+    .ok_or_else(|| WorkflowError::new("not_orderable", "variant is not orderable"))
 }
 
 pub async fn update(
@@ -518,6 +580,7 @@ pub async fn associate(
 struct AccessRow {
     token_hash: Vec<u8>,
     customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
     email: Option<String>,
     ship_address_id: Option<Uuid>,
     currency: String,
@@ -560,11 +623,11 @@ async fn market_locale(tx: &Tx, market_id: Uuid) -> Result<(String, String), Wor
 async fn load_access(tx: &Tx, cart_id: Uuid) -> Result<Option<AccessRow>, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT token_hash, customer_id, email, ship_address_id, currency, channel_id FROM carts \
+            "SELECT token_hash, customer_id, company_id, email, ship_address_id, currency, channel_id FROM carts \
              WHERE store_id = $1::uuid AND id = $2::uuid"
         }
         Dialect::Sqlite => {
-            "SELECT token_hash, customer_id, email, ship_address_id, currency, channel_id FROM carts \
+            "SELECT token_hash, customer_id, company_id, email, ship_address_id, currency, channel_id FROM carts \
              WHERE store_id = ? AND id = ?"
         }
     };
@@ -586,6 +649,7 @@ async fn load_access(tx: &Tx, cart_id: Uuid) -> Result<Option<AccessRow>, Workfl
     Ok(Some(AccessRow {
         token_hash: bytes(&row, "token_hash").map_err(parse_err)?,
         customer_id: opt_uuid(tx.dialect(), &row, "customer_id").map_err(parse_err)?,
+        company_id: opt_uuid(tx.dialect(), &row, "company_id").map_err(parse_err)?,
         email: row.try_get("", "email").ok(),
         ship_address_id: opt_uuid(tx.dialect(), &row, "ship_address_id").map_err(parse_err)?,
         currency: row.try_get("", "currency").map_err(db_err)?,
@@ -895,6 +959,39 @@ async fn line_qty(tx: &Tx, cart_id: Uuid, variant_id: Uuid) -> Result<i32, Workf
     Ok(quantity as i32)
 }
 
+pub(crate) async fn set_line_price(
+    tx: &mut Tx,
+    cart_id: Uuid,
+    variant_id: Uuid,
+    price: &str,
+) -> Result<(), WorkflowError> {
+    let amount = Decimal::from_str(price).unwrap_or(Decimal::ZERO);
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "UPDATE line_items SET price = $1::numeric, updated_at = now() \
+             WHERE store_id = $2::uuid AND cart_id = $3::uuid AND variant_id = $4::uuid"
+        }
+        Dialect::Sqlite => {
+            "UPDATE line_items SET price = ?, updated_at = datetime('now') \
+             WHERE store_id = ? AND cart_id = ? AND variant_id = ?"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                money_bind(tx.dialect(), amount)?,
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), cart_id),
+                uuid_val(tx.dialect(), variant_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
 async fn set_line_qty(
     tx: &mut Tx,
     cart_id: Uuid,
@@ -1153,7 +1250,7 @@ async fn read_body(
     let sql = format!(
         "SELECT c.channel_id, c.email, c.currency, c.item_total, c.delivery_total, c.discount_total, c.manual_discount_total, \
          c.included_tax_total, c.additional_tax_total, c.total, c.total_quantity, \
-         c.delivery_method_id, c.preferred_stock_location_id, c.ship_address_id, c.customer_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
+         c.delivery_method_id, c.preferred_stock_location_id, c.ship_address_id, c.customer_id, c.company_id, c.totals_stale, c.lock_version, {completed_at} AS completed_at, \
          (SELECT o.id FROM orders o WHERE o.store_id = c.store_id AND o.cart_id = c.id AND c.completed_at IS NOT NULL) AS order_id \
          FROM carts c WHERE c.store_id = $1 AND c.id = $2"
     );
@@ -1180,6 +1277,7 @@ async fn read_body(
         &money_text(dialect, &row, "additional_tax_total")?,
     );
     let customer_id = opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?;
+    let company_id = opt_uuid(dialect, &row, "company_id").map_err(parse_err)?;
     let completed_at: Option<String> = row.try_get("", "completed_at").map_err(db_err)?;
     let channel_id = parse_uuid(dialect, &row, "channel_id").map_err(parse_err)?;
     let catalog = completed_at
@@ -1202,6 +1300,7 @@ async fn read_body(
         &shipping_total,
         &tax_total,
         customer_id,
+        company_id,
     )
     .await?;
     let order_id = opt_uuid(dialect, &row, "order_id").map_err(parse_err)?;
@@ -1329,6 +1428,7 @@ async fn evaluate(
     shipping_total: &str,
     tax_total: &str,
     customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
 ) -> Result<Vec<RequirementView>, WorkflowError> {
     let mut out = Vec::new();
     if items.is_empty() {
@@ -1336,9 +1436,48 @@ async fn evaluate(
     }
     if let Some((ports, channel_id, currency)) = catalog {
         let ids: Vec<Uuid> = items.iter().map(|item| item.variant_id).collect();
-        let orderable = orderable_variants(tx, ports, channel_id, currency, &ids).await?;
+        let quantities: Vec<i32> = items.iter().map(|item| item.quantity).collect();
+        let orderable = orderable_variants(
+            tx,
+            ports,
+            channel_id,
+            currency,
+            &ids,
+            &quantities,
+            customer_id,
+            company_id,
+        )
+        .await?;
         if ids.iter().any(|id| !orderable.contains_key(id)) {
             out.push(req("cart", "not_orderable"));
+        }
+        let mut summed: HashMap<Uuid, i32> = HashMap::new();
+        for item in items {
+            *summed.entry(item.variant_id).or_default() += item.quantity;
+        }
+        for (variant_id, quantity) in summed {
+            match ports
+                .pricing
+                .quantity_allowed(
+                    tx,
+                    &price_request(variant_id, currency, quantity, customer_id, company_id),
+                    variant_id,
+                    quantity,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(err) if err.code == "not_orderable" => {
+                    if !out.iter().any(|row| row.code == "not_orderable") {
+                        out.push(req("cart", "not_orderable"));
+                    }
+                }
+                Err(err) if err.code == "quantity_below_catalog_rule" => {
+                    out.push(req("cart", "quantity_below_catalog_rule"));
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
     if email.is_none_or(|value| value.trim().is_empty()) {

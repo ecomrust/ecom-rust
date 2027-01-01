@@ -386,10 +386,19 @@ impl core_services::Host for CallState {
         if !call.has_core_service("pricing") {
             return Err(denied("resolve-prices"));
         }
-        let currency = serde_json::from_str::<serde_json::Value>(&context)
-            .ok()
+        let parsed_context = serde_json::from_str::<serde_json::Value>(&context).ok();
+        let currency = parsed_context
+            .as_ref()
             .and_then(|value| value.get("currency")?.as_str().map(str::to_string))
             .unwrap_or_else(|| call.context.currency.clone());
+        let customer_id = parsed_context
+            .as_ref()
+            .and_then(|value| value.get("customer_id")?.as_str())
+            .and_then(|raw| raw.parse().ok());
+        let company_id = parsed_context
+            .as_ref()
+            .and_then(|value| value.get("company_id")?.as_str())
+            .and_then(|raw| raw.parse().ok());
         let parsed = items
             .iter()
             .map(|item| {
@@ -404,7 +413,16 @@ impl core_services::Host for CallState {
             .core()
             .ok_or_else(|| unavailable("core services are not attached"))?;
         let quotes = services
-            .resolve_prices(&call.tenant, &currency, &parsed)
+            .resolve_prices(
+                &call.tenant,
+                &ecom_kernel::ports::dto::PriceRequest {
+                    variant_ids: parsed.iter().map(|(id, _)| *id).collect(),
+                    currency,
+                    customer_id,
+                    company_id,
+                    quantities: parsed.iter().map(|(_, qty)| *qty as i32).collect(),
+                },
+            )
             .await
             .map_err(|_| unavailable("prices could not be read"))?;
         Ok(quotes

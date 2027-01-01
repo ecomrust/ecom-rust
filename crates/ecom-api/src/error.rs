@@ -205,6 +205,11 @@ impl ApiError {
                 "not_orderable",
                 "Variant is not orderable",
             ),
+            "quantity_below_catalog_rule" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "quantity_below_catalog_rule",
+                "Quantity is below the catalog rule",
+            ),
             "negative_stock" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "negative_stock",
