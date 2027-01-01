@@ -33,6 +33,16 @@ pub async fn store_products(
     channel: Uuid,
     query: StoreListQuery,
 ) -> Result<StoreProductPage, WorkflowError> {
+    store_products_for(tx, ports, channel, query, crate::PriceBuyer::default()).await
+}
+
+pub async fn store_products_for(
+    tx: &Tx,
+    ports: &Ports,
+    channel: Uuid,
+    query: StoreListQuery,
+    buyer: crate::PriceBuyer,
+) -> Result<StoreProductPage, WorkflowError> {
     let mut ids = candidate_ids(tx, query.category_id, query.product_ids.as_deref()).await?;
     if query.product_ids.is_some() {
         if let Some(category_id) = query.category_id {
@@ -47,19 +57,40 @@ pub async fn store_products(
         .await?;
     let mut visible = visible;
     visible.sort();
-    let total_count = visible.len();
-    if let Some(cursor) = query.cursor {
-        visible.retain(|id| *id > cursor);
+    let mut kept = Vec::new();
+    for id in visible {
+        let blocked = ports
+            .pricing
+            .catalog_blocks_product(
+                tx,
+                &ecom_kernel::ports::dto::PriceRequest {
+                    variant_ids: Vec::new(),
+                    currency: String::new(),
+                    customer_id: buyer.customer_id,
+                    company_id: buyer.company_id,
+                    quantities: Vec::new(),
+                },
+                id,
+            )
+            .await?;
+        if !blocked {
+            kept.push(id);
+        }
     }
-    let has_more = visible.len() > STORE_PAGE_SIZE;
-    visible.truncate(STORE_PAGE_SIZE);
+    let total_count = kept.len();
+    if let Some(cursor) = query.cursor {
+        kept.retain(|id| *id > cursor);
+    }
+    let has_more = kept.len() > STORE_PAGE_SIZE;
+    kept.truncate(STORE_PAGE_SIZE);
     let next_cursor = if has_more {
-        visible.last().copied()
+        kept.last().copied()
     } else {
         None
     };
-    let mut products = load_products(tx, ports, &visible).await?;
+    let mut products = load_products(tx, ports, &kept).await?;
     products.retain(|product| product.status == "active");
+    crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
     Ok(StoreProductPage {
         products,
         next_cursor,

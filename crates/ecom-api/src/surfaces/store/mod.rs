@@ -232,9 +232,17 @@ pub async fn product_show(
         .begin_read(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let product = ecom_catalog::store_product(&tx, &state.kernel.ports, locale.channel_id, &id_or_slug)
-        .await
-        .map_err(ApiError::from_workflow)?;
+    let pairs = query_pairs(&req);
+    let buyer = store_buyer(&auth, &pairs)?;
+    let product = ecom_catalog::store_product_for(
+        &tx,
+        &state.kernel.ports,
+        locale.channel_id,
+        &id_or_slug,
+        buyer,
+    )
+    .await
+    .map_err(ApiError::from_workflow)?;
     let types = ecom_catalog::product_option_types(&tx, &product)
         .await
         .map_err(ApiError::from_workflow)?;
@@ -291,6 +299,20 @@ fn store_product_json(state: &crate::state::AppState, product: &ecom_catalog::Pr
         "default_variant_id": product.default_variant_id,
         "price": product.price.as_ref().map(money_json),
         "thumbnail_url": product.thumbnail().map(|m| crate::files::public_url(state, &m.storage_key)),
+    })
+}
+
+fn store_buyer(
+    auth: &RequestAuth,
+    pairs: &[(String, String)],
+) -> Result<ecom_catalog::PriceBuyer, ApiError> {
+    let company_id = match query_value(pairs, "company_id") {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|_| ApiError::validation())?),
+        _ => None,
+    };
+    Ok(ecom_catalog::PriceBuyer {
+        customer_id: auth.customer_id,
+        company_id,
     })
 }
 
@@ -381,7 +403,13 @@ pub async fn products_index(
     let (store_id, channel) = request_scope(&req)?;
     let query = list_query(&state, store_id, &pairs).await?;
     let tx = store_scope(&state, store_id, channel).await?;
-    let page = ecom_catalog::store_products(&tx, &state.kernel.ports, channel, query)
+    let auth = req
+        .extensions()
+        .get::<RequestAuth>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    let buyer = store_buyer(&auth, &pairs)?;
+    let page = ecom_catalog::store_products_for(&tx, &state.kernel.ports, channel, query, buyer)
         .await
         .map_err(ApiError::from_workflow)?;
     let mut data = Vec::new();

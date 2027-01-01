@@ -1,5 +1,6 @@
 //! Base prices in the store currency and promotions.
 
+mod catalog;
 mod discounts;
 mod promotions;
 mod sql;
@@ -91,20 +92,7 @@ async fn quotes_for_currency(
     req: &PriceRequest,
 ) -> Result<Vec<PriceQuote>> {
     let rows = pricing.base_prices(tx, &req.variant_ids).await?;
-    let mut out = Vec::new();
-    for variant_id in &req.variant_ids {
-        if let Some(price) = rows
-            .get(variant_id)
-            .and_then(|rows| rows.iter().find(|row| row.currency == req.currency))
-        {
-            out.push(PriceQuote {
-                variant_id: *variant_id,
-                amount: price.amount.clone(),
-                currency: price.currency.clone(),
-            });
-        }
-    }
-    Ok(out)
+    catalog::quotes(tx, req, &rows).await
 }
 
 fn quotes_from_answers(
@@ -342,7 +330,13 @@ impl PricingPort for Pricing {
             let items: Vec<serde_json::Value> = req
                 .variant_ids
                 .iter()
-                .map(|id| serde_json::json!({ "variant_id": id.to_string(), "quantity": 1 }))
+                .enumerate()
+                .map(|(index, id)| {
+                    serde_json::json!({
+                        "variant_id": id.to_string(),
+                        "quantity": req.quantity_at(index),
+                    })
+                })
                 .collect();
             let answer = plugins
                 .invoke_provider(
@@ -354,6 +348,8 @@ impl PricingPort for Pricing {
                         payload: serde_json::json!({
                             "context": {
                                 "currency": req.currency,
+                                "customer_id": req.customer_id.map(|id| id.to_string()),
+                                "company_id": req.company_id.map(|id| id.to_string()),
                                 "at": 0,
                             },
                             "items": items,
@@ -410,6 +406,40 @@ impl PricingPort for Pricing {
             }
         }
         Ok(out)
+    }
+
+    async fn resolved_prices(&self, tx: &Tx, req: &PriceRequest) -> Result<Vec<PriceQuote>> {
+        quotes_for_currency(self, tx, req).await
+    }
+
+    async fn quantity_allowed(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+        variant_id: Uuid,
+        quantity: i32,
+    ) -> Result<()> {
+        let catalogs = catalog::resolve_catalogs(tx, req.customer_id, req.company_id).await?;
+        if let Some(product_id) = catalog::variant_product(tx, variant_id).await? {
+            if catalog::product_blocked(tx, &catalogs, product_id).await? {
+                return Err(catalog::blocked_error());
+            }
+        }
+        if catalog::quantity_ok(tx, &catalogs, variant_id, quantity).await? {
+            Ok(())
+        } else {
+            Err(catalog::quantity_error())
+        }
+    }
+
+    async fn catalog_blocks_product(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+        product_id: Uuid,
+    ) -> Result<bool> {
+        let catalogs = catalog::resolve_catalogs(tx, req.customer_id, req.company_id).await?;
+        catalog::product_blocked(tx, &catalogs, product_id).await
     }
 
     async fn replace_base_prices(

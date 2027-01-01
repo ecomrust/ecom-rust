@@ -6,8 +6,8 @@ mod media;
 mod sql;
 
 pub use browse::{
-    index_product, store_categories, store_category, store_products, StoreListQuery, StoreProductPage,
-    STORE_PAGE_SIZE,
+    index_product, store_categories, store_category, store_products, store_products_for, StoreListQuery,
+    StoreProductPage, STORE_PAGE_SIZE,
 };
 
 pub use media::{MediaView, UpdateMedia, attach_media, destroy_media, list_media, media_for_file, update_media};
@@ -1122,6 +1122,113 @@ pub async fn get_product(tx: &Tx, ports: &Ports, id: Uuid) -> Result<ProductView
     load_product(tx, ports, id).await
 }
 
+/// The buyer a catalog price is resolved for. Both fields empty keeps the base price.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PriceBuyer {
+    pub customer_id: Option<Uuid>,
+    pub company_id: Option<Uuid>,
+}
+
+pub async fn get_product_for(
+    tx: &Tx,
+    ports: &Ports,
+    id: Uuid,
+    buyer: PriceBuyer,
+) -> Result<ProductView, WorkflowError> {
+    let mut product = load_product(tx, ports, id).await?;
+    apply_buyer_prices(tx, ports, std::slice::from_mut(&mut product), buyer).await?;
+    Ok(product)
+}
+
+pub async fn list_products_for(
+    tx: &Tx,
+    ports: &Ports,
+    search: Option<&str>,
+    buyer: PriceBuyer,
+) -> Result<Vec<ProductView>, WorkflowError> {
+    let mut rows = list_products(tx, ports, search).await?;
+    apply_buyer_prices(tx, ports, &mut rows, buyer).await?;
+    Ok(rows)
+}
+
+pub(crate) async fn apply_buyer_prices(
+    tx: &Tx,
+    ports: &Ports,
+    products: &mut [ProductView],
+    buyer: PriceBuyer,
+) -> Result<(), WorkflowError> {
+    if buyer.customer_id.is_none() && buyer.company_id.is_none() {
+        return Ok(());
+    }
+    let currency = store_currency(tx).await?;
+    let mut variant_ids = Vec::new();
+    for product in products.iter() {
+        variant_ids.extend(product.variants.iter().map(|variant| variant.id));
+    }
+    let quotes = ports
+        .pricing
+        .resolved_prices(
+            tx,
+            &ecom_kernel::ports::dto::PriceRequest {
+                variant_ids: variant_ids.clone(),
+                currency: currency.clone(),
+                customer_id: buyer.customer_id,
+                company_id: buyer.company_id,
+                quantities: Vec::new(),
+            },
+        )
+        .await?;
+    let prices: HashMap<Uuid, String> = quotes
+        .into_iter()
+        .map(|quote| (quote.variant_id, quote.amount))
+        .collect();
+    for product in products.iter_mut() {
+        let blocked = ports
+            .pricing
+            .catalog_blocks_product(
+                tx,
+                &ecom_kernel::ports::dto::PriceRequest {
+                    variant_ids: Vec::new(),
+                    currency: currency.clone(),
+                    customer_id: buyer.customer_id,
+                    company_id: buyer.company_id,
+                    quantities: Vec::new(),
+                },
+                product.id,
+            )
+            .await?;
+        for variant in &mut product.variants {
+            variant.price = if blocked {
+                None
+            } else {
+                prices.get(&variant.id).map(|amount| BasePrice {
+                    currency: currency.clone(),
+                    amount: amount.clone(),
+                })
+            };
+        }
+        product.price = product
+            .variants
+            .iter()
+            .find(|variant| Some(variant.id) == product.default_variant_id)
+            .and_then(|variant| variant.price.clone())
+            .or_else(|| product.variants.iter().find_map(|variant| variant.price.clone()));
+        product.purchasable = product.variants.iter().any(VariantView::purchasable);
+    }
+    Ok(())
+}
+
+async fn store_currency(tx: &Tx) -> Result<String, WorkflowError> {
+    let row = one(
+        tx,
+        "SELECT currency FROM markets WHERE store_id = $1 AND is_default AND deleted_at IS NULL",
+        vec![],
+    )
+    .await?
+    .ok_or_else(|| WorkflowError::new("internal_error", "store currency missing"))?;
+    row.try_get("", "currency").map_err(db_err)
+}
+
 pub async fn find_product_id(tx: &Tx, id_or_slug: &str) -> Result<Uuid, WorkflowError> {
     if let Ok(id) = Uuid::parse_str(id_or_slug) {
         require_product(tx, id).await?;
@@ -1181,6 +1288,16 @@ pub async fn store_product(
     channel: Uuid,
     id_or_slug: &str,
 ) -> Result<ProductView, WorkflowError> {
+    store_product_for(tx, ports, channel, id_or_slug, PriceBuyer::default()).await
+}
+
+pub async fn store_product_for(
+    tx: &Tx,
+    ports: &Ports,
+    channel: Uuid,
+    id_or_slug: &str,
+    buyer: PriceBuyer,
+) -> Result<ProductView, WorkflowError> {
     let id = find_product_id(tx, id_or_slug).await?;
     let visible = ports
         .catalog_domain
@@ -1189,7 +1306,25 @@ pub async fn store_product(
     if !visible.contains(&id) {
         return Err(WorkflowError::new("not_found", "product was not found"));
     }
-    let product = load_product(tx, ports, id).await?;
+    if ports
+        .pricing
+        .catalog_blocks_product(
+            tx,
+            &ecom_kernel::ports::dto::PriceRequest {
+                variant_ids: Vec::new(),
+                currency: store_currency(tx).await?,
+                customer_id: buyer.customer_id,
+                company_id: buyer.company_id,
+                quantities: Vec::new(),
+            },
+            id,
+        )
+        .await?
+    {
+        return Err(WorkflowError::new("not_found", "product was not found"));
+    }
+    let mut product = load_product(tx, ports, id).await?;
+    apply_buyer_prices(tx, ports, std::slice::from_mut(&mut product), buyer).await?;
     // An archive may have committed since the visibility check.
     if product.status != "active" {
         return Err(WorkflowError::new("not_found", "product was not found"));

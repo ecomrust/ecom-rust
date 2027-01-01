@@ -31,16 +31,44 @@ pub async fn update_item(
     let variant_id = lines[line].variant_id;
     let current = lines[line].quantity;
     let raising = quantity > current;
+    let others: i32 = lines
+        .iter()
+        .filter(|other| other.variant_id == variant_id && other.id != item_id)
+        .map(|other| other.quantity)
+        .sum();
+    let wanted = others + quantity;
     if raising {
-        crate::orderable(tx, ports, cart.channel_id, &cart.currency, variant_id).await?;
-        let others: i32 = lines
-            .iter()
-            .filter(|other| other.variant_id == variant_id && other.id != item_id)
-            .map(|other| other.quantity)
-            .sum();
-        if crate::stock_short(tx, cart_id, variant_id, others + quantity, true).await? {
+        crate::orderable(
+            tx,
+            ports,
+            cart.channel_id,
+            &cart.currency,
+            variant_id,
+            wanted.max(1),
+            cart.customer_id,
+            cart.company_id,
+        )
+        .await?;
+        if crate::stock_short(tx, cart_id, variant_id, wanted, true).await? {
             return Err(WorkflowError::new("out_of_stock", "variant is out of stock"));
         }
+    }
+    if quantity > 0 {
+        ports
+            .pricing
+            .quantity_allowed(
+                tx,
+                &crate::price_request(
+                    variant_id,
+                    &cart.currency,
+                    wanted.max(1),
+                    cart.customer_id,
+                    cart.company_id,
+                ),
+                variant_id,
+                wanted.max(1),
+            )
+            .await?;
     }
     lines[line].quantity = quantity;
     lines.retain(|line| line.quantity > 0);
@@ -79,6 +107,25 @@ pub async fn update_item(
         )
     };
     tx.conn().execute_raw(write).await.map_err(db_err)?;
+    if quantity > 0 {
+        // Lowering an archived line must still succeed; only a raise requires the variant to stay orderable.
+        match crate::orderable(
+            tx,
+            ports,
+            cart.channel_id,
+            &cart.currency,
+            variant_id,
+            wanted.max(1),
+            cart.customer_id,
+            cart.company_id,
+        )
+        .await
+        {
+            Ok((_, price)) => crate::set_line_price(tx, cart_id, variant_id, &price).await?,
+            Err(err) if raising => return Err(err),
+            Err(_) => {}
+        }
+    }
     crate::recalculate(tx, cart_id).await?;
     load_body(tx, ports, cart_id, false).await
 }

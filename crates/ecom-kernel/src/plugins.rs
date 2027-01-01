@@ -187,10 +187,9 @@ pub trait CoreServices: Send + Sync {
     async fn resolve_prices(
         &self,
         tenant: &TenantContext,
-        currency: &str,
-        items: &[(Uuid, u32)],
+        req: &PriceRequest,
     ) -> Result<Vec<PriceQuote>, WorkflowError> {
-        let _ = (tenant, currency, items);
+        let _ = (tenant, req);
         Err(WorkflowError::unimplemented("CoreServices"))
     }
 
@@ -259,19 +258,9 @@ impl CoreServices for PortServices {
     async fn resolve_prices(
         &self,
         tenant: &TenantContext,
-        currency: &str,
-        items: &[(Uuid, u32)],
+        req: &PriceRequest,
     ) -> Result<Vec<PriceQuote>, WorkflowError> {
-        let variant_ids = items.iter().map(|(id, _)| *id).collect();
-        self.pricing
-            .resolve_internal_prices(
-                tenant,
-                &PriceRequest {
-                    variant_ids,
-                    currency: currency.to_string(),
-                },
-            )
-            .await
+        self.pricing.resolve_internal_prices(tenant, req).await
     }
 
     async fn stock_levels(
