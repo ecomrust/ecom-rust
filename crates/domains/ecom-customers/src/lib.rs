@@ -2,6 +2,7 @@
 
 pub mod addresses;
 pub mod companies;
+pub mod groups;
 mod csv;
 mod sql;
 

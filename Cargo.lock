@@ -1985,6 +1985,7 @@ dependencies = [
  "ecom-kernel",
  "ecom-types",
  "sea-orm",
+ "serde",
  "serde_json",
  "url",
  "uuid",

@@ -1,6 +1,7 @@
 //! Base prices in the store currency and promotions.
 
 mod catalog;
+pub mod lists;
 mod exemptions;
 mod discounts;
 mod promotions;
@@ -245,11 +246,19 @@ pub async fn list_prices(
     }
 }
 
+fn one_quantity() -> i32 {
+    1
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct PriceRow {
     pub variant_id: Uuid,
     pub price: MoneyInput,
     pub compare_at_amount: Option<MoneyInput>,
+    #[serde(default)]
+    pub price_list_id: Option<Uuid>,
+    #[serde(default = "one_quantity")]
+    pub min_quantity: i32,
 }
 
 const UPSERT_PRICE: &str = "ON CONFLICT (store_id, variant_id, currency) WHERE price_list_id IS NULL AND deleted_at IS NULL \
@@ -283,7 +292,7 @@ async fn upsert_prices(tx: &Tx, rows: &[(Uuid, Money, Option<Money>)]) -> Result
     Ok(())
 }
 
-/// Write base prices for live variants and return how many were written.
+/// Write base prices or list prices for live variants and return how many were written.
 pub async fn bulk_upsert(tx: &mut Tx, ports: &Ports, rows: &[PriceRow]) -> Result<usize> {
     if rows.is_empty() || rows.len() > 1000 {
         return Err(WorkflowError::invalid(
@@ -294,9 +303,25 @@ pub async fn bulk_upsert(tx: &mut Tx, ports: &Ports, rows: &[PriceRow]) -> Resul
     begin_write(tx).await?;
     let store = store_currency(tx).await?;
     let mut seen = HashSet::new();
-    let mut parsed = Vec::with_capacity(rows.len());
+    let mut base = Vec::new();
+    let mut listed = Vec::new();
     for row in rows {
-        if !seen.insert(row.variant_id) {
+        let min_quantity = row.min_quantity;
+        if min_quantity < 1 {
+            return Err(WorkflowError::invalid("min_quantity", "must be at least 1"));
+        }
+        if row.price_list_id.is_none() && min_quantity != 1 {
+            return Err(WorkflowError::invalid(
+                "min_quantity",
+                "a base price keeps min_quantity 1",
+            ));
+        }
+        if !seen.insert((row.variant_id, row.price_list_id, min_quantity)) {
+            return Err(WorkflowError::invalid("prices", "repeats a price"));
+        }
+        if row.price_list_id.is_none()
+            && rows.iter().filter(|other| other.price_list_id.is_none() && other.variant_id == row.variant_id).count() > 1
+        {
             return Err(WorkflowError::invalid("prices", "repeats a variant"));
         }
         check_currency(row.price.currency.as_deref(), store)?;
@@ -311,16 +336,76 @@ pub async fn bulk_upsert(tx: &mut Tx, ports: &Ports, rows: &[PriceRow]) -> Resul
             }
             None => None,
         };
-        parsed.push((row.variant_id, price, compare_at));
+        match row.price_list_id {
+            Some(list) => {
+                lists::require_live(tx, list).await?;
+                listed.push((list, row.variant_id, min_quantity, price, compare_at));
+            }
+            None => base.push((row.variant_id, price, compare_at)),
+        }
     }
-    parsed.sort_by_key(|(variant, ..)| *variant);
-    let ids: Vec<Uuid> = parsed.iter().map(|(variant, ..)| *variant).collect();
+    let mut ids: Vec<Uuid> = rows.iter().map(|row| row.variant_id).collect();
+    ids.sort();
+    ids.dedup();
     let known = ports.catalog_domain.variants(tx, &ids).await?;
     if ids.iter().any(|variant| !known.contains_key(variant)) {
         return Err(WorkflowError::invalid("variant_id", "is not a variant"));
     }
-    upsert_prices(tx, &parsed).await?;
+    if !base.is_empty() {
+        base.sort_by_key(|(variant, ..)| *variant);
+        upsert_prices(tx, &base).await?;
+    }
+    for (list, variant, min_quantity, price, compare_at) in listed {
+        upsert_list_price(tx, list, variant, min_quantity, price, compare_at).await?;
+    }
     Ok(rows.len())
+}
+
+async fn upsert_list_price(
+    tx: &Tx,
+    list: Uuid,
+    variant: Uuid,
+    min_quantity: i32,
+    price: Money,
+    compare_at: Option<Money>,
+) -> Result<()> {
+    let compare_at = compare_at.filter(|c| c.amount != price.amount);
+    let existing = one(
+        tx,
+        "SELECT id FROM prices WHERE store_id = $1 AND price_list_id = $2 AND variant_id = $3 \
+         AND currency = $4 AND min_quantity = $5 AND deleted_at IS NULL",
+        args![list, variant, price.currency.as_str(), min_quantity],
+    )
+    .await?;
+    match existing {
+        Some(row) => {
+            exec(
+                tx,
+                "UPDATE prices SET amount = $3, compare_at_amount = $4, updated_at = now() \
+                 WHERE store_id = $1 AND id = $2",
+                args![id(&row, "id")?, price, compare_at],
+            )
+            .await?;
+        }
+        None => {
+            exec(
+                tx,
+                "INSERT INTO prices (id, store_id, variant_id, price_list_id, currency, amount, compare_at_amount, min_quantity, created_at, updated_at) \
+                 VALUES ($2, $1, $3, $4, $5, $6, $7, $8, now(), now())",
+                args![
+                    Uuid::now_v7(),
+                    variant,
+                    list,
+                    price.currency.as_str(),
+                    price,
+                    compare_at,
+                    min_quantity
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]

@@ -1,3 +1,4 @@
+pub mod catalogs;
 pub mod channels;
 mod gating;
 mod ports;
