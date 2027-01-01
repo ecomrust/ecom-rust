@@ -298,7 +298,14 @@ impl PluginHost for Host {
                 }
                 return Err(unavailable("plugin is suspended".into()));
             }
-            Ok(policy::CallGate::Absent) => {}
+            Ok(policy::CallGate::Absent) => {
+                let status = policy::store_plugin_status(&self.inner, tenant, &plugin_id)
+                    .await
+                    .map_err(|err| unavailable(err.message))?;
+                if status.as_deref() == Some("disabled") {
+                    return Err(unavailable("plugin is disabled for this store".into()));
+                }
+            }
             Err(err) => return Err(unavailable(err.message)),
         }
         let pre = plugin

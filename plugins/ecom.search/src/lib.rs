@@ -1,30 +1,22 @@
 use ecom_plugin_sdk::ecom::plugin::core_services::search_products;
 use ecom_plugin_sdk::prelude::*;
+use serde_json::{Value, json};
 
 struct Search;
 
 impl Plugin for Search {}
 
-fn json_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn product_ids(body: &str) -> Vec<String> {
-    let Some(start) = body.find("\"product_ids\"") else {
-        return Vec::new();
+fn product_ids(body: &str) -> Result<Vec<String>, PluginError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| PluginError::Unavailable("search documents could not be read".into()))?;
+    let Some(ids) = value.get("product_ids").and_then(Value::as_array) else {
+        return Ok(Vec::new());
     };
-    let Some(open) = body[start..].find('[') else {
-        return Vec::new();
-    };
-    let rest = &body[start + open + 1..];
-    let Some(close) = rest.find(']') else {
-        return Vec::new();
-    };
-    rest[..close]
-        .split(',')
-        .filter_map(|part| {
-            let id = part.trim().trim_matches('"');
-            (!id.is_empty()).then(|| id.to_string())
+    ids.iter()
+        .map(|id| {
+            id.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| PluginError::Unavailable("search documents could not be read".into()))
         })
         .collect()
 }
@@ -36,10 +28,10 @@ impl SearchProvider for Search {
         request: SearchRequest,
     ) -> Result<SearchResult, PluginError> {
         let query = request.query.unwrap_or_default();
-        let payload = format!("{{\"query\":\"{}\"}}", json_escape(&query));
+        let payload = json!({ "query": query }).to_string();
         let body = search_products(&payload)
             .map_err(|_| PluginError::Unavailable("search documents could not be read".into()))?;
-        let product_ids = product_ids(&body);
+        let product_ids = product_ids(&body)?;
         let total = product_ids.len() as u64;
         Ok(SearchResult {
             product_ids,

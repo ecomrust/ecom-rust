@@ -476,7 +476,7 @@ impl core_services::Host for CallState {
                     .and_then(|query| query.as_str())
                     .map(str::to_string)
             })
-            .unwrap_or(request);
+            .ok_or_else(|| invalid("request", "search request is not JSON"))?;
         let services = call
             .services
             .core()

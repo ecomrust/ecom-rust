@@ -8,7 +8,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 struct Shop {
-    _db: TestDb,
+    db: TestDb,
     store_id: Uuid,
     token: String,
     publishable: String,
@@ -41,7 +41,7 @@ async fn shop(email: &str, store: &str) -> Shop {
     let state = AppState::commerce_with_plugins(db.clone(), keys, files, plugins);
     let ports = state.kernel.ports.clone();
     Shop {
-        _db: test_db,
+        db: test_db,
         store_id: setup.store_id,
         token: setup.access_token,
         publishable: setup.publishable_key,
@@ -279,4 +279,80 @@ async fn storefront_search_through_host() {
         .map(|row| row["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["Hello Lamp"], "{hits}");
+}
+
+#[tokio::test]
+async fn newline_search_returns_the_published_product() {
+    let shop = shop("search-newline@example.com", "Newline Search").await;
+    let (live, _) = live_variant(&shop, "Hello Lamp", "12.00", 3).await;
+    let tenant = TenantContext::new(shop.store_id, "storefront");
+    let request = SearchRequest {
+        query: "Hello\nLamp".into(),
+    };
+    let database = shop
+        .ports
+        .search
+        .database_search(&tenant, &request)
+        .await
+        .expect("database search");
+    assert!(
+        database.product_ids.contains(&live),
+        "published product must still match: {:?}",
+        database.product_ids
+    );
+    let page = shop
+        .ports
+        .search
+        .search(&tenant, &request)
+        .await
+        .expect("plugin search");
+    assert!(
+        page.product_ids.contains(&live),
+        "newline query returned no products: {:?}",
+        page.product_ids
+    );
+}
+
+#[tokio::test]
+async fn disabled_store_pricing_does_not_return_plugin_prices() {
+    let shop = shop("prices-disabled@example.com", "Disabled Prices").await;
+    let (_product, variant) = live_variant(&shop, "Disable Lamp", "8.00", 2).await;
+    let tenant = TenantContext::new(shop.store_id, "test");
+    let before = shop
+        .ports
+        .pricing
+        .prices(
+            &tenant,
+            &PriceRequest {
+                variant_ids: vec![variant],
+                currency: "USD".into(),
+            },
+        )
+        .await
+        .expect("enabled prices");
+    assert_eq!(before[0].amount, "8.00");
+
+    let host = ecom_plugin_host::Host::new(shop.db.db().clone()).expect("host");
+    host.disable_for_store(&tenant, "ecom.pricing")
+        .await
+        .expect("disable pricing");
+    let after = shop
+        .ports
+        .pricing
+        .prices(
+            &tenant,
+            &PriceRequest {
+                variant_ids: vec![variant],
+                currency: "USD".into(),
+            },
+        )
+        .await;
+    assert!(
+        after.as_ref().err().is_some()
+            || after
+                .as_ref()
+                .ok()
+                .is_some_and(|quotes| quotes.iter().all(|quote| quote.amount != "8.00")),
+        "disabled store plugin still returned plugin prices: {after:?}"
+    );
 }
