@@ -25,13 +25,17 @@ pub async fn returns_index(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let order = order_id(&id)?;
-    let (auth, _, _) = cart_context(&req)?;
+    let (auth, locale, _) = cart_context(&req)?;
     let store = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let ctx = ecom_kernel::TenantContext::new(store, actor(&auth));
     let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
     ecom_orders::authorize_shopper(&tx, order, auth.cart_token.as_deref(), auth.customer_id)
         .await
         .map_err(fail)?;
+    let placed = ecom_orders::load_order(&tx, order).await.map_err(fail)?;
+    if placed.channel_id != locale.channel_id {
+        return Err(ApiError::not_found());
+    }
     let found = ecom_fulfillment::list(&tx, order).await.map_err(fail)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(Json(list(found.into_iter().map(|record| {
@@ -50,7 +54,7 @@ pub async fn returns_create(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let order = order_id(&id)?;
-    let (auth, _, claim) = cart_context(&req)?;
+    let (auth, locale, claim) = cart_context(&req)?;
     let customer = auth.customer_id.ok_or_else(ApiError::authentication_required)?;
     let store = auth.store_id.ok_or_else(ApiError::authentication_required)?;
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
@@ -69,6 +73,10 @@ pub async fn returns_create(
     ecom_orders::authorize_shopper(&tx, order, None, Some(customer))
         .await
         .map_err(fail)?;
+    let placed = ecom_orders::load_order(&tx, order).await.map_err(fail)?;
+    if placed.channel_id != locale.channel_id {
+        return Err(ApiError::not_found());
+    }
     let created = ecom_fulfillment::create(&mut tx, &state.kernel.ports, order, input, false)
         .await
         .map_err(fail)?;

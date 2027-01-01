@@ -41,8 +41,11 @@ fn context(auth: &RequestAuth) -> Result<TenantContext, ApiError> {
     Ok(TenantContext::new(store_id, actor(auth)))
 }
 
-async fn authorize(tx: &Tx, cart: Uuid, auth: &RequestAuth) -> Result<(), ApiError> {
+async fn authorize(tx: &Tx, cart: Uuid, auth: &RequestAuth, channel_id: Uuid) -> Result<(), ApiError> {
     ecom_checkout::authorize(tx, cart, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    ecom_checkout::require_channel(tx, cart, channel_id)
         .await
         .map_err(ApiError::from_workflow)
 }
@@ -90,12 +93,12 @@ pub async fn payment_sessions_create(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let cart = id(&cart)?;
-    let (auth, _, claim) = cart_context(&req)?;
+    let (auth, locale, claim) = cart_context(&req)?;
     let ctx = context(&auth)?;
     let input: SessionInput = serde_json::from_slice(&bytes(req).await?).map_err(|_| ApiError::validation())?;
     let payments = payments(&state);
     let ports = &state.kernel.ports;
-    refresh_for(&state, &ctx, &auth, cart).await?;
+    refresh_for(&state, &ctx, &auth, cart, locale.channel_id).await?;
     let provider = payments.provider(&ctx, input.payment_method_id).await.map_err(ApiError::from_workflow)?;
     let mut attempts = 0;
     let mut tx = loop {
@@ -104,7 +107,7 @@ pub async fn payment_sessions_create(
         if let Some(claim) = &claim {
             idempotency::mark_committed(&tx, claim.id).await?;
         }
-        authorize(&tx, cart, &auth).await?;
+        authorize(&tx, cart, &auth, locale.channel_id).await?;
         ports.cart.lock(&mut tx, cart).await.map_err(ApiError::from_workflow)?;
         if !ecom_checkout::delivery_stale(&tx, ports, cart).await.map_err(ApiError::from_workflow)? {
             break tx;
@@ -113,7 +116,7 @@ pub async fn payment_sessions_create(
         if attempts == 3 {
             return Err(ApiError::from_workflow(WorkflowError::new("cart_changed", "cart delivery keeps changing")));
         }
-        refresh_for(&state, &ctx, &auth, cart).await?;
+        refresh_for(&state, &ctx, &auth, cart, locale.channel_id).await?;
     };
     let owner = match ecom_checkout::prepare_payment(&mut tx, ports, cart, auth.customer_id, input.expected_amount_due.as_deref()).await.map_err(ApiError::from_workflow)? {
         ecom_checkout::Prepared::Ready(owner) => owner,
@@ -140,10 +143,10 @@ pub async fn payment_sessions_show(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let (cart, session) = (id(&cart)?, id(&session)?);
-    let (auth, _, _) = cart_context(&req)?;
+    let (auth, locale, _) = cart_context(&req)?;
     let ctx = context(&auth)?;
     let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
-    authorize(&tx, cart, &auth).await?;
+    authorize(&tx, cart, &auth, locale.channel_id).await?;
     let found = sessions::get(&tx, cart, session).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(Json(session_json(&found)))
@@ -156,7 +159,7 @@ pub async fn payment_sessions_complete(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let (cart, session) = (id(&cart)?, id(&session)?);
-    let (auth, _, claim) = cart_context(&req)?;
+    let (auth, locale, claim) = cart_context(&req)?;
     let ctx = context(&auth)?;
     let raw = bytes(req).await?;
     let input: CompleteInput =
@@ -166,7 +169,7 @@ pub async fn payment_sessions_complete(
     if let Some(claim) = &claim {
         idempotency::mark_committed(&tx, claim.id).await?;
     }
-    authorize(&tx, cart, &auth).await?;
+    authorize(&tx, cart, &auth, locale.channel_id).await?;
     let claimed = sessions::claim_completion(&mut tx, cart, session).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     let finished = payments(&state).finish_session(&ctx, &state.kernel.ports, claimed, &client_data).await;
@@ -200,7 +203,9 @@ pub(super) async fn check_method(
     method: Option<Uuid>,
 ) -> Result<Option<Checked>, ApiError> {
     let tx = state.db.begin_read(ctx).await.map_err(|_| ApiError::internal())?;
-    authorize(&tx, cart, auth).await?;
+    ecom_checkout::authorize(&tx, cart, auth.cart_token.as_deref(), auth.customer_id)
+        .await
+        .map_err(ApiError::from_workflow)?;
     let methods = ecom_payments::reads::storefront_methods(&tx).await.map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     let Some(chosen) = methods.iter().find(|m| method.is_none_or(|wanted| wanted == m.id)) else {
