@@ -834,3 +834,35 @@ fn signing_in_again_waits_for_a_pending_logout() {
     assert!(calls[calls.len() - 1].url.ends_with("/auth/setup"));
     assert!(client.is_signed_in());
 }
+
+#[test]
+fn plugins_routes_exist() {
+    assert_eq!(
+        match match_path("/admin/s1/settings/plugins") {
+            Matched::Page { route, .. } => route,
+            other => panic!("{other:?}"),
+        },
+        Route::Plugins
+    );
+    assert_eq!(
+        match match_path("/admin/s1/settings/plugins/acme.desk") {
+            Matched::Page { route, id, .. } => (route, id),
+            other => panic!("{other:?}"),
+        },
+        (Route::Plugin, Some("acme.desk".into()))
+    );
+    assert_eq!(
+        match match_path("/admin/s1/x/acme.desk/desk") {
+            Matched::Page { route, id, .. } => (route, id),
+            other => panic!("{other:?}"),
+        },
+        (Route::PluginPage, Some("acme.desk".into()))
+    );
+}
+
+#[test]
+fn settings_route_allows_read_plugins() {
+    let only = Permissions::new(["read_plugins".into()]);
+    assert!(Route::Settings.allowed(&only));
+    assert!(Route::Plugins.allowed(&only));
+}

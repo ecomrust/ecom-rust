@@ -5,6 +5,7 @@
       "label": "Desk",
       "permission": "read_acme.desk",
       "slot": "product.form.main",
+      "settings_group": "Developer",
       "route": "ping"
     }
   ]

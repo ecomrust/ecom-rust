@@ -156,11 +156,15 @@ impl HostInner {
             if let Some(origin) = sandbox_origin {
                 let label = plugin_label(plugin);
                 let digest = item["digest"].as_str().unwrap_or("package");
+                let screen_origin = origin
+                    .split_once("://")
+                    .map(|(scheme, host)| format!("{scheme}://{label}.{host}"))
+                    .unwrap_or_else(|| origin.to_string());
                 for screen in &ui.screens {
                     if can(permissions, &screen.permission) {
                         screens.push(json!({
                             "id": screen.id,
-                            "url": format!("{}/{label}/{digest}/{}/index.html", origin.trim_end_matches('/'), screen.id),
+                            "url": format!("{screen_origin}/{digest}/{}/index.html", screen.id),
                             "permission": screen.permission,
                         }));
                     }

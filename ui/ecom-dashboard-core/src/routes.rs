@@ -33,10 +33,13 @@ pub enum Route {
     Webhooks,
     Webhook,
     Imports,
+    Plugins,
+    Plugin,
+    PluginPage,
 }
 
 /// The pages listed on the settings index.
-const SETTINGS_PAGES: [Route; 7] = [
+const SETTINGS_PAGES: [Route; 8] = [
     Route::StoreSettings,
     Route::PaymentMethods,
     Route::Taxes,
@@ -44,6 +47,7 @@ const SETTINGS_PAGES: [Route; 7] = [
     Route::StockLocations,
     Route::Webhooks,
     Route::Imports,
+    Route::Plugins,
 ];
 
 impl Route {
@@ -79,12 +83,15 @@ impl Route {
                 "read_webhooks",
                 "write_products",
                 "write_customers",
+                "read_plugins",
             ],
             Self::StoreSettings | Self::PaymentMethods | Self::Taxes => &["read_settings"],
             Self::Delivery => &["read_settings", "read_delivery_methods"],
             Self::DeliveryMethod => &["read_delivery_methods"],
             Self::Webhooks | Self::Webhook => &["read_webhooks"],
             Self::Imports => &["write_products", "write_customers"],
+            Self::Plugins | Self::Plugin => &["read_plugins"],
+            Self::PluginPage => &["read_plugins"],
         }
     }
 
@@ -152,6 +159,9 @@ pub fn match_path(path: &str) -> Matched {
         ["settings", "webhooks"] => (Route::Webhooks, None),
         ["settings", "webhooks", id] => (Route::Webhook, Some(*id)),
         ["settings", "imports"] => (Route::Imports, None),
+        ["settings", "plugins"] => (Route::Plugins, None),
+        ["settings", "plugins", plugin] => (Route::Plugin, Some(*plugin)),
+        ["x", plugin, ..] if !plugin.is_empty() => (Route::PluginPage, Some(*plugin)),
         _ => return Matched::NotFound,
     };
     Matched::Page {

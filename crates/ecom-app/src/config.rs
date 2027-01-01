@@ -501,6 +501,8 @@ pub(crate) fn webhook_policy(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalsConfig {
     pub admin_dir: Option<String>,
+    /// Origin that serves plugin screen bundles. Development defaults to sandbox.localhost.
+    pub sandbox_origin: Option<String>,
 }
 
 impl Default for Config {
@@ -539,7 +541,16 @@ pub fn load_config() -> Result<Config, figment::Error> {
             figment = figment.merge(Serialized::default(key, raw));
         }
     }
-    let config = extract_config(figment)?;
+    let mut config = extract_config(figment)?;
+    if config.mode == "development" && config.portals.sandbox_origin.is_none() {
+        let port = config
+            .server
+            .bind
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .unwrap_or("8080");
+        config.portals.sandbox_origin = Some(format!("http://sandbox.localhost:{port}"));
+    }
     validate_mode(&config.mode)?;
     trusted_proxies(&config.server)?;
     if config.jobs.outbox_retention_days == 0 {

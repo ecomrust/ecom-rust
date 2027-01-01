@@ -355,8 +355,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let _ = kernel.plugins.snapshot();
         kernel_for_jobs = Some(kernel.clone());
+        let mut settings = secrets.settings.clone();
+        settings.sandbox_origin = config.portals.sandbox_origin.clone();
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
-            .with_settings(secrets.settings.clone());
+            .with_settings(settings);
         api = Some(state);
         setup = Some((db, secrets));
     }
