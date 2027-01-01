@@ -682,17 +682,6 @@ async fn cart_list_drops_company_price_after_membership_loss() {
     .await;
     assert_eq!(status, 204, "{removed}");
 
-    let (status, shown) = call(
-        shop.app.clone(),
-        "GET",
-        &format!("/api/v1/store/carts/{cart_id}"),
-        &cart_headers,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{shown}");
-    assert_eq!(shown["items"][0]["price"], "12.00");
-
     let (status, listed) = call(
         shop.app.clone(),
         "GET",
@@ -706,6 +695,17 @@ async fn cart_list_drops_company_price_after_membership_loss() {
     assert_eq!(listed["data"][0]["items"][0]["price"], "12.00", "{listed}");
     assert_eq!(listed["data"][0]["item_total"], "72.00", "{listed}");
     assert_eq!(listed["data"][0]["total"], "72.00", "{listed}");
+
+    let (status, shown) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/carts/{cart_id}"),
+        &cart_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["items"][0]["price"], "12.00");
 
     let _ = shop.db;
 }
