@@ -1784,7 +1784,7 @@ async fn bundled_platform_defaults_uninstall_refused_while_store_live() {
     host.ensure_default_bundled()
         .await
         .expect("bundled defaults");
-    for plugin in ["ecom.tax", "ecom.shipping", "ecom.email"] {
+    for plugin in ["ecom.tax", "ecom.shipping", "ecom.email", "ecom.pricing", "ecom.inventory", "ecom.search"] {
         let err = host
             .uninstall(plugin)
             .await
