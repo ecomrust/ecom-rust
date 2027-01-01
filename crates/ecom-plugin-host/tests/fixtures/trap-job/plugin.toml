@@ -1,0 +1,11 @@
+id = "acme.trapjob"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Trap job"
+component = "component.wasm"
+
+[capabilities]
+jobs = true
+
+[[jobs]]
+name = "once"

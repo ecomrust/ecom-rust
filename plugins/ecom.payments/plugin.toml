@@ -1,0 +1,17 @@
+id = "ecom.payments"
+version = "0.3.1"
+host_api = "^1.0"
+name = "Offline payments"
+description = "Bundled offline payment provider. Records payment without moving money; new methods default to manual capture."
+kind = "extension"
+category = "payment"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[[providers]]
+contract = "payment"
+key = "offline"
+label = "Offline"
+features = ["source_optional"]
+storefront_adapter = "offline"

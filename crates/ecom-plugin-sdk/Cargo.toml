@@ -1,0 +1,34 @@
+[package]
+name = "ecom-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+wit-bindgen = { workspace = true }
+
+# Each guest selects one world. Without a feature the SDK generates the tax world.
+[features]
+payment = []
+delivery-rate = []
+email-delivery = []
+pricing = []
+inventory = []
+search = []
+extension = []
+extension-hook = []
+extension-route = []
+extension-job = []
+extension-calculator = []
+extension-checkout = []
+test = []
+
+[[test]]
+name = "fake_host"
+path = "tests/fake_host.rs"
+required-features = ["test"]

@@ -1,0 +1,89 @@
+world host {
+  import types;
+  import context;
+  import config;
+  import data;
+  import storage;
+  import http;
+  import events;
+  import jobs;
+  import cache;
+  import files;
+  import crypto;
+  import telemetry;
+  import core-services;
+}
+
+world plugin-base {
+  include host;
+  export lifecycle;
+}
+
+world tax {
+  include plugin-base;
+  export tax-provider;
+}
+
+world payment {
+  include plugin-base;
+  export payment-provider;
+}
+
+world delivery-rate {
+  include plugin-base;
+  export delivery-rate-provider;
+}
+
+world email-delivery {
+  include plugin-base;
+  export email-delivery-provider;
+}
+
+world pricing {
+  include plugin-base;
+  export pricing-provider;
+}
+
+world inventory {
+  include plugin-base;
+  export inventory-provider;
+}
+
+world search {
+  include plugin-base;
+  export search-provider;
+}
+
+world extension {
+  include plugin-base;
+  export hook;
+  export route-handler;
+  export job-runner;
+  export calculator;
+  export checkout-requirement;
+}
+
+world extension-hook {
+  include plugin-base;
+  export hook;
+}
+
+world extension-route {
+  include plugin-base;
+  export route-handler;
+}
+
+world extension-job {
+  include plugin-base;
+  export job-runner;
+}
+
+world extension-calculator {
+  include plugin-base;
+  export calculator;
+}
+
+world extension-checkout {
+  include plugin-base;
+  export checkout-requirement;
+}

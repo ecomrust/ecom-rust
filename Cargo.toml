@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ecom",
+    "crates/ecom-cli",
+    "crates/ecom-app",
+    "crates/ecom-types",
+    "crates/ecom-kernel",
+    "crates/ecom-db",
+    "crates/domains/ecom-stores",
+    "crates/domains/ecom-identity",
+    "crates/domains/ecom-catalog",
+    "crates/domains/ecom-inventory",
+    "crates/domains/ecom-pricing",
+    "crates/domains/ecom-checkout",
+    "crates/domains/ecom-orders",
+    "crates/domains/ecom-payments",
+    "crates/domains/ecom-customers",
+    "crates/domains/ecom-platform",
+    "crates/domains/ecom-fulfillment",
+    "crates/ecom-api",
+    "crates/ecom-plugin-host",
+    "crates/ecom-plugin-sdk",
+    "crates/ecom-jobs",
+    "crates/ecom-test-support",
+    "ui/ecom-ui",
+    "ui/ecom-dashboard-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ecomrust/ecom-rust"
+publish = false
+
+[workspace.dependencies]
+axum = "=0.8.9"
+utoipa = { version = "=6.0.0", default-features = false, features = ["macros"] }
+utoipa-axum = "=0.3.0"
+tower = { version = "=0.5.3", features = ["util"] }
+http-body-util = "=0.1.5"
+sea-orm = { version = "=2.0.4", features = [
+    "sqlx-postgres",
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+    "macros",
+    "with-uuid",
+    "with-rust_decimal",
+    "with-json",
+    "with-time",
+] }
+sea-orm-migration = { version = "=2.0.4", features = [
+    "sqlx-postgres",
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+] }
+sqlx = { version = "=0.9.1", default-features = false }
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "net", "time"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+lettre = { version = "=0.11.27", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder"] }
+clap = { version = "=4.6.10", features = ["derive"] }
+figment = { version = "=0.11.0", features = ["toml", "env"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
+uuid = { version = "=1.30.0", features = ["v7", "serde"] }
+rust_decimal = { version = "=1.43.0", features = ["serde-with-str"] }
+argon2 = { version = "=0.6.0" }
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
+hmac = { version = "=0.12.1" }
+sha2 = { version = "=0.10.9" }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+zstd = { version = "=0.13.3", default-features = false }
+tar = { version = "=0.4.44", default-features = false }
+aes-gcm-siv = { version = "=0.12.1" }
+chrono-tz = { version = "=0.10.4", default-features = false }
+rand = { version = "=0.8.8" }
+csv = "=1.4.0"
+minijinja = { version = "=3.1.0", features = ["fuel", "serde"] }
+base64 = { version = "=0.22.1" }
+wasmtime = { version = "=52.0.1", default-features = false, features = [
+    "runtime",
+    "cranelift",
+    "std",
+    "async",
+    "component-model",
+    "pooling-allocator",
+    "anyhow",
+    "cache",
+] }
+wasmtime-wasi = { version = "=52.0.1", default-features = false, features = ["p2"] }
+wit-bindgen = "=0.64.1"
+semver = "=1.0.28"
+toml = "=0.8.23"
+async-trait = "=0.1.95"
+apalis = "=1.5.0"
+apalis-postgres = "=1.3.0"
+apalis-sqlite = "=1.5.0"
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
+leptos_router = "=0.8.17"
+futures-util = "=0.3.34"
+futures-channel = "=0.3.34"
+futures-executor = "=0.3.34"
+wasm-bindgen-futures = "=0.4.81"
+send_wrapper = "=0.6.0"

@@ -1,0 +1,15 @@
+id = "ecom.tax"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Internal tax"
+description = "Bundled internal tax provider."
+kind = "extension"
+category = "tax"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[[providers]]
+contract = "tax"
+key = "internal"
+label = "Internal tax"

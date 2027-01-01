@@ -1,0 +1,8 @@
+id = "acme.need"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Trap checkout"
+component = "component.wasm"
+
+[[extensions]]
+point = "checkout_requirement"

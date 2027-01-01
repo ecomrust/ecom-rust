@@ -1,0 +1,12 @@
+id = "ecom.fixture.email"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Fixture email"
+component = "component.wasm"
+
+[capabilities]
+smtp = ["mail.smtp"]
+
+[[providers]]
+contract = "email_delivery"
+key = "smtp"

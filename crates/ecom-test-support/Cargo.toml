@@ -1,0 +1,32 @@
+[package]
+name = "ecom-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axum = { workspace = true }
+form_urlencoded = "=1.2.3"
+hmac = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+ecom-db = { path = "../ecom-db" }
+ecom-identity = { path = "../domains/ecom-identity" }
+ecom-kernel = { path = "../ecom-kernel" }
+sea-orm = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+ecom-plugin-host = { path = "../ecom-plugin-host", optional = true }
+
+[features]
+plugin-host = ["dep:ecom-plugin-host"]
+
+[[bin]]
+name = "stripe-mock"
+path = "src/bin/stripe-mock.rs"

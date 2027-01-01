@@ -1,0 +1,28 @@
+[package]
+name = "ecom-pricing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ecom-db = { path = "../../ecom-db" }
+ecom-kernel = { path = "../../ecom-kernel" }
+ecom-types = { path = "../../ecom-types" }
+sea-orm = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+rand = { workspace = true }
+chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+ecom-test-support = { path = "../../ecom-test-support", features = ["plugin-host"] }
+tokio = { workspace = true }
+ecom-catalog = { path = "../ecom-catalog" }

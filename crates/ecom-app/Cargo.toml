@@ -1,0 +1,60 @@
+[package]
+name = "ecom-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+toml = { workspace = true }
+ecom-api = { path = "../ecom-api" }
+ecom-db = { path = "../ecom-db" }
+ecom-identity = { path = "../domains/ecom-identity" }
+ecom-inventory = { path = "../domains/ecom-inventory" }
+ecom-jobs = { path = "../ecom-jobs" }
+ecom-kernel = { path = "../ecom-kernel" }
+ecom-payments = { path = "../domains/ecom-payments" }
+ecom-platform = { path = "../domains/ecom-platform" }
+ecom-plugin-host = { path = "../ecom-plugin-host" }
+ecom-stores = { path = "../domains/ecom-stores" }
+figment = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ecom-orders = { path = "../domains/ecom-orders" }
+ecom-checkout = { path = "../domains/ecom-checkout" }
+async-trait = { workspace = true }
+ecom-test-support = { path = "../ecom-test-support", features = ["plugin-host"] }
+http-body-util = { workspace = true }
+sea-orm = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tower = { workspace = true }
+uuid = { workspace = true }
+ecom-pricing = { path = "../domains/ecom-pricing" }
+ecom-types = { path = "../ecom-types" }
+ecom-plugin-host = { path = "../ecom-plugin-host", features = ["test-fetch"] }
+ecom-api = { path = "../ecom-api" }
+axum = { workspace = true }
+serde_json = { workspace = true }
+ecom-identity = { path = "../domains/ecom-identity" }
+ecom-kernel = { path = "../ecom-kernel" }
+ecom-db = { path = "../ecom-db" }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }
+rcgen = "=0.13.2"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+rustls-pemfile = "=2.2.0"

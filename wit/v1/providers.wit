@@ -1,0 +1,264 @@
+interface tax-provider {
+  use types.{call-context, plugin-error, binding, id, money, decimal, address, purchase, date, json};
+
+  enum item-kind { line-item, fulfillment, fee, return-line, claim-line, exchange-line }
+  record taxable-item {
+    id: id,
+    kind: item-kind,
+    original-id: option<id>,
+    product-id: option<id>,
+    sku: option<string>,
+    quantity: u32,
+    amount: money,
+    discount: money,
+    tax-category-id: option<id>,
+    tax-code: option<string>,
+    destination: address,
+    origin: option<address>,
+  }
+  record exemption { reason-code: string, certificate: option<string>, country: option<string>, region: option<string> }
+  record tax-request {
+    purchase: purchase,
+    items: list<taxable-item>,
+    tax-date: date,
+    tax-identifier: option<string>,
+    exemptions: list<exemption>,
+    inclusive: bool,
+    business-entity-id: option<id>,
+    context: json,
+  }
+  record tax-line {
+    item-id: id,
+    amount: money,
+    rate: decimal,
+    label: string,
+    included: bool,
+    taxability-reason: string,
+    country: option<string>,
+    region: option<string>,
+    tax-rate-id: option<id>,
+    original-tax-line-id: option<id>,
+    data: json,
+  }
+  record item-tax { item-id: id, pre-tax-amount: money, lines: list<tax-line> }
+  record recorded-line { id: id, line: tax-line }
+  record filing { reference: option<string>, data: json }
+  record tax-code { code: string, description: string }
+
+  estimate: func(ctx: call-context, binding: binding, request: tax-request) -> result<list<item-tax>, plugin-error>;
+  commit: func(ctx: call-context, binding: binding, request: tax-request, lines: list<recorded-line>) -> result<filing, plugin-error>;
+  void: func(ctx: call-context, binding: binding, order-id: id, filing: filing) -> result<_, plugin-error>;
+  estimate-refund: func(ctx: call-context, binding: binding, request: tax-request, original: list<recorded-line>) -> result<list<item-tax>, plugin-error>;
+  refund: func(ctx: call-context, binding: binding, record-id: id, request: tax-request, credits: list<recorded-line>) -> result<filing, plugin-error>;
+  estimate-replacement: func(ctx: call-context, binding: binding, request: tax-request) -> result<list<item-tax>, plugin-error>;
+  commit-replacement: func(ctx: call-context, binding: binding, exchange-id: id, request: tax-request) -> result<filing, plugin-error>;
+  service-tax-rate: func(ctx: call-context, binding: binding, destination: address) -> result<option<decimal>, plugin-error>;
+  tax-codes: func(ctx: call-context, binding: binding, query: string) -> result<list<tax-code>, plugin-error>;
+  exemption-reasons: func(ctx: call-context, binding: binding) -> result<list<tax-code>, plugin-error>;
+}
+
+interface payment-provider {
+  use types.{call-context, plugin-error, binding, id, money, purchase, address, json, kv, timestamp};
+
+  enum initiator { customer, merchant }
+  enum failure-kind { declined, action-required, incorrect-details, source-invalid, fraud-suspected, processing-error }
+  enum outcome { succeeded, requested, failed, unknown }
+
+  record payment-source { id: option<id>, kind: string, token: option<string>, brand: option<string>, last-four: option<string>, data: json }
+  record risk { avs: option<string>, cvv: option<string> }
+  record failure { kind: failure-kind, reason-code: option<string>, message: string }
+
+  record charge-request {
+    payment-id: id,
+    payment-number: string,
+    amount: money,
+    source: option<payment-source>,
+    purchase: purchase,
+    initiator: initiator,
+    client-ip: option<string>,
+    provider-data: json,
+  }
+  record modify-request {
+    payment-id: id,
+    reference: string,
+    operation-id: id,
+    amount: option<money>,
+    source: option<payment-source>,
+    provider-data: json,
+  }
+  record payment-result {
+    outcome: outcome,
+    reference: option<string>,
+    operation-reference: option<string>,
+    failure: option<failure>,
+    risk: option<risk>,
+    source: option<payment-source>,
+    test: bool,
+    provider-data: json,
+  }
+
+  available: func(ctx: call-context, binding: binding, purchase: purchase) -> result<bool, plugin-error>;
+  authorize: func(ctx: call-context, binding: binding, request: charge-request) -> result<payment-result, plugin-error>;
+  charge: func(ctx: call-context, binding: binding, request: charge-request) -> result<payment-result, plugin-error>;
+  capture: func(ctx: call-context, binding: binding, request: modify-request) -> result<payment-result, plugin-error>;
+  void: func(ctx: call-context, binding: binding, request: modify-request) -> result<payment-result, plugin-error>;
+  refund: func(ctx: call-context, binding: binding, request: modify-request) -> result<payment-result, plugin-error>;
+  dashboard-url: func(ctx: call-context, binding: binding, reference: string) -> option<string>;
+
+  enum session-status { pending, processing, completed, failed, canceled, expired }
+  record session {
+    id: id,
+    external-id: option<string>,
+    amount: money,
+    status: session-status,
+    provider-data: json,
+  }
+  record session-request {
+    session-id: id,
+    purchase: purchase,
+    amount: money,
+    capture-immediately: bool,
+    save-for-unattended: bool,
+    return-url: option<string>,
+    client-data: json,
+  }
+  record session-state {
+    external-id: string,
+    status: session-status,
+    client-data: json,
+    provider-data: json,
+    expires-at: option<timestamp>,
+  }
+  record settlement {
+    status: session-status,
+    reference: option<string>,
+    captured: bool,
+    amount: option<money>,
+    capture-reference: option<string>,
+    source: option<payment-source>,
+    billing-address: option<address>,
+    failure: option<failure>,
+    provider-data: json,
+  }
+
+  create-session: func(ctx: call-context, binding: binding, request: session-request) -> result<session-state, plugin-error>;
+  update-session: func(ctx: call-context, binding: binding, session: session, request: session-request) -> result<session-state, plugin-error>;
+  complete-session: func(ctx: call-context, binding: binding, session: session, client-data: json) -> result<settlement, plugin-error>;
+  cancel-session: func(ctx: call-context, binding: binding, session: session) -> result<bool, plugin-error>;
+
+  record setup-session { id: id, external-id: option<string>, customer-id: id, provider-data: json }
+  create-setup-session: func(ctx: call-context, binding: binding, setup: setup-session, client-data: json) -> result<session-state, plugin-error>;
+  complete-setup-session: func(ctx: call-context, binding: binding, setup: setup-session, client-data: json) -> result<payment-source, plugin-error>;
+  remove-source: func(ctx: call-context, binding: binding, source: payment-source) -> result<_, plugin-error>;
+
+  enum session-action { captured, authorized, failed, canceled, refused, processing }
+  enum modification-action { capture-succeeded, capture-failed, void-succeeded, void-failed, refund-succeeded, refund-failed }
+  record session-event { action: session-action, session-external-id: string, settlement: settlement }
+  record modification-event { action: modification-action, reference: string, payment-reference: option<string>, provider-data: json }
+  variant payment-event { session(session-event), modification(modification-event) }
+  record webhook-batch { event-id: string, events: list<payment-event> }
+  variant webhook-result { accepted(webhook-batch), ignored, bad-signature, retry-later }
+  parse-webhook: func(ctx: call-context, binding: binding, headers: kv, body: list<u8>) -> result<webhook-result, plugin-error>;
+
+  record agent-handler { name: string, id: string, version: string, spec: string, schema: json, config: json, instruments: list<string> }
+  record agent-requirement { code: string, status: string, message: string, url: option<string> }
+  agent-handlers: func(ctx: call-context, binding: binding) -> result<list<agent-handler>, plugin-error>;
+  agent-requirements: func(ctx: call-context, binding: binding) -> result<list<agent-requirement>, plugin-error>;
+}
+
+interface delivery-rate-provider {
+  use types.{call-context, plugin-error, binding, money, parcel, date, json};
+  record rate-request { binding: binding, parcel: parcel, calculator-amount: option<money> }
+  record estimate {
+    cost: option<money>,
+    carrier: option<string>,
+    service-level: option<string>,
+    name: option<string>,
+    estimated-delivery: option<date>,
+    data: json,
+  }
+  record service { carrier: string, service: string, label: string }
+  variant service-catalog { listing(list<service>), unavailable(string), none }
+
+  estimates: func(ctx: call-context, requests: list<rate-request>) -> result<list<list<estimate>>, plugin-error>;
+  services: func(ctx: call-context, binding: binding) -> result<service-catalog, plugin-error>;
+}
+
+interface email-delivery-provider {
+  use types.{call-context, plugin-error, binding, kv};
+  record mailbox { address: string, name: option<string> }
+  record attachment { filename: string, content-type: string, body: list<u8> }
+  record message {
+    %from: mailbox,
+    to: list<mailbox>,
+    cc: list<mailbox>,
+    bcc: list<mailbox>,
+    reply-to: option<mailbox>,
+    subject: string,
+    html: option<string>,
+    text: option<string>,
+    headers: kv,
+    attachments: list<attachment>,
+    template-key: option<string>,
+  }
+  record receipt { message-id: string }
+  send: func(ctx: call-context, binding: binding, message: message) -> result<receipt, plugin-error>;
+}
+
+interface pricing-provider {
+  use types.{call-context, plugin-error, binding, id, money, currency, timestamp};
+  record pricing-context {
+    currency: currency,
+    country: option<string>,
+    market-id: option<id>,
+    channel-id: option<id>,
+    customer-id: option<id>,
+    company-id: option<id>,
+    purchase-id: option<id>,
+    at: timestamp,
+  }
+  record price-query { variant-id: id, quantity: u32 }
+  record price { amount: money, compare-at: option<money>, price-list-id: option<id> }
+  variant price-answer { priced(price), unpriced, delegate }
+  prices: func(ctx: call-context, binding: binding, context: pricing-context, items: list<price-query>) -> result<list<price-answer>, plugin-error>;
+}
+
+interface inventory-provider {
+  use types.{call-context, plugin-error, binding, id};
+  record stock-level { variant-id: id, stock-location-id: id, on-hand: s64, backorderable: bool }
+  stock-levels: func(ctx: call-context, binding: binding, variant-ids: list<id>, location: option<id>) -> result<list<stock-level>, plugin-error>;
+}
+
+interface search-provider {
+  use types.{call-context, plugin-error, binding, id, json, currency, page-request};
+  enum audience { storefront, back-office }
+  record scope {
+    audience: audience,
+    channel-id: option<id>,
+    market-id: option<id>,
+    catalog-ids: list<id>,
+    customer-id: option<id>,
+    category-id: option<id>,
+    collection-id: option<id>,
+    seller-id: option<id>,
+    locale: string,
+    currency: currency,
+    prices-hidden: bool,
+  }
+  record filter { field: string, op: string, value: json }
+  record search-request { scope: scope, query: option<string>, filters: list<filter>, sort: option<string>, page: page-request }
+  record search-result { product-ids: list<id>, total: u64, next-cursor: option<string> }
+  record facet-value { value: string, label: string, count: u64 }
+  record facet { id: string, kind: string, label: string, values: list<facet-value>, range: option<json> }
+  record sort-option { id: string, label: string }
+  record facets-result { facets: list<facet>, sorts: list<sort-option>, default-sort: string, total: u64 }
+  record custom-field-def { key: string, field-type: string, searchable: bool, sortable: bool }
+  record index-document { product-id: id, version: s64, body: json }
+
+  search: func(ctx: call-context, binding: binding, request: search-request) -> result<search-result, plugin-error>;
+  facets: func(ctx: call-context, binding: binding, request: search-request) -> result<facets-result, plugin-error>;
+  ensure-index: func(ctx: call-context, binding: binding, fields: list<custom-field-def>) -> result<_, plugin-error>;
+  index: func(ctx: call-context, binding: binding, documents: list<index-document>) -> result<_, plugin-error>;
+  remove: func(ctx: call-context, binding: binding, product-ids: list<id>) -> result<_, plugin-error>;
+  clear: func(ctx: call-context, binding: binding) -> result<_, plugin-error>;
+}

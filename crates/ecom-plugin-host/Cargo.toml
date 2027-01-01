@@ -1,0 +1,47 @@
+[package]
+name = "ecom-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+test-fetch = []
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+ecom-db = { path = "../ecom-db" }
+ecom-kernel = { path = "../ecom-kernel" }
+ed25519-dalek = { workspace = true }
+hmac = { workspace = true }
+lettre = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+sea-orm = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "sync"] }
+toml = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+
+[dev-dependencies]
+ecom-test-support = { path = "../ecom-test-support" }
+ecom-jobs = { path = "../ecom-jobs" }
+ecom-kernel = { path = "../ecom-kernel" }
+sea-orm = { workspace = true }
+tokio = { workspace = true }
+ed25519-dalek = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }
+base64 = { workspace = true }

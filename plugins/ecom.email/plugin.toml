@@ -1,0 +1,18 @@
+id = "ecom.email"
+version = "0.1.0"
+host_api = "^1.0"
+name = "SMTP email"
+description = "Bundled email delivery provider that sends through the installation's SMTP relay."
+kind = "extension"
+category = "email"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[capabilities]
+smtp = ["mail.smtp"]
+
+[[providers]]
+contract = "email_delivery"
+key = "smtp"
+label = "SMTP"

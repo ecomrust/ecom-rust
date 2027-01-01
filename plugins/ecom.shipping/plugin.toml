@@ -1,0 +1,16 @@
+id = "ecom.shipping"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Internal shipping"
+description = "Bundled delivery rate provider that prices rates from the store's calculators."
+kind = "extension"
+category = "shipping"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[[providers]]
+contract = "delivery_rate"
+key = "internal"
+label = "Internal rates"
+features = ["uses_calculator"]
