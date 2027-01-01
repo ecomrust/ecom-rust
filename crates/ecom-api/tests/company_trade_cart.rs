@@ -590,3 +590,122 @@ async fn trade_key_places_a_separate_company_cart() {
 
     let _ = shop.db;
 }
+
+#[tokio::test]
+async fn cart_list_drops_company_price_after_membership_loss() {
+    let shop = shop().await;
+    let (product, variant) = live_product(&shop, "List Lamp", "12.00").await;
+    let channel = trade_channel(&shop).await;
+    publish(&shop, product, channel).await;
+    let key = unbound_key(&shop).await;
+
+    let (status, company) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/companies",
+        &admin(&shop),
+        Some(serde_json::json!({ "name": "List Co" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{company}");
+    let company_id = company["id"].as_str().unwrap().to_string();
+    seed_catalog(
+        &shop,
+        Uuid::parse_str(&company_id).unwrap(),
+        product,
+        variant,
+    )
+    .await;
+
+    let (status, registered) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/register",
+        &trade_key(&key),
+        Some(serde_json::json!({
+            "email": "list-buyer@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{registered}");
+    let buyer_token = registered["access_token"].as_str().unwrap().to_string();
+    let (status, added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/admin/companies/{company_id}/members"),
+        &admin(&shop),
+        Some(serde_json::json!({
+            "customer_id": registered["customer_id"],
+            "role": "buyer"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{added}");
+    let member_id = added["member"]["id"].as_str().unwrap().to_string();
+
+    let mut buyer = trade_key(&key);
+    buyer.push(("authorization", format!("Bearer {buyer_token}")));
+    let (status, trade_cart) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/carts",
+        &buyer,
+        Some(serde_json::json!({ "company_id": company_id })),
+    )
+    .await;
+    assert_eq!(status, 201, "{trade_cart}");
+    let cart_id = trade_cart["id"].as_str().unwrap().to_string();
+    let mut cart_headers = buyer.clone();
+    cart_headers.push((
+        "x-ecom-cart-token",
+        trade_cart["token"].as_str().unwrap().to_string(),
+    ));
+    let (status, priced) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/items"),
+        &cart_headers,
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 6 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{priced}");
+    assert_eq!(priced["items"][0]["price"], "9.00");
+
+    let (status, removed) = call(
+        shop.app.clone(),
+        "DELETE",
+        &format!("/api/v1/admin/companies/{company_id}/members/{member_id}"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204, "{removed}");
+
+    let (status, shown) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/carts/{cart_id}"),
+        &cart_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["items"][0]["price"], "12.00");
+
+    let (status, listed) = call(
+        shop.app.clone(),
+        "GET",
+        "/api/v1/store/carts",
+        &buyer,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["data"][0]["id"].as_str(), Some(cart_id.as_str()));
+    assert_eq!(listed["data"][0]["items"][0]["price"], "12.00", "{listed}");
+    assert_eq!(listed["data"][0]["item_total"], "72.00", "{listed}");
+    assert_eq!(listed["data"][0]["total"], "72.00", "{listed}");
+
+    let _ = shop.db;
+}

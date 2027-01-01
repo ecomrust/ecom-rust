@@ -253,9 +253,15 @@ pub async fn cart_index(
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     let mut data = Vec::with_capacity(carts.len());
-    for cart in &carts {
+    for listed in &carts {
+        ecom_checkout::settle_company(&state.db, &state.kernel.ports, &ctx, listed.id)
+            .await
+            .map_err(ApiError::from_workflow)?;
         let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
-        data.push(cart_response(tx, cart, None).await?.0);
+        let cart = ecom_checkout::get(&tx, &state.kernel.ports, listed.id, false)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        data.push(cart_response(tx, &cart, None).await?.0);
     }
     Ok(Json(purchase::list(data)))
 }
