@@ -93,6 +93,13 @@ impl HostInner {
         {
             return Err(HostError::new("conflict", "plugin settings changed"));
         }
+        let manifest = self.active_manifest(plugin).await?;
+        let mut config = config.clone();
+        if let (Some(decl), Some(object)) = (manifest.config.as_ref(), config.as_object_mut()) {
+            for key in decl.secrets.iter().chain(decl.internal.iter()) {
+                object.remove(key);
+            }
+        }
         let backend = match self.pool.dialect() {
             ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
             ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
@@ -211,7 +218,7 @@ impl HostInner {
         if !can(permissions, &permission) {
             return Err(HostError::new("access_denied", "caller permission is missing"));
         }
-        Ok(json!({ "data": { "id": call.get("id").cloned().unwrap_or(Value::Null) } }))
+        Ok(call.clone())
     }
 
     pub async fn plugin_file(&self, plugin: &str, path: &str) -> Result<Option<Vec<u8>>, HostError> {
@@ -265,14 +272,33 @@ impl HostInner {
             })).collect::<Vec<_>>(),
         });
         if detail {
-            body["config"] = store
+            let mut config = store
                 .as_ref()
                 .map(|row| row.3.clone())
                 .unwrap_or(json!({}));
+            let declared = manifest.config.clone().unwrap_or_default();
+            let stored = self.secret_keys(tenant, plugin).await?;
+            if let Some(object) = config.as_object_mut() {
+                for key in &declared.secrets {
+                    object.remove(key);
+                }
+                for key in &stored {
+                    object.insert(key.clone(), json!("********"));
+                }
+            }
+            let schema = match declared.schema.as_deref() {
+                Some(path) => self
+                    .plugin_file(plugin, path)
+                    .await?
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            body["config"] = config;
             body["revision"] = json!(store.as_ref().map(|row| row.2).unwrap_or(0));
-            body["secret_keys"] = json!(self.secret_keys(tenant, plugin).await?);
-            body["config_schema"] = json!(null);
-            body["internal_keys"] = json!([]);
+            body["secret_keys"] = json!(declared.secrets);
+            body["config_schema"] = schema;
+            body["internal_keys"] = json!(declared.internal);
         }
         Ok(body)
     }
@@ -484,10 +510,83 @@ impl HostInner {
         tenant: &TenantContext,
         plugin: &str,
     ) -> Result<Vec<String>, HostError> {
-        let Some(_) = self.store_row(tenant, plugin).await? else {
+        let Some(store_plugin) = self.store_plugin_id(tenant, plugin).await? else {
             return Ok(Vec::new());
         };
-        Ok(Vec::new())
+        let db = ecom_kernel::Db::new(self.pool.clone());
+        let tx = db.begin_read(tenant).await.map_err(db_err)?;
+        let backend = backend(self);
+        let sql = match self.pool.dialect() {
+            ecom_db::Dialect::Postgres => {
+                "SELECT key FROM store_plugin_secrets WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid AND binding_ref = '' ORDER BY key"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "SELECT key FROM store_plugin_secrets WHERE store_id = ? AND store_plugin_id = ? AND binding_ref = '' ORDER BY key"
+            }
+        };
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    crate::plugin_data::uuid_val(self.pool.dialect(), tenant.store_id()),
+                    crate::plugin_data::uuid_val(self.pool.dialect(), store_plugin),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(row.try_get("", "key").map_err(db_err)?);
+        }
+        Ok(keys)
+    }
+
+    async fn store_plugin_id(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Option<Uuid>, HostError> {
+        let installation = match self.installation_uuid(plugin).await {
+            Ok(id) => id,
+            Err(_) => return Ok(None),
+        };
+        let db = ecom_kernel::Db::new(self.pool.clone());
+        let tx = db.begin_read(tenant).await.map_err(db_err)?;
+        let backend = backend(self);
+        let sql = match self.pool.dialect() {
+            ecom_db::Dialect::Postgres => {
+                "SELECT id::text AS id FROM store_plugins WHERE store_id = $1::uuid AND plugin_id = $2::uuid"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "SELECT id FROM store_plugins WHERE store_id = ? AND plugin_id = ?"
+            }
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    crate::plugin_data::uuid_val(self.pool.dialect(), tenant.store_id()),
+                    crate::plugin_data::uuid_val(self.pool.dialect(), installation),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if backend == DatabaseBackend::Postgres {
+            let id: String = row.try_get("", "id").map_err(db_err)?;
+            Ok(Some(Uuid::parse_str(&id).map_err(db_err)?))
+        } else {
+            let bytes: Vec<u8> = row.try_get("", "id").map_err(db_err)?;
+            Ok(Some(Uuid::from_slice(&bytes).map_err(db_err)?))
+        }
     }
 
     async fn installation_uuid(&self, plugin: &str) -> Result<Uuid, HostError> {

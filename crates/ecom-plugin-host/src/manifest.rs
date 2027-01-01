@@ -39,6 +39,21 @@ pub struct Manifest {
     pub permissions: Vec<PermissionDecl>,
     #[serde(default)]
     pub ui: Option<UiDecl>,
+    #[serde(default)]
+    pub config: Option<ConfigDecl>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigDecl {
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub internal: Vec<String>,
+    #[serde(default)]
+    pub public_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

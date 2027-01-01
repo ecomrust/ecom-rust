@@ -116,6 +116,9 @@ async fn get_store_plugin() {
     assert_eq!(body["plugin"], "acme.desk");
     assert!(body["capabilities"].as_array().is_some(), "{body}");
     assert!(body.get("active_version").is_some(), "{body}");
+    assert!(body.get("config_schema").is_some(), "{body}");
+    assert!(body["secret_keys"].as_array().is_some(), "{body}");
+    assert!(body["internal_keys"].as_array().is_some(), "{body}");
 }
 
 #[tokio::test]
@@ -240,4 +243,39 @@ async fn plugin_ui_data_requires_grant() {
     )
     .await;
     assert_eq!(status, 403, "{body}");
+
+    let (_db, app, token, store, host) = shop().await;
+    let mut granted = desk_package();
+    granted.manifest_toml = granted.manifest_toml.replace(
+        "[capabilities]\nstorage = true",
+        "[capabilities]\ndata = [\"read:products\"]\nstorage = true",
+    );
+    granted.manifest = parse_manifest(&granted.manifest_toml).expect("grant");
+    host.install_package_approved(granted).await.expect("install");
+    host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
+        .await
+        .expect("enable");
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/admin/products",
+        &token,
+        store,
+        Some(serde_json::json!({ "name": "Desk mug", "price": { "amount": "12.00", "currency": "USD" } })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["id"].as_str().expect("id");
+    let (status, body) = call(
+        app,
+        "POST",
+        "/api/v1/admin/plugin_ui/acme.desk/data",
+        &token,
+        store,
+        Some(serde_json::json!({ "op": "get", "resource": "products", "id": id })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["name"], "Desk mug", "{body}");
+    assert_eq!(body["data"]["price"]["amount"], "12.00", "{body}");
 }
