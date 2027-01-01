@@ -11,6 +11,7 @@ pub mod payments;
 pub mod returns;
 pub mod pricing;
 mod settings;
+pub mod store_plugins;
 pub mod webhooks;
 
 pub use catalog::*;

@@ -33,10 +33,13 @@ pub enum Route {
     Webhooks,
     Webhook,
     Imports,
+    Plugins,
+    Plugin,
+    PluginPage,
 }
 
 /// The pages listed on the settings index.
-const SETTINGS_PAGES: [Route; 7] = [
+const SETTINGS_PAGES: [Route; 8] = [
     Route::StoreSettings,
     Route::PaymentMethods,
     Route::Taxes,
@@ -44,6 +47,7 @@ const SETTINGS_PAGES: [Route; 7] = [
     Route::StockLocations,
     Route::Webhooks,
     Route::Imports,
+    Route::Plugins,
 ];
 
 impl Route {
@@ -54,8 +58,24 @@ impl Route {
     }
 
     pub fn allowed(self, permissions: &Permissions) -> bool {
+        self.allowed_page(None, permissions)
+    }
+
+    /// Plugin pages use the plugin's own permission. The path carries the plugin id,
+    /// so the shared route can refuse a caller who only holds `read_plugins`.
+    pub fn allowed_page(self, plugin: Option<&str>, permissions: &Permissions) -> bool {
+        if self == Self::PluginPage {
+            return plugin.is_some_and(|plugin| permissions.can(&format!("read_{plugin}")));
+        }
         let keys = self.keys();
         keys.is_empty() || keys.iter().any(|key| permissions.can(key))
+    }
+
+    pub fn page_permission(self, plugin: Option<&str>) -> Option<String> {
+        if self == Self::PluginPage {
+            return plugin.map(|plugin| format!("read_{plugin}"));
+        }
+        self.permission().map(str::to_string)
     }
 
     fn keys(self) -> &'static [&'static str] {
@@ -79,12 +99,15 @@ impl Route {
                 "read_webhooks",
                 "write_products",
                 "write_customers",
+                "read_plugins",
             ],
             Self::StoreSettings | Self::PaymentMethods | Self::Taxes => &["read_settings"],
             Self::Delivery => &["read_settings", "read_delivery_methods"],
             Self::DeliveryMethod => &["read_delivery_methods"],
             Self::Webhooks | Self::Webhook => &["read_webhooks"],
             Self::Imports => &["write_products", "write_customers"],
+            Self::Plugins | Self::Plugin => &["read_plugins"],
+            Self::PluginPage => &["read_plugins"],
         }
     }
 
@@ -152,6 +175,9 @@ pub fn match_path(path: &str) -> Matched {
         ["settings", "webhooks"] => (Route::Webhooks, None),
         ["settings", "webhooks", id] => (Route::Webhook, Some(*id)),
         ["settings", "imports"] => (Route::Imports, None),
+        ["settings", "plugins"] => (Route::Plugins, None),
+        ["settings", "plugins", plugin] => (Route::Plugin, Some(*plugin)),
+        ["x", plugin, ..] if !plugin.is_empty() => (Route::PluginPage, Some(*plugin)),
         _ => return Matched::NotFound,
     };
     Matched::Page {

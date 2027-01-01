@@ -428,6 +428,98 @@ pub trait PluginHost: Send + Sync {
         let _ = (plugin, surface, method, rest);
         None
     }
+
+    async fn list_store_plugins(&self, tenant: &TenantContext) -> Result<Value, PluginInvokeError> {
+        let _ = tenant;
+        Ok(json!({ "data": [] }))
+    }
+
+    async fn store_plugin_detail(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin);
+        Err(PluginInvokeError {
+            code: "plugin_not_installed",
+            message: "plugin is not installed".into(),
+        })
+    }
+
+    async fn decide_plugin_capabilities(
+        &self,
+        plugin: &str,
+        decisions: Value,
+        decided_by: &str,
+    ) -> Result<(), PluginInvokeError> {
+        let _ = (plugin, decisions, decided_by);
+        Err(PluginInvokeError::unavailable())
+    }
+
+    async fn enable_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: Option<Value>,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin, config);
+        Err(PluginInvokeError::unavailable())
+    }
+
+    async fn disable_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin);
+        Err(PluginInvokeError::unavailable())
+    }
+
+    async fn configure_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: Value,
+        revision: Option<i64>,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin, config, revision);
+        Err(PluginInvokeError::unavailable())
+    }
+
+    async fn plugin_ui(
+        &self,
+        tenant: &TenantContext,
+        permissions: &[String],
+        sandbox_origin: Option<&str>,
+        locale: &str,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, permissions, sandbox_origin, locale);
+        Ok(json!({ "generation": 0, "plugins": [] }))
+    }
+
+    async fn plugin_ui_data(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        permissions: &[String],
+        call: Value,
+    ) -> Result<Value, PluginInvokeError> {
+        let _ = (tenant, plugin, permissions, call);
+        Err(PluginInvokeError {
+            code: "access_denied",
+            message: "plugin data is unavailable".into(),
+        })
+    }
+
+    async fn plugin_screen_file(
+        &self,
+        plugin_label: &str,
+        digest: &str,
+        path: &str,
+    ) -> Option<(String, Vec<u8>)> {
+        let _ = (plugin_label, digest, path);
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -553,6 +645,93 @@ impl Plugins {
     ) -> Option<String> {
         self.inner
             .plugin_route_access(plugin, surface, method, rest)
+    }
+
+    pub async fn list_store_plugins(&self, tenant: &TenantContext) -> Result<Value, PluginInvokeError> {
+        self.inner.list_store_plugins(tenant).await
+    }
+
+    pub async fn store_plugin_detail(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner.store_plugin_detail(tenant, plugin).await
+    }
+
+    pub async fn decide_plugin_capabilities(
+        &self,
+        plugin: &str,
+        decisions: Value,
+        decided_by: &str,
+    ) -> Result<(), PluginInvokeError> {
+        self.inner
+            .decide_plugin_capabilities(plugin, decisions, decided_by)
+            .await
+    }
+
+    pub async fn enable_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: Option<Value>,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner.enable_store_plugin(tenant, plugin, config).await
+    }
+
+    pub async fn disable_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner.disable_store_plugin(tenant, plugin).await
+    }
+
+    pub async fn configure_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: Value,
+        revision: Option<i64>,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner
+            .configure_store_plugin(tenant, plugin, config, revision)
+            .await
+    }
+
+    pub async fn plugin_ui(
+        &self,
+        tenant: &TenantContext,
+        permissions: &[String],
+        sandbox_origin: Option<&str>,
+        locale: &str,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner
+            .plugin_ui(tenant, permissions, sandbox_origin, locale)
+            .await
+    }
+
+    pub async fn plugin_ui_data(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        permissions: &[String],
+        call: Value,
+    ) -> Result<Value, PluginInvokeError> {
+        self.inner
+            .plugin_ui_data(tenant, plugin, permissions, call)
+            .await
+    }
+
+    pub async fn plugin_screen_file(
+        &self,
+        plugin_label: &str,
+        digest: &str,
+        path: &str,
+    ) -> Option<(String, Vec<u8>)> {
+        self.inner
+            .plugin_screen_file(plugin_label, digest, path)
+            .await
     }
 }
 

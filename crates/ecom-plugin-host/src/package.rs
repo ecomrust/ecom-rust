@@ -270,6 +270,88 @@ pub(crate) fn archive_component(
     Ok((opened.digest, component))
 }
 
+/// Packs a signed `.ecompkg`: sorted ustar entries, `CHECKSUMS`, then `SIGNATURE`.
+pub fn pack_signed_archive(
+    files: &BTreeMap<String, Vec<u8>>,
+    publisher: &str,
+    key_id: &str,
+    secret: &[u8; 32],
+) -> Result<Vec<u8>, HostError> {
+    if files.contains_key("CHECKSUMS") || files.contains_key("SIGNATURE") {
+        return Err(HostError::new(
+            "invalid_package",
+            "package files must not include CHECKSUMS or SIGNATURE",
+        ));
+    }
+    let checksums = files
+        .iter()
+        .map(|(path, data)| format!("{}  {path}\n", digest_hex(data)))
+        .collect::<String>();
+    let digest = format!("sha256:{}", digest_hex(checksums.as_bytes()));
+    let message = format!("ecom-plugin-v1\n{publisher}\n{key_id}\n{digest}");
+    let signing = ed25519_dalek::SigningKey::from_bytes(secret);
+    let signature = ed25519_dalek::Signer::sign(&signing, message.as_bytes());
+    let envelope = serde_json::json!({
+        "alg": "ed25519",
+        "key_id": key_id,
+        "publisher": publisher,
+        "digest": digest,
+        "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+    })
+    .to_string()
+    .into_bytes();
+    let mut entries: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|(name, data)| (name.clone(), data.clone()))
+        .collect();
+    entries.push(("CHECKSUMS".into(), checksums.into_bytes()));
+    entries.push(("SIGNATURE".into(), envelope));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    pack_ustar(&entries)
+}
+
+/// Reads one regular file from a signed or unsigned archive.
+pub fn archive_file(bytes: &[u8], path: &str) -> Result<Option<Vec<u8>>, HostError> {
+    Ok(open_archive(bytes)?.files.get(path).cloned())
+}
+
+fn pack_ustar(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, HostError> {
+    let mut tar = Vec::new();
+    for (name, data) in entries {
+        if name.len() > 100 {
+            return Err(HostError::new(
+                "invalid_package",
+                "archive path is longer than 100 bytes",
+            ));
+        }
+        tar.extend_from_slice(&ustar_header(name, data.len()));
+        tar.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        tar.extend(std::iter::repeat_n(0, pad));
+    }
+    tar.extend_from_slice(&[0u8; 1024]);
+    zstd::encode_all(tar.as_slice(), 0).map_err(|e| HostError::new("invalid_package", e.to_string()))
+}
+
+fn ustar_header(name: &str, size: usize) -> [u8; 512] {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_field = format!("{size:011o}\0");
+    header[124..136].copy_from_slice(size_field.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(chk.as_bytes());
+    header
+}
+
 pub fn digest_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

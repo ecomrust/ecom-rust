@@ -186,6 +186,77 @@ pub async fn plugin_purge(plugin: &str) -> Result<(), Box<dyn std::error::Error 
     Ok(())
 }
 
+/// Rebuilds a local plugin and installs the signed package. Development only.
+pub async fn plugin_dev(
+    path: &str,
+    once: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = load_config()?;
+    if config.mode != "development" {
+        return Err("plugin dev runs only in development".into());
+    }
+    let dir = std::path::PathBuf::from(path);
+    let mut last_src = source_stamp(&dir)?;
+    let package = ecom_plugin_host::plugin_build(&dir, None)?;
+    plugin_install_with(package.to_str().unwrap(), true).await?;
+    if once {
+        return Ok(());
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let stamp = source_stamp(&dir)?;
+        if stamp == last_src {
+            continue;
+        }
+        bump_plugin_patch(&dir)?;
+        let package = ecom_plugin_host::plugin_build(&dir, None)?;
+        plugin_install_with(package.to_str().unwrap(), true).await?;
+        last_src = source_stamp(&dir)?;
+    }
+}
+
+fn source_stamp(
+    dir: &std::path::Path,
+) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for name in ["plugin.toml", "src/lib.rs", "Cargo.toml"] {
+        let path = dir.join(name);
+        if path.is_file() {
+            std::fs::read(&path)?.hash(&mut hasher);
+        }
+    }
+    Ok(hasher.finish())
+}
+
+fn bump_plugin_patch(
+    dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let path = dir.join("plugin.toml");
+    let text = std::fs::read_to_string(&path)?;
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(version) = line.strip_prefix("version = \"") {
+            let version = version.trim_end_matches('"');
+            let parts: Vec<&str> = version.split('.').collect();
+            let patch = parts
+                .get(2)
+                .and_then(|part| part.parse::<u64>().ok())
+                .unwrap_or(0)
+                + 1;
+            if parts.len() >= 3 {
+                let bumped = format!("{}.{}.{patch}", parts[0], parts[1]);
+                out.push_str(&format!("version = \"{bumped}\"\n"));
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
 pub async fn plugin_policy(
     plugin: &str,
     point: &str,
@@ -259,6 +330,18 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         load_publisher_keys(&pool, &config).await?;
         host.ensure_default_bundled().await?;
         host.reload_installed().await?;
+        if config.mode == "development" {
+            let poll = host.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if ecom_kernel::sqlite_tx_held() {
+                        continue;
+                    }
+                    let _ = poll.reload_installed().await;
+                }
+            });
+        }
         let db = ecom_kernel::Db::new(pool.clone());
         let plugins = std::sync::Arc::new(host.plugins());
         let ports = commerce_ports(db.clone(), plugins.clone());
@@ -272,8 +355,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let _ = kernel.plugins.snapshot();
         kernel_for_jobs = Some(kernel.clone());
+        let mut settings = secrets.settings.clone();
+        settings.sandbox_origin = config.portals.sandbox_origin.clone();
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
-            .with_settings(secrets.settings.clone());
+            .with_settings(settings);
         api = Some(state);
         setup = Some((db, secrets));
     }

@@ -119,6 +119,8 @@ pub const FOUNDATION_ADMIN_KEYS: &[&str] = &[
     "write_refunds",
     "read_webhooks",
     "write_webhooks",
+    "read_plugins",
+    "write_plugins",
 ];
 
 pub fn admin_role_permissions() -> PermissionSet {

@@ -26,3 +26,9 @@ extension-route = []
 extension-job = []
 extension-calculator = []
 extension-checkout = []
+test = []
+
+[[test]]
+name = "fake_host"
+path = "tests/fake_host.rs"
+required-features = ["test"]

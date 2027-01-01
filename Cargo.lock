@@ -1696,6 +1696,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ecom-app",
+ "ecom-plugin-host",
+ "serde_json",
  "tokio",
 ]
 
@@ -1927,6 +1929,7 @@ dependencies = [
  "ed25519-dalek",
  "hmac 0.12.1",
  "lettre",
+ "rand 0.8.8",
  "reqwest",
  "sea-orm",
  "semver",

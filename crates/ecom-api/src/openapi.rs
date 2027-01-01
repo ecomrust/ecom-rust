@@ -238,6 +238,14 @@ struct StoreApiDoc;
         crate::surfaces::admin::pricing::fees_show,
         crate::surfaces::admin::pricing::fees_update,
         crate::surfaces::admin::pricing::fees_destroy,
+        crate::surfaces::admin::store_plugins::store_plugins_index,
+        crate::surfaces::admin::store_plugins::store_plugins_show,
+        crate::surfaces::admin::store_plugins::store_plugins_capabilities,
+        crate::surfaces::admin::store_plugins::store_plugins_enable,
+        crate::surfaces::admin::store_plugins::store_plugins_disable,
+        crate::surfaces::admin::store_plugins::store_plugins_config,
+        crate::surfaces::admin::store_plugins::plugin_ui,
+        crate::surfaces::admin::store_plugins::plugin_ui_data,
     )
 )]
 struct AdminApiDoc;
