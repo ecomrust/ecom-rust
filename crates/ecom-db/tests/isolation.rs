@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 104] = [
+const TENANT_TABLES: [&str; 105] = [
     "channels",
     "markets",
     "outbox_events",
@@ -108,6 +108,7 @@ const TENANT_TABLES: [&str; 104] = [
     "catalog_assignments",
     "catalog_quantity_rules",
     "price_lists",
+    "channel_customer_groups",
 ];
 
 fn require_postgres_isolation() {
@@ -626,6 +627,10 @@ async fn seed_commerce_rows(
              VALUES ('{address_id}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, '{customer_id}'::uuid, now(), now())"
         ),
         format!(
+            "INSERT INTO channel_customer_groups (id, store_id, channel_id, customer_group_id, created_at, updated_at) \
+             VALUES ('{cart_id}'::uuid, '{store}'::uuid, '{channel_id}'::uuid, '{customer_id}'::uuid, now(), now())"
+        ),
+        format!(
             "INSERT INTO companies (id, store_id, parent_id, root_id, depth, name, kind, po_number_required, created_at, updated_at) \
              VALUES ('{location_id}'::uuid, '{store}'::uuid, NULL, '{location_id}'::uuid, 1, 'Acme {tag}', 'company', false, now(), now())"
         ),
@@ -783,7 +788,7 @@ async fn cross_store_raw_sql_returns_zero() {
 async fn force_rls_on_products_and_payments() {
     require_postgres_isolation();
     let db = TestDb::new().await;
-    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports", "customer_groups", "customer_group_members", "companies", "company_paths", "invitations", "tax_identifiers", "tax_exemption_reasons", "tax_exemption_certificates", "catalogs", "catalog_products", "catalog_assignments", "catalog_quantity_rules", "price_lists"] {
+    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports", "customer_groups", "customer_group_members", "channel_customer_groups", "companies", "company_paths", "invitations", "tax_identifiers", "tax_exemption_reasons", "tax_exemption_certificates", "catalogs", "catalog_products", "catalog_assignments", "catalog_quantity_rules", "price_lists"] {
         let row = db
             .db()
             .conn()
@@ -866,7 +871,7 @@ async fn orders_and_payments_stay_in_store() {
     .await
     .expect("set store A");
 
-    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports", "customer_groups", "customer_group_members", "companies", "company_paths", "invitations", "tax_identifiers", "tax_exemption_reasons", "tax_exemption_certificates", "catalogs", "catalog_products", "catalog_assignments", "catalog_quantity_rules", "price_lists"] {
+    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports", "customer_groups", "customer_group_members", "channel_customer_groups", "companies", "company_paths", "invitations", "tax_identifiers", "tax_exemption_reasons", "tax_exemption_certificates", "catalogs", "catalog_products", "catalog_assignments", "catalog_quantity_rules", "price_lists"] {
         let foreign = count_sql(
             &txn,
             &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),

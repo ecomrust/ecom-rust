@@ -10,6 +10,7 @@ pub mod catalogs;
 pub mod categories;
 pub mod category_paths;
 pub mod category_publications;
+pub mod channel_customer_groups;
 pub mod channels;
 pub mod companies;
 pub mod company_paths;

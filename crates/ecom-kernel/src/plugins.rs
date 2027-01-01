@@ -283,6 +283,7 @@ impl CoreServices for PortServices {
                 tenant,
                 &SearchRequest {
                     query: query.to_string(),
+                    prices_hidden: false,
                 },
             )
             .await?

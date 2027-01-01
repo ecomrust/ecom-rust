@@ -60,7 +60,7 @@ impl SearchPort for DatabaseSearch {
                                 "catalog_ids": [],
                                 "locale": "en",
                                 "currency": "USD",
-                                "prices_hidden": false,
+                                "prices_hidden": req.prices_hidden,
                             },
                             "query": req.query,
                             "filters": [],

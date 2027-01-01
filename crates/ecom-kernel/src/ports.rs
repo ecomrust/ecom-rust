@@ -329,6 +329,7 @@ pub mod dto {
     #[derive(Clone, Debug)]
     pub struct SearchRequest {
         pub query: String,
+        pub prices_hidden: bool,
     }
 
     #[derive(Clone, Debug)]
