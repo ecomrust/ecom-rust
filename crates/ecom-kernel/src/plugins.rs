@@ -491,8 +491,9 @@ pub trait PluginHost: Send + Sync {
         tenant: &TenantContext,
         permissions: &[String],
         sandbox_origin: Option<&str>,
+        locale: &str,
     ) -> Result<Value, PluginInvokeError> {
-        let _ = (tenant, permissions, sandbox_origin);
+        let _ = (tenant, permissions, sandbox_origin, locale);
         Ok(json!({ "generation": 0, "plugins": [] }))
     }
 
@@ -703,9 +704,10 @@ impl Plugins {
         tenant: &TenantContext,
         permissions: &[String],
         sandbox_origin: Option<&str>,
+        locale: &str,
     ) -> Result<Value, PluginInvokeError> {
         self.inner
-            .plugin_ui(tenant, permissions, sandbox_origin)
+            .plugin_ui(tenant, permissions, sandbox_origin, locale)
             .await
     }
 

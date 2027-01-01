@@ -4,6 +4,7 @@ mod files;
 mod idempotency;
 mod middleware;
 mod openapi;
+mod plugin_data;
 mod purchase;
 mod query;
 mod routing;

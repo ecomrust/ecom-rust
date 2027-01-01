@@ -2,7 +2,7 @@
   "panels": [
     {
       "id": "desk.panel",
-      "label": "Desk",
+      "label": "@desk.panel",
       "permission": "read_acme.desk",
       "slot": "product.form.main",
       "settings_group": "Developer",

@@ -138,6 +138,7 @@ impl HostInner {
         tenant: &TenantContext,
         permissions: &[String],
         sandbox_origin: Option<&str>,
+        locale: &str,
     ) -> Result<Value, HostError> {
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let listed = self.list_store_plugins(tenant).await?;
@@ -151,6 +152,7 @@ impl HostInner {
             let Some(ui) = manifest.ui.as_ref() else {
                 continue;
             };
+            let strings = self.locale_strings(plugin, locale).await?;
             let contributions = self
                 .plugin_file(plugin, ui.contributions.as_deref().unwrap_or(""))
                 .await
@@ -158,7 +160,8 @@ impl HostInner {
                 .flatten()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .unwrap_or(json!({}));
-            let contributions = filter_contributions(contributions, permissions);
+            let mut contributions = filter_contributions(contributions, permissions);
+            resolve_labels(&mut contributions, &strings);
             let mut screens = Vec::new();
             if let Some(origin) = sandbox_origin {
                 let label = plugin_label(plugin);
@@ -177,16 +180,89 @@ impl HostInner {
                     }
                 }
             }
+            let used = used_routes(&contributions);
+            let mut routes = serde_json::Map::new();
+            for route in &manifest.routes {
+                if route.surface != ui.portal {
+                    continue;
+                }
+                let allowed = route
+                    .permission
+                    .as_deref()
+                    .is_none_or(|permission| can(permissions, permission));
+                if !allowed {
+                    continue;
+                }
+                if screens.is_empty() && !used.contains(&route.id) {
+                    continue;
+                }
+                routes.insert(
+                    route.id.clone(),
+                    json!({
+                        "method": route.method,
+                        "path": route.path,
+                        "permission": route.permission,
+                    }),
+                );
+            }
+            let grants = self.active_grants(plugin).await?;
+            let data_scopes = grants
+                .iter()
+                .filter(|(kind, _)| kind == "data")
+                .filter_map(|(_, value)| value.split_once(':').map(|(_, scope)| scope.to_string()))
+                .collect::<Vec<_>>();
             plugins.push(json!({
                 "plugin": plugin,
                 "version": item["version"],
                 "name": item["name"],
                 "status": item["status"],
                 "contributions": contributions,
+                "routes": routes,
                 "screens": screens,
+                "strings": strings,
+                "data_scopes": data_scopes,
             }));
         }
         Ok(json!({ "generation": generation, "plugins": plugins }))
+    }
+
+    async fn locale_strings(
+        &self,
+        plugin: &str,
+        locale: &str,
+    ) -> Result<serde_json::Map<String, Value>, HostError> {
+        let mut strings = self.read_locale(plugin, "en").await?;
+        if locale != "en" {
+            for (key, value) in self.read_locale(plugin, locale).await? {
+                strings.insert(key, value);
+            }
+        }
+        Ok(strings)
+    }
+
+    async fn read_locale(
+        &self,
+        plugin: &str,
+        locale: &str,
+    ) -> Result<serde_json::Map<String, Value>, HostError> {
+        if locale.is_empty()
+            || locale.contains("..")
+            || !locale
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Ok(serde_json::Map::new());
+        }
+        let Some(bytes) = self
+            .plugin_file(plugin, &format!("locales/{locale}.json"))
+            .await?
+        else {
+            return Ok(serde_json::Map::new());
+        };
+        Ok(serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default())
     }
 
     pub async fn plugin_ui_data(
@@ -209,9 +285,13 @@ impl HostInner {
             .and_then(Value::as_str)
             .ok_or_else(|| HostError::new("invalid_package", "resource is required"))?;
         let write = matches!(op, "create" | "update" | "delete");
-        let grant = format!("{}:{resource}", if write { "write" } else { "read" });
+        let read_grant = format!("read:{resource}");
+        let write_grant = format!("write:{resource}");
         let grants = self.active_grants(plugin).await?;
-        if !grants.iter().any(|(kind, value)| kind == "data" && value == &grant) {
+        let granted = grants.iter().any(|(kind, value)| {
+            kind == "data" && (value == &write_grant || (!write && value == &read_grant))
+        });
+        if !granted {
             return Err(HostError::new("capability_denied", "plugin data grant is missing"));
         }
         let permission = format!("{}{resource}", if write { "write_" } else { "read_" });
@@ -235,6 +315,44 @@ impl HostInner {
         let unpacked = dir.join(path);
         if unpacked.is_file() {
             return Ok(Some(fs::read(unpacked).map_err(io_err)?));
+        }
+        if let Some(source) = self.active_source_dir(plugin).await? {
+            let file = source.join(path);
+            if file.is_file() {
+                return Ok(Some(fs::read(file).map_err(io_err)?));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn active_source_dir(&self, plugin: &str) -> Result<Option<std::path::PathBuf>, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = if backend == DatabaseBackend::Postgres {
+            "SELECT v.source_kind AS source_kind, v.source_ref AS source_ref \
+             FROM plugin_versions v JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.status = 'active'"
+        } else {
+            "SELECT v.source_kind AS source_kind, v.source_ref AS source_ref \
+             FROM plugin_versions v JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.status = 'active'"
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+            .await
+            .map_err(db_err)?;
+        tx.rollback().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let kind: String = row.try_get("", "source_kind").unwrap_or_default();
+        let source: String = row.try_get("", "source_ref").unwrap_or_default();
+        if kind == "file" {
+            let dir = std::path::PathBuf::from(source);
+            if dir.is_dir() {
+                return Ok(Some(dir));
+            }
         }
         Ok(None)
     }
@@ -654,6 +772,47 @@ fn base32(bytes: &[u8]) -> String {
         out.push(ALPHABET[((bits << (5 - nbits)) & 31) as usize] as char);
     }
     out
+}
+
+fn used_routes(value: &Value) -> std::collections::BTreeSet<String> {
+    let mut used = std::collections::BTreeSet::new();
+    let Some(map) = value.as_object() else {
+        return used;
+    };
+    for rows in map.values() {
+        if let Some(list) = rows.as_array() {
+            for row in list {
+                if let Some(route) = row.get("route").and_then(Value::as_str) {
+                    used.insert(route.to_string());
+                }
+            }
+        }
+    }
+    used
+}
+
+fn resolve_labels(value: &mut Value, strings: &serde_json::Map<String, Value>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if key == "label" {
+                    if let Some(text) = child.as_str().and_then(|label| label.strip_prefix('@')) {
+                        if let Some(resolved) = strings.get(text).and_then(Value::as_str) {
+                            *child = Value::String(resolved.to_string());
+                        }
+                    }
+                } else {
+                    resolve_labels(child, strings);
+                }
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                resolve_labels(row, strings);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn filter_contributions(mut value: Value, permissions: &[String]) -> Value {

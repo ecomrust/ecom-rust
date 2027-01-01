@@ -3,6 +3,7 @@ use crate::middleware::RequestAuth;
 use crate::state::AppState;
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::response::IntoResponse;
 use sea_orm::ConnectionTrait;
 use serde_json::Value;
 
@@ -218,25 +219,56 @@ pub async fn store_plugins_config(
 pub async fn plugin_ui(
     State(state): State<AppState>,
     req: axum::extract::Request,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
     let ctx = tenant(&req)?;
     let auth = req
         .extensions()
         .get::<RequestAuth>()
         .cloned()
         .ok_or_else(ApiError::internal)?;
+    let locale = crate::query::query_value(&crate::query::query_pairs(&req), "locale")
+        .unwrap_or("en")
+        .to_string();
     let permissions: Vec<String> = auth.permissions.keys().map(str::to_string).collect();
-    state
+    let body = state
         .kernel
         .plugins
         .plugin_ui(
             &ctx,
             &permissions,
             state.settings.sandbox_origin.as_deref(),
+            &locale,
         )
         .await
-        .map(Json)
-        .map_err(map_plugin)
+        .map_err(map_plugin)?;
+    let etag = plugin_ui_etag(
+        body.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        &locale,
+        &permissions,
+    );
+    let mut response = Json(body).into_response();
+    response.headers_mut().insert(
+        axum::http::header::ETAG,
+        axum::http::HeaderValue::from_str(&etag).map_err(|_| ApiError::internal())?,
+    );
+    Ok(response)
+}
+
+fn plugin_ui_etag(generation: u64, locale: &str, permissions: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut keys = permissions.to_vec();
+    keys.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(generation.to_string().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(locale.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(keys.join(",").as_bytes());
+    format!("\"{}\"", hex(&hasher.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub async fn plugin_ui_data(
@@ -262,13 +294,7 @@ pub async fn plugin_ui_data(
         .plugin_ui_data(&ctx, &plugin, &permissions, parsed.clone())
         .await
         .map_err(map_plugin)?;
-    let result = read_plugin_data(&state, &ctx, &parsed).await?;
-    if matches!(
-        parsed.get("op").and_then(Value::as_str),
-        Some("create" | "update" | "delete")
-    ) {
-        mark_claim(&state, &ctx, claim).await?;
-    }
+    let result = crate::plugin_data::run(&state, &ctx, claim, &parsed).await?;
     Ok(Json(result))
 }
 
@@ -418,135 +444,6 @@ async fn store_plugin_row(
 
 fn tx_is_text(row: &sea_orm::QueryResult) -> bool {
     row.try_get::<String>("", "id").is_ok()
-}
-
-async fn read_plugin_data(
-    state: &AppState,
-    ctx: &ecom_kernel::TenantContext,
-    call: &Value,
-) -> Result<Value, ApiError> {
-    let op = call.get("op").and_then(Value::as_str).unwrap_or("get");
-    let resource = call
-        .get("resource")
-        .and_then(Value::as_str)
-        .ok_or_else(ApiError::validation)?;
-    if !matches!(op, "get" | "list") {
-        return Err(ApiError::validation());
-    }
-    let tx = state
-        .db
-        .begin_read(ctx)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    let body = match (op, resource) {
-        ("get", "products") => {
-            let id = record_id(call)?;
-            let product = ecom_catalog::get_product(&tx, &state.kernel.ports, id)
-                .await
-                .map_err(ApiError::from_workflow)?;
-            json_record(product_json(&product))
-        }
-        ("list", "products") => {
-            let products = ecom_catalog::list_products(&tx, &state.kernel.ports, None)
-                .await
-                .map_err(ApiError::from_workflow)?;
-            serde_json::json!({ "data": products.iter().map(product_json).collect::<Vec<_>>() })
-        }
-        ("get", "orders") => {
-            let id = record_id(call)?;
-            let order = ecom_orders::admin_order(&tx, &state.kernel.ports, id)
-                .await
-                .map_err(ApiError::from_workflow)?;
-            json_record(order_json(&order))
-        }
-        ("list", "orders") => {
-            let orders = ecom_orders::admin_list_orders(&tx, &state.kernel.ports)
-                .await
-                .map_err(ApiError::from_workflow)?;
-            serde_json::json!({ "data": orders.iter().map(order_json).collect::<Vec<_>>() })
-        }
-        ("get", "customers") => {
-            let id = record_id(call)?;
-            let customer = ecom_customers::show(&tx, id)
-                .await
-                .map_err(ApiError::from_workflow)?;
-            json_record(customer_json(&customer))
-        }
-        ("list", "customers") => {
-            let (customers, next) = ecom_customers::list(&tx, "", None, 50)
-                .await
-                .map_err(ApiError::from_workflow)?;
-            serde_json::json!({
-                "data": customers.iter().map(customer_json).collect::<Vec<_>>(),
-                "next_cursor": next,
-            })
-        }
-        _ => {
-            tx.commit().await.map_err(|_| ApiError::internal())?;
-            return Err(ApiError::validation());
-        }
-    };
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(body)
-}
-
-fn json_record(record: Value) -> Value {
-    serde_json::json!({ "data": record })
-}
-
-fn record_id(call: &Value) -> Result<uuid::Uuid, ApiError> {
-    call.get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .ok_or_else(ApiError::validation)
-}
-
-fn product_json(product: &ecom_catalog::ProductView) -> Value {
-    serde_json::json!({
-        "id": product.id,
-        "name": product.name,
-        "slug": product.slug,
-        "description": product.description,
-        "status": product.status,
-        "default_variant_id": product.default_variant_id,
-        "category_ids": product.category_ids,
-        "price": product.price.as_ref().map(|price| serde_json::json!({
-            "amount": price.amount,
-            "currency": price.currency,
-        })),
-        "created_at": product.created_at,
-        "updated_at": product.updated_at,
-    })
-}
-
-fn order_json(order: &ecom_orders::OrderBody) -> Value {
-    serde_json::json!({
-        "id": order.id,
-        "number": order.number,
-        "status": order.status,
-        "payment_status": order.payment_status,
-        "fulfillment_status": order.fulfillment_status,
-        "email": order.email,
-        "currency": order.currency,
-        "total": order.total,
-        "created_at": order.created_at,
-    })
-}
-
-fn customer_json(customer: &ecom_customers::Customer) -> Value {
-    serde_json::json!({
-        "id": customer.id,
-        "email": customer.email,
-        "first_name": customer.first_name,
-        "last_name": customer.last_name,
-        "full_name": customer.full_name,
-        "phone": customer.phone,
-        "orders_count": customer.orders_count,
-        "total_spent": customer.total_spent,
-        "currency": customer.currency,
-        "created_at": customer.created_at,
-        "updated_at": customer.updated_at,
-    })
 }
 
 fn backend(dialect: ecom_db::Dialect) -> sea_orm::DatabaseBackend {

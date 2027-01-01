@@ -699,9 +699,10 @@ impl PluginHost for Host {
         tenant: &TenantContext,
         permissions: &[String],
         sandbox_origin: Option<&str>,
+        locale: &str,
     ) -> Result<serde_json::Value, PluginInvokeError> {
         self.inner
-            .plugin_ui(tenant, permissions, sandbox_origin)
+            .plugin_ui(tenant, permissions, sandbox_origin, locale)
             .await
             .map_err(host_invoke)
     }

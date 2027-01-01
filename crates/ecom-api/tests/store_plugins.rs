@@ -89,6 +89,31 @@ async fn call(
     (status, json)
 }
 
+async fn call_etag(
+    app: axum::Router,
+    uri: &str,
+    token: &str,
+    store: uuid::Uuid,
+) -> (u16, Option<String>, serde_json::Value) {
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-ecom-store-id", store.to_string())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, etag, json)
+}
+
 #[tokio::test]
 async fn list_store_plugins() {
     let (_db, app, token, store, host) = shop().await;
@@ -225,6 +250,36 @@ async fn plugin_ui_filters_permissions() {
 }
 
 #[tokio::test]
+async fn plugin_ui_includes_routes_locale_and_etag() {
+    let (_db, app, token, store, host) = shop().await;
+    host.install_package_approved(desk_package())
+        .await
+        .expect("install");
+    host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
+        .await
+        .expect("enable");
+    let (status, etag, body) = call_etag(
+        app.clone(),
+        "/api/v1/admin/plugin_ui?locale=de",
+        &token,
+        store,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(etag.as_deref().is_some_and(|value| value.len() > 2), "{etag:?}");
+    let plugin = body["plugins"]
+        .as_array()
+        .and_then(|plugins| plugins.iter().find(|plugin| plugin["plugin"] == "acme.desk"))
+        .cloned()
+        .expect("plugin");
+    assert_eq!(plugin["routes"]["ping"]["path"], "/ping", "{plugin}");
+    assert_eq!(plugin["strings"]["desk.panel"], "Schreibtisch", "{plugin}");
+    assert_eq!(plugin["contributions"]["panels"][0]["label"], "Schreibtisch", "{plugin}");
+    let (_, other, _) = call_etag(app, "/api/v1/admin/plugin_ui?locale=en", &token, store).await;
+    assert_ne!(etag, other);
+}
+
+#[tokio::test]
 async fn plugin_ui_data_requires_grant() {
     let (_db, app, token, store, host) = shop().await;
     host.install_package_approved(desk_package())
@@ -278,4 +333,46 @@ async fn plugin_ui_data_requires_grant() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["name"], "Desk mug", "{body}");
     assert_eq!(body["data"]["price"]["amount"], "12.00", "{body}");
+}
+
+#[tokio::test]
+async fn plugin_ui_data_runs_granted_write_and_category() {
+    let (_db, app, token, store, host) = shop().await;
+    let mut granted = desk_package();
+    granted.manifest_toml = granted.manifest_toml.replace(
+        "[capabilities]\nstorage = true",
+        "[capabilities]\ndata = [\"write:products\", \"read:categories\"]\nstorage = true",
+    );
+    granted.manifest = parse_manifest(&granted.manifest_toml).expect("grant");
+    host.install_package_approved(granted).await.expect("install");
+    host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
+        .await
+        .expect("enable");
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/admin/plugin_ui/acme.desk/data",
+        &token,
+        store,
+        Some(serde_json::json!({
+            "op": "create",
+            "resource": "products",
+            "body": { "name": "Desk lamp", "price": { "amount": "12.00", "currency": "USD" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["data"]["name"], "Desk lamp", "{created}");
+    assert_eq!(created["data"]["price"]["amount"], "12.00", "{created}");
+    let (status, categories) = call(
+        app,
+        "POST",
+        "/api/v1/admin/plugin_ui/acme.desk/data",
+        &token,
+        store,
+        Some(serde_json::json!({ "op": "list", "resource": "categories" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{categories}");
+    assert!(categories["data"].as_array().is_some(), "{categories}");
 }
