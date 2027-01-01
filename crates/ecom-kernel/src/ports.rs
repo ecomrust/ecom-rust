@@ -700,14 +700,51 @@ pub mod dto {
         pub items: Vec<(String, i32)>,
     }
 
-    /// Marketplace company surface. Left unset until that phase.
-    pub trait CompanyPort: Send + Sync {}
+    #[derive(Clone, Debug)]
+    pub struct CompanyInfo {
+        pub id: Uuid,
+        pub name: String,
+        pub kind: String,
+        pub parent_id: Option<Uuid>,
+        pub root_id: Uuid,
+        pub depth: i32,
+        pub po_number_required: bool,
+        pub legal_entity_id: Uuid,
+    }
 
     /// Marketplace seller surface. Left unset until that phase.
     pub trait SellerPort: Send + Sync {}
 }
 
 use dto::*;
+
+/// Company tree, standing, and purchase checks.
+#[async_trait::async_trait]
+pub trait CompanyPort: Send + Sync {
+    async fn company(&self, tx: &Tx, id: Uuid) -> Result<CompanyInfo, WorkflowError>;
+    async fn ancestors(&self, tx: &Tx, id: Uuid) -> Result<Vec<Uuid>, WorkflowError>;
+    async fn legal_entity(&self, tx: &Tx, id: Uuid) -> Result<Uuid, WorkflowError>;
+    async fn lock_tree(&self, tx: &mut Tx, id: Uuid) -> Result<Uuid, WorkflowError>;
+    async fn sole_standing(
+        &self,
+        tx: &mut Tx,
+        customer: Uuid,
+    ) -> Result<Option<Uuid>, WorkflowError>;
+    async fn purchasable_by(
+        &self,
+        tx: &mut Tx,
+        id: Uuid,
+        customer: Uuid,
+    ) -> Result<bool, WorkflowError>;
+    async fn purchasable_by_read(
+        &self,
+        tx: &Tx,
+        id: Uuid,
+        customer: Uuid,
+    ) -> Result<bool, WorkflowError>;
+    async fn is_member(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError>;
+    async fn po_number_required(&self, tx: &Tx, id: Uuid) -> Result<bool, WorkflowError>;
+}
 
 #[async_trait::async_trait]
 pub trait StorePort: Send + Sync {

@@ -49,6 +49,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::category_show,
         )
+        .post(
+            "/company_invitations/accept",
+            Access::Customer,
+            surfaces::store::company_invitation_accept,
+        )
         .post("/auth/register", Access::Storefront, surfaces::store::auth::auth_register)
         .post("/auth/login", Access::Storefront, surfaces::store::auth::auth_login)
         .post("/auth/refresh", Access::Storefront, surfaces::store::auth::auth_refresh)
@@ -560,6 +565,101 @@ pub fn build_router(state: AppState) -> Router {
             "/customers/{id}",
             Access::Permission(PermissionKey::from_static("write_customers")),
             surfaces::admin::customers::customers_destroy,
+        )
+        .get(
+            "/companies",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::companies_index,
+        )
+        .post(
+            "/companies",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::companies_create,
+        )
+        .get(
+            "/companies/{id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::companies_show,
+        )
+        .patch(
+            "/companies/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::companies_update,
+        )
+        .delete(
+            "/companies/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::companies_destroy,
+        )
+        .get(
+            "/companies/{id}/members",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::members_index,
+        )
+        .post(
+            "/companies/{id}/members",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::members_create,
+        )
+        .patch(
+            "/companies/{id}/members/{member_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::members_update,
+        )
+        .delete(
+            "/companies/{id}/members/{member_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::members_destroy,
+        )
+        .get(
+            "/companies/{id}/invitations",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::invitations_index,
+        )
+        .post(
+            "/companies/{id}/invitations/{invitation_id}/resend",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::invitations_resend,
+        )
+        .delete(
+            "/companies/{id}/invitations/{invitation_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::invitations_destroy,
+        )
+        .get(
+            "/companies/{id}/tax_identifiers",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::tax_identifiers_index,
+        )
+        .post(
+            "/companies/{id}/tax_identifiers",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::tax_identifiers_create,
+        )
+        .delete(
+            "/companies/{id}/tax_identifiers/{identifier_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::tax_identifiers_destroy,
+        )
+        .get(
+            "/tax_exemption_reasons",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::reasons_index,
+        )
+        .post(
+            "/tax_exemption_reasons",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::reasons_create,
+        )
+        .get(
+            "/companies/{id}/tax_exemption_certificates",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::certificates_index,
+        )
+        .post(
+            "/companies/{id}/tax_exemption_certificates",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::certificates_create,
         )
         .get(
             "/customers/{id}/addresses",

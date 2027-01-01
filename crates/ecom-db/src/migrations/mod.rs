@@ -42,6 +42,7 @@ mod m20261231_000101_plugin_publisher_keys;
 mod m20261231_000102_plugin_data;
 mod m20261231_000103_plugin_failure_policy;
 mod m20270101_000104_b2b;
+mod m20270101_000105_company_memberships;
 
 use sea_orm_migration::prelude::*;
 use sha2::{Digest, Sha256};
@@ -96,6 +97,7 @@ const MIGRATION_SOURCES: &[&str] = &[
     include_str!("m20261231_000102_plugin_data.rs"),
     include_str!("m20261231_000103_plugin_failure_policy.rs"),
     include_str!("m20270101_000104_b2b.rs"),
+    include_str!("m20270101_000105_company_memberships.rs"),
 ];
 
 /// Identifies the migration set a template database was built from.
@@ -168,6 +170,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261231_000102_plugin_data::Migration),
             Box::new(m20261231_000103_plugin_failure_policy::Migration),
             Box::new(m20270101_000104_b2b::Migration),
+            Box::new(m20270101_000105_company_memberships::Migration),
         ]
     }
 }

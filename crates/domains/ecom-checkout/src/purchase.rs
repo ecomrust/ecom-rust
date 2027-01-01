@@ -46,7 +46,7 @@ pub async fn update_item(
             variant_id,
             wanted.max(1),
             cart.customer_id,
-            cart.company_id,
+            crate::price_company(tx, ports, cart.customer_id, cart.company_id).await?,
         )
         .await?;
         if crate::stock_short(tx, cart_id, variant_id, wanted, true).await? {
@@ -63,7 +63,7 @@ pub async fn update_item(
                     &cart.currency,
                     wanted.max(1),
                     cart.customer_id,
-                    cart.company_id,
+                    crate::price_company(tx, ports, cart.customer_id, cart.company_id).await?,
                 ),
                 variant_id,
                 wanted.max(1),
@@ -117,7 +117,7 @@ pub async fn update_item(
             variant_id,
             wanted.max(1),
             cart.customer_id,
-            cart.company_id,
+            crate::price_company(tx, ports, cart.customer_id, cart.company_id).await?,
         )
         .await
         {

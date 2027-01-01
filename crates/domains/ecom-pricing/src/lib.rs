@@ -1,6 +1,7 @@
 //! Base prices in the store currency and promotions.
 
 mod catalog;
+mod exemptions;
 mod discounts;
 mod promotions;
 mod sql;
@@ -28,6 +29,7 @@ use ecom_kernel::ports::dto::{
 pub use promotions::*;
 pub use sql::{Page, Paging};
 use sql::{Query, Result, all, args, begin_write, exec, get, id, one};
+pub use exemptions::*;
 pub use stored_value::*;
 pub use tax::*;
 pub use totals::*;

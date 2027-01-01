@@ -67,6 +67,7 @@ pub enum Arg {
     Id(Uuid),
     Int(i32),
     OptId(Option<Uuid>),
+    OptText(Option<String>),
     Money(rust_decimal::Decimal),
 }
 
@@ -89,6 +90,11 @@ impl From<Uuid> for Arg {
 impl From<i32> for Arg {
     fn from(v: i32) -> Self {
         Arg::Int(v)
+    }
+}
+impl From<Option<String>> for Arg {
+    fn from(v: Option<String>) -> Self {
+        Arg::OptText(v)
     }
 }
 
@@ -123,6 +129,7 @@ pub fn query(tx: &ecom_kernel::Tx, sql: &str, args: Vec<Arg>) -> sea_orm::Statem
                 Dialect::Sqlite => id.map(|id| id.as_bytes().to_vec()).into(),
             },
             Arg::Money(v) => crate::money_bind(dialect, v).expect("bounded money"),
+            Arg::OptText(v) => v.into(),
         })
         .collect();
     sea_orm::Statement::from_sql_and_values(backend(dialect), text, values)

@@ -1,5 +1,6 @@
 pub mod auth;
 mod catalog;
+pub mod companies;
 pub mod customers;
 pub mod delivery;
 pub mod digital;
