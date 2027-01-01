@@ -210,6 +210,51 @@ impl ApiError {
                 "quantity_below_catalog_rule",
                 "Quantity is below the catalog rule",
             ),
+            "company_too_deep" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "company_too_deep",
+                "A company tree is at most 5 levels",
+            ),
+            "company_cycle" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "company_cycle",
+                "A company cannot move under its descendant",
+            ),
+            "root_must_be_company" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "root_must_be_company",
+                "A root company cannot be a division",
+            ),
+            "already_member" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "already_member",
+                "Customer is already a member",
+            ),
+            "invalid_role" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_role",
+                "Role must be admin or buyer",
+            ),
+            "must_be_legal_entity" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "must_be_legal_entity",
+                "Tax records attach to a legal-entity company",
+            ),
+            "reason_not_offered" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "reason_not_offered",
+                "Exemption reason is not offered",
+            ),
+            "invitation_invalid" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invitation_invalid",
+                "Invitation is not valid",
+            ),
+            "customer_anonymized" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "customer_anonymized",
+                "Customer is anonymized",
+            ),
             "negative_stock" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "negative_stock",

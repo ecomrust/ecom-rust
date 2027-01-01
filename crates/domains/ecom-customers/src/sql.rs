@@ -20,6 +20,7 @@ pub enum Arg {
     Id(Option<Uuid>),
     Text(Option<String>),
     Int(Option<i32>),
+    Flag(bool),
     Json(String),
     Bytes(Vec<u8>),
     Money(rust_decimal::Decimal),
@@ -47,6 +48,7 @@ from_arg! {
     &Option<String> => v => Arg::Text(v.clone()),
     i32 => v => Arg::Int(Some(v)),
     Option<i32> => v => Arg::Int(v),
+    bool => v => Arg::Flag(v),
     &serde_json::Value => v => Arg::Json(v.to_string()),
     Vec<u8> => v => Arg::Bytes(v),
     i64 => v => Arg::Time(Some(v)),
@@ -87,6 +89,8 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Statement {
             (Dialect::Sqlite, Arg::Id(id)) => id.map(|id| id.as_bytes().to_vec()).into(),
             (_, Arg::Text(v)) => v.into(),
             (_, Arg::Int(v)) => v.into(),
+            (Dialect::Postgres, Arg::Flag(v)) => v.into(),
+            (Dialect::Sqlite, Arg::Flag(v)) => i32::from(v).into(),
             (_, Arg::Json(v)) => v.into(),
             (_, Arg::Bytes(v)) => v.into(),
             (_, Arg::Time(v)) => v.into(),
@@ -146,6 +150,12 @@ pub fn backend(dialect: Dialect) -> sea_orm::DatabaseBackend {
         Dialect::Postgres => sea_orm::DatabaseBackend::Postgres,
         Dialect::Sqlite => sea_orm::DatabaseBackend::Sqlite,
     }
+}
+
+pub fn flag(row: &QueryResult, col: &str) -> Res<bool> {
+    row.try_get::<bool>("", col)
+        .or_else(|_| row.try_get::<i32>("", col).map(|v| v != 0))
+        .map_err(internal)
 }
 
 pub fn money(tx: &Tx, row: &QueryResult, col: &str) -> Res<rust_decimal::Decimal> {

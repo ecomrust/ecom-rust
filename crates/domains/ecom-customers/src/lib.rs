@@ -1,6 +1,7 @@
 //! Customer profiles and addresses.
 
 pub mod addresses;
+pub mod companies;
 mod csv;
 mod sql;
 
@@ -35,7 +36,7 @@ fn email_taken() -> WorkflowError {
     WorkflowError::invalid("email", "is already used")
 }
 
-fn normalize_email(email: &str) -> Res<String> {
+pub(crate) fn normalize_email(email: &str) -> Res<String> {
     let email = email.trim().to_ascii_lowercase();
     let shaped = email.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty());
     if !shaped || email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control()) {

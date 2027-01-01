@@ -204,6 +204,35 @@ pub async fn cart_create(
     ))
 }
 
+#[utoipa::path(post, path = "/api/v1/store/company_invitations/accept", responses((status = 200, description = "Invitation accepted")), tag = "store")]
+pub async fn company_invitation_accept(
+    State(state): State<crate::state::AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (auth, _, claim) = cart_context(&req)?;
+    let customer = auth.customer_id.ok_or_else(ApiError::authentication_required)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::validation())?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
+    let token = body
+        .get("token")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| ApiError::validation().with_field("token", "is required"))?;
+    let store_id = auth.store_id.ok_or_else(ApiError::authentication_required)?;
+    let ctx = TenantContext::new(store_id, actor(&auth));
+    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    if let Some(claim) = &claim {
+        idempotency::mark_committed(&tx, claim.id).await?;
+    }
+    let member = ecom_customers::companies::accept_invitation(&mut tx, token, customer)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    Ok(Json(serde_json::json!(member)))
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/store/products/{id_or_slug}",
@@ -233,7 +262,7 @@ pub async fn product_show(
         .await
         .map_err(|_| ApiError::internal())?;
     let pairs = query_pairs(&req);
-    let buyer = store_buyer(&auth, &pairs)?;
+    let buyer = store_buyer(&tx, &state.kernel.ports, &auth, &pairs).await?;
     let product = ecom_catalog::store_product_for(
         &tx,
         &state.kernel.ports,
@@ -302,21 +331,43 @@ fn store_product_json(state: &crate::state::AppState, product: &ecom_catalog::Pr
     })
 }
 
-fn store_buyer(
+async fn store_buyer(
+    tx: &ecom_kernel::Tx,
+    ports: &ecom_kernel::Ports,
     auth: &RequestAuth,
     pairs: &[(String, String)],
 ) -> Result<ecom_catalog::PriceBuyer, ApiError> {
+    let mut company_id = None;
     if let Some(raw) = query_value(pairs, "company_id")
         && !raw.is_empty()
     {
-        Uuid::parse_str(raw).map_err(|_| ApiError::validation())?;
-        // Membership is not stored yet, so a Store caller cannot prove this company.
-        return Err(ApiError::not_found());
+        let company = Uuid::parse_str(raw).map_err(|_| ApiError::validation())?;
+        let Some(customer) = auth.customer_id else {
+            return Err(ApiError::not_found());
+        };
+        if ports.company.is_none() {
+            return Err(ApiError::not_found());
+        }
+        if !company_purchasable(tx, company, customer).await? {
+            return Err(ApiError::not_found());
+        }
+        company_id = Some(company);
     }
     Ok(ecom_catalog::PriceBuyer {
         customer_id: auth.customer_id,
-        company_id: None,
+        company_id,
     })
+}
+
+async fn company_purchasable(
+    tx: &ecom_kernel::Tx,
+    company: Uuid,
+    customer: Uuid,
+) -> Result<bool, ApiError> {
+    ecom_customers::companies::Companies
+        .purchasable_by_read(tx, company, customer)
+        .await
+        .map_err(ApiError::from_workflow)
 }
 
 fn request_scope(req: &axum::extract::Request) -> Result<(Uuid, Uuid), ApiError> {
@@ -411,7 +462,7 @@ pub async fn products_index(
         .get::<RequestAuth>()
         .cloned()
         .ok_or_else(ApiError::internal)?;
-    let buyer = store_buyer(&auth, &pairs)?;
+    let buyer = store_buyer(&tx, &state.kernel.ports, &auth, &pairs).await?;
     let page = ecom_catalog::store_products_for(&tx, &state.kernel.ports, channel, query, buyer)
         .await
         .map_err(ApiError::from_workflow)?;
@@ -453,7 +504,7 @@ pub async fn products_filters(
         .get::<RequestAuth>()
         .cloned()
         .ok_or_else(ApiError::internal)?;
-    let buyer = store_buyer(&auth, &pairs)?;
+    let buyer = store_buyer(&tx, &state.kernel.ports, &auth, &pairs).await?;
     let page = ecom_catalog::store_products_for(&tx, &state.kernel.ports, channel, query, buyer)
         .await
         .map_err(ApiError::from_workflow)?;
@@ -996,12 +1047,34 @@ fn parse_update(body: &serde_json::Value) -> Result<ecom_checkout::UpdateCart, A
                 .ok_or_else(|| ApiError::validation().with_field("preferred_stock_location_id", "is not an id"))?,
         )),
     };
+    let company_id = match body.get("company_id") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(value) => Some(Some(
+            value
+                .as_str()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+                .ok_or_else(|| ApiError::validation().with_field("company_id", "is not an id"))?,
+        )),
+    };
+    let po_number = match body.get("po_number") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(value) => Some(Some(
+            value
+                .as_str()
+                .ok_or_else(|| ApiError::validation().with_field("po_number", "is invalid"))?
+                .to_string(),
+        )),
+    };
     Ok(ecom_checkout::UpdateCart {
         preferred_stock_location_id,
         email,
         shipping_address,
         saved_shipping_address: None,
         delivery_method_id,
+        company_id,
+        po_number,
     })
 }
 
