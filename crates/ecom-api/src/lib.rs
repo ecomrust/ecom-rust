@@ -145,6 +145,7 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::pickup_locations_index,
         )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
+        .get("/carts", Access::Customer, surfaces::store::cart_index)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
         .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)
         .post(

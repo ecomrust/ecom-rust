@@ -56,6 +56,7 @@ pub struct CartBody {
     pub ship_address_id: Option<Uuid>,
     pub customer_id: Option<Uuid>,
     pub company_id: Option<Uuid>,
+    pub channel_id: Uuid,
     pub po_number: Option<String>,
     pub po_number_required: bool,
     pub current_step: String,
@@ -185,6 +186,122 @@ pub async fn authorize(
         }
     }
     Err(WorkflowError::new("not_found", "cart was not found"))
+}
+
+/// A Store request may open a cart only on the request's channel.
+pub async fn require_channel(
+    tx: &Tx,
+    cart_id: Uuid,
+    channel_id: Uuid,
+) -> Result<(), WorkflowError> {
+    let row = load_access(tx, cart_id)
+        .await?
+        .ok_or_else(|| WorkflowError::new("not_found", "cart was not found"))?;
+    if row.channel_id != channel_id {
+        return Err(WorkflowError::new("not_found", "cart was not found"));
+    }
+    Ok(())
+}
+
+/// Open carts for one customer on one channel, newest first.
+pub async fn list_open(
+    tx: &Tx,
+    ports: &Ports,
+    customer_id: Uuid,
+    channel_id: Uuid,
+) -> Result<Vec<CartBody>, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM carts WHERE store_id = $1::uuid AND customer_id = $2::uuid \
+             AND channel_id = $3::uuid AND completed_at IS NULL ORDER BY updated_at DESC, id DESC"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM carts WHERE store_id = ? AND customer_id = ? \
+             AND channel_id = ? AND completed_at IS NULL ORDER BY updated_at DESC, id DESC"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), customer_id),
+                uuid_val(tx.dialect(), channel_id),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    let mut carts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?;
+        carts.push(load_body(tx, ports, id, false).await?);
+    }
+    Ok(carts)
+}
+
+/// Attach the signed-in customer and stamp the company on a newly created cart.
+pub async fn stamp_created(
+    tx: &mut Tx,
+    ports: &Ports,
+    cart_id: Uuid,
+    customer_id: Option<Uuid>,
+    company_id: Option<Option<Uuid>>,
+    po_number: Option<Option<String>>,
+) -> Result<CartBody, WorkflowError> {
+    if let Some(customer_id) = customer_id {
+        let locked = ports.customer.lock(tx, customer_id).await?;
+        let email = locked.email.as_str();
+        let sql = match tx.dialect() {
+            Dialect::Postgres => {
+                "UPDATE carts SET customer_id = $1::uuid, email = COALESCE(email, $2), updated_at = now() \
+                 WHERE store_id = $3::uuid AND id = $4::uuid AND customer_id IS NULL"
+            }
+            Dialect::Sqlite => {
+                "UPDATE carts SET customer_id = ?, email = COALESCE(email, ?), updated_at = datetime('now') \
+                 WHERE store_id = ? AND id = ? AND customer_id IS NULL"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(tx.dialect()),
+                sql,
+                [
+                    uuid_val(tx.dialect(), customer_id),
+                    email.to_string().into(),
+                    uuid_val(tx.dialect(), tx.store_id()),
+                    uuid_val(tx.dialect(), cart_id),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+    } else if company_id.flatten().is_some() {
+        return Err(WorkflowError::new("not_found", "company was not found"));
+    }
+    apply_company(tx, ports, cart_id, company_id).await?;
+    if let Some(po_number) = po_number {
+        let value = po_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if value.as_ref().is_some_and(|value| value.chars().count() > 255) {
+            return Err(WorkflowError::invalid(
+                "po_number",
+                "must be at most 255 characters",
+            ));
+        }
+        tx.conn()
+            .execute_raw(sql::query(
+                tx,
+                "UPDATE carts SET po_number = $3, updated_at = now() WHERE store_id = $1 AND id = $2",
+                vec![cart_id.into(), value.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+    }
+    load_body(tx, ports, cart_id, false).await
 }
 
 pub async fn get(
@@ -1488,6 +1605,7 @@ async fn read_body(
         ship_address_id,
         customer_id: opt_uuid(dialect, &row, "customer_id").map_err(parse_err)?,
         company_id,
+        channel_id,
         po_number: row.try_get("", "po_number").ok(),
         po_number_required: match priced_company {
             Some(id) => match &ports.company {

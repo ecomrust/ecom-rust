@@ -269,6 +269,7 @@ pub async fn cart_response(
         "shipping_address": address,
         "customer_id": cart.customer_id,
         "company_id": cart.company_id,
+        "channel_id": cart.channel_id,
         "po_number": cart.po_number,
         "po_number_required": cart.po_number_required,
         "current_step": cart.current_step,
@@ -296,6 +297,9 @@ pub fn order_json(order: &ecom_orders::OrderBody) -> Value {
         // Orders placed before fulfillments were recorded read as unfulfilled.
         "fulfillment_status": order.fulfillment_status.as_deref().unwrap_or("unfulfilled"),
         "cart_id": order.cart_id,
+        "channel_id": order.channel_id,
+        "company_id": order.company_id,
+        "po_number": order.po_number,
         "email": order.email,
         "currency": order.currency,
         "item_total": order.item_total,
