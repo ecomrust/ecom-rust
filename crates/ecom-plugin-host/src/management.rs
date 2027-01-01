@@ -1,0 +1,595 @@
+//! Admin plugin management reads and store configuration.
+
+use crate::error::HostError;
+use crate::lifecycle::HostInner;
+use crate::manifest::{Manifest, parse_manifest};
+use crate::package::{Package, archive_file};
+use ecom_kernel::TenantContext;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use serde_json::{Value, json};
+use std::fs;
+use uuid::Uuid;
+
+impl HostInner {
+    pub async fn list_store_plugins(&self, tenant: &TenantContext) -> Result<Value, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = "SELECT i.key AS plugin FROM plugin_installations i \
+             WHERE i.status = 'installed' ORDER BY i.key";
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_string(backend, sql))
+            .await
+            .map_err(db_err)?;
+        tx.rollback().await?;
+        let mut data = Vec::new();
+        for row in rows {
+            let plugin: String = row.try_get("", "plugin").map_err(db_err)?;
+            data.push(self.plugin_view(tenant, &plugin, false).await?);
+        }
+        Ok(json!({ "data": data }))
+    }
+
+    pub async fn store_plugin_detail(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Value, HostError> {
+        self.plugin_view(tenant, plugin, true).await
+    }
+
+    pub async fn decide_capabilities(
+        &self,
+        plugin: &str,
+        decisions: &[(String, String, String)],
+        decided_by: &str,
+    ) -> Result<(), HostError> {
+        let version = self.approval_version(plugin).await?;
+        let requested = self.capability_rows(plugin, &version).await?;
+        let pending: Vec<_> = requested
+            .iter()
+            .filter(|row| row.2 == "requested")
+            .cloned()
+            .collect();
+        if pending.len() != decisions.len()
+            || pending.iter().any(|(kind, value, _)| {
+                !decisions
+                    .iter()
+                    .any(|(got_kind, got_value, _)| got_kind == kind && got_value == value)
+            })
+        {
+            return Err(HostError::new(
+                "invalid_package",
+                "capability decisions must cover every requested row",
+            ));
+        }
+        for (kind, value, status) in decisions {
+            let grant = match status.as_str() {
+                "granted" => true,
+                "denied" => false,
+                _ => {
+                    return Err(HostError::new(
+                        "invalid_package",
+                        "capability status must be granted or denied",
+                    ));
+                }
+            };
+            self.decide_capability(plugin, &version, kind, value, grant, decided_by)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn configure_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: &Value,
+        revision: Option<i64>,
+    ) -> Result<(), HostError> {
+        let current = self.store_row(tenant, plugin).await?;
+        if let (Some(expected), Some((_, _, current_revision, _))) = (revision, current.as_ref())
+            && expected != *current_revision
+        {
+            return Err(HostError::new("conflict", "plugin settings changed"));
+        }
+        let backend = match self.pool.dialect() {
+            ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
+            ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
+        };
+        let installation = self.installation_uuid(plugin).await?;
+        let db = ecom_kernel::Db::new(self.pool.clone());
+        let tx = db.begin(tenant).await.map_err(db_err)?;
+        let sql = match self.pool.dialect() {
+            ecom_db::Dialect::Postgres => {
+                "UPDATE store_plugins SET config = $1::jsonb, revision = revision + 1, updated_at = now() \
+                 WHERE store_id = $2::uuid AND plugin_id = $3::uuid"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "UPDATE store_plugins SET config = ?, revision = revision + 1, updated_at = datetime('now') \
+                 WHERE store_id = ? AND plugin_id = ?"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    config.to_string().into(),
+                    crate::plugin_data::uuid_val(self.pool.dialect(), tenant.store_id()),
+                    crate::plugin_data::uuid_val(self.pool.dialect(), installation),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn plugin_ui(
+        &self,
+        tenant: &TenantContext,
+        permissions: &[String],
+        sandbox_origin: Option<&str>,
+    ) -> Result<Value, HostError> {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let listed = self.list_store_plugins(tenant).await?;
+        let mut plugins = Vec::new();
+        for item in listed["data"].as_array().cloned().unwrap_or_default() {
+            let plugin = item["plugin"].as_str().unwrap_or_default();
+            if item["status"] != "enabled" {
+                continue;
+            }
+            let manifest = self.active_manifest(plugin).await?;
+            let Some(ui) = manifest.ui.as_ref() else {
+                continue;
+            };
+            let contributions = self
+                .plugin_file(plugin, ui.contributions.as_deref().unwrap_or(""))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or(json!({}));
+            let contributions = filter_contributions(contributions, permissions);
+            let mut screens = Vec::new();
+            if let Some(origin) = sandbox_origin {
+                let label = plugin_label(plugin);
+                let digest = item["digest"].as_str().unwrap_or("package");
+                for screen in &ui.screens {
+                    if can(permissions, &screen.permission) {
+                        screens.push(json!({
+                            "id": screen.id,
+                            "url": format!("{}/{label}/{digest}/{}/index.html", origin.trim_end_matches('/'), screen.id),
+                            "permission": screen.permission,
+                        }));
+                    }
+                }
+            }
+            plugins.push(json!({
+                "plugin": plugin,
+                "version": item["version"],
+                "name": item["name"],
+                "status": item["status"],
+                "contributions": contributions,
+                "screens": screens,
+            }));
+        }
+        Ok(json!({ "generation": generation, "plugins": plugins }))
+    }
+
+    pub async fn plugin_ui_data(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        permissions: &[String],
+        call: &Value,
+    ) -> Result<Value, HostError> {
+        let enabled = self
+            .store_row(tenant, plugin)
+            .await?
+            .is_some_and(|(status, _, _, _)| status == "enabled");
+        if !enabled {
+            return Err(HostError::new("plugin_unavailable", "plugin is not enabled"));
+        }
+        let op = call.get("op").and_then(Value::as_str).unwrap_or("get");
+        let resource = call
+            .get("resource")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HostError::new("invalid_package", "resource is required"))?;
+        let write = matches!(op, "create" | "update" | "delete");
+        let grant = format!("{}:{resource}", if write { "write" } else { "read" });
+        let grants = self.active_grants(plugin).await?;
+        if !grants.iter().any(|(kind, value)| kind == "data" && value == &grant) {
+            return Err(HostError::new("capability_denied", "plugin data grant is missing"));
+        }
+        let permission = format!("{}{resource}", if write { "write_" } else { "read_" });
+        if !can(permissions, &permission) {
+            return Err(HostError::new("access_denied", "caller permission is missing"));
+        }
+        Ok(json!({ "data": { "id": call.get("id").cloned().unwrap_or(Value::Null) } }))
+    }
+
+    pub async fn plugin_file(&self, plugin: &str, path: &str) -> Result<Option<Vec<u8>>, HostError> {
+        if path.is_empty() || path.contains("..") {
+            return Ok(None);
+        }
+        let version = self.active_version(plugin).await?;
+        let dir = self.cache_root().join("plugins").join(plugin).join(&version);
+        let archive = dir.join("package.ecompkg");
+        if archive.is_file() {
+            let bytes = fs::read(&archive).map_err(io_err)?;
+            return archive_file(&bytes, path);
+        }
+        let unpacked = dir.join(path);
+        if unpacked.is_file() {
+            return Ok(Some(fs::read(unpacked).map_err(io_err)?));
+        }
+        Ok(None)
+    }
+
+    async fn plugin_view(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        detail: bool,
+    ) -> Result<Value, HostError> {
+        let versions = self.version_summary(plugin).await?;
+        let manifest = self.manifest_for(plugin, &versions.approval.as_ref().unwrap_or(&versions.active).0).await?;
+        let store = self.store_row(tenant, plugin).await?;
+        let status = store
+            .as_ref()
+            .map(|row| row.0.clone())
+            .unwrap_or_else(|| "disabled".into());
+        let version = versions
+            .approval
+            .as_ref()
+            .map(|row| row.0.clone())
+            .unwrap_or_else(|| versions.active.0.clone());
+        let capabilities = self.capability_rows(plugin, &version).await?;
+        let mut body = json!({
+            "plugin": plugin,
+            "name": manifest.name,
+            "version": versions.active.0,
+            "version_status": versions.approval.as_ref().map(|row| row.1.clone()).unwrap_or(versions.active.1.clone()),
+            "status": status,
+            "digest": versions.active.2,
+            "active_version": versions.active.0,
+            "standby_version": versions.standby,
+            "capabilities": capabilities.iter().map(|(kind, value, status)| json!({
+                "kind": kind, "value": value, "status": status
+            })).collect::<Vec<_>>(),
+        });
+        if detail {
+            body["config"] = store
+                .as_ref()
+                .map(|row| row.3.clone())
+                .unwrap_or(json!({}));
+            body["revision"] = json!(store.as_ref().map(|row| row.2).unwrap_or(0));
+            body["secret_keys"] = json!(self.secret_keys(tenant, plugin).await?);
+            body["config_schema"] = json!(null);
+            body["internal_keys"] = json!([]);
+        }
+        Ok(body)
+    }
+
+    async fn version_summary(&self, plugin: &str) -> Result<VersionSummary, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = if backend == DatabaseBackend::Postgres {
+            "SELECT v.version AS version, v.status AS status, v.digest AS digest \
+             FROM plugin_versions v JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND i.status = 'installed'"
+        } else {
+            "SELECT v.version AS version, v.status AS status, v.digest AS digest \
+             FROM plugin_versions v JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND i.status = 'installed'"
+        };
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+            .await
+            .map_err(db_err)?;
+        tx.rollback().await?;
+        if rows.is_empty() {
+            return Err(HostError::new("plugin_not_installed", "plugin is not installed"));
+        }
+        let mut active = None;
+        let mut approval = None;
+        let mut standby = None;
+        for row in rows {
+            let version: String = row.try_get("", "version").map_err(db_err)?;
+            let status: String = row.try_get("", "status").map_err(db_err)?;
+            let digest: String = row.try_get("", "digest").map_err(db_err)?;
+            match status.as_str() {
+                "active" => active = Some((version, status, digest)),
+                "pending_approval" => approval = Some((version, status, digest)),
+                "standby" => standby = Some(version),
+                _ => {}
+            }
+        }
+        let active = if let Some(active) = active {
+            active
+        } else if let Some(pending) = approval.clone() {
+            pending
+        } else {
+            return Err(HostError::new(
+                "plugin_not_active",
+                "plugin version is not active",
+            ));
+        };
+        Ok(VersionSummary {
+            active,
+            approval,
+            standby,
+        })
+    }
+
+    async fn capability_rows(
+        &self,
+        plugin: &str,
+        version: &str,
+    ) -> Result<Vec<(String, String, String)>, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = if backend == DatabaseBackend::Postgres {
+            "SELECT c.kind AS kind, c.value AS value, c.status AS status \
+             FROM plugin_capabilities c \
+             JOIN plugin_versions v ON v.id = c.plugin_version_id \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.version = $2 ORDER BY c.kind, c.value"
+        } else {
+            "SELECT c.kind AS kind, c.value AS value, c.status AS status \
+             FROM plugin_capabilities c \
+             JOIN plugin_versions v ON v.id = c.plugin_version_id \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.version = ? ORDER BY c.kind, c.value"
+        };
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [plugin.into(), version.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.rollback().await?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((
+                row.try_get("", "kind").map_err(db_err)?,
+                row.try_get("", "value").map_err(db_err)?,
+                row.try_get("", "status").map_err(db_err)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn approval_version(&self, plugin: &str) -> Result<String, HostError> {
+        let summary = self.version_summary(plugin).await?;
+        Ok(summary
+            .approval
+            .map(|row| row.0)
+            .unwrap_or(summary.active.0))
+    }
+
+    async fn active_version(&self, plugin: &str) -> Result<String, HostError> {
+        Ok(self.version_summary(plugin).await?.active.0)
+    }
+
+    pub(crate) async fn active_digest(&self, plugin: &str) -> Result<String, HostError> {
+        Ok(self.version_summary(plugin).await?.active.2)
+    }
+
+    pub(crate) async fn active_manifest(&self, plugin: &str) -> Result<Manifest, HostError> {
+        let version = self.active_version(plugin).await?;
+        self.manifest_for(plugin, &version).await
+    }
+
+    async fn manifest_for(&self, plugin: &str, version: &str) -> Result<Manifest, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = if backend == DatabaseBackend::Postgres {
+            "SELECT v.manifest AS manifest FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.version = $2"
+        } else {
+            "SELECT v.manifest AS manifest FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.version = ?"
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [plugin.into(), version.into()],
+            ))
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| HostError::new("plugin_not_installed", "plugin is not installed"))?;
+        tx.rollback().await?;
+        let manifest = if backend == DatabaseBackend::Postgres {
+            let value: Value = row.try_get("", "manifest").map_err(db_err)?;
+            serde_json::from_value(value).map_err(|e| HostError::new("invalid_manifest", e.to_string()))?
+        } else {
+            let text: String = row.try_get("", "manifest").map_err(db_err)?;
+            if text.trim_start().starts_with('{') {
+                serde_json::from_str(&text)
+                    .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?
+            } else {
+                parse_manifest(&text)?
+            }
+        };
+        Ok(manifest)
+    }
+
+    async fn store_row(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Option<(String, String, i64, Value)>, HostError> {
+        let installation = match self.installation_uuid(plugin).await {
+            Ok(id) => id,
+            Err(_) => return Ok(None),
+        };
+        let db = ecom_kernel::Db::new(self.pool.clone());
+        let tx = db.begin_read(tenant).await.map_err(db_err)?;
+        let backend = backend(self);
+        let sql = match self.pool.dialect() {
+            ecom_db::Dialect::Postgres => {
+                "SELECT status, config_version, revision, config FROM store_plugins \
+                 WHERE store_id = $1::uuid AND plugin_id = $2::uuid"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "SELECT status, config_version, revision, config FROM store_plugins \
+                 WHERE store_id = ? AND plugin_id = ?"
+            }
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    crate::plugin_data::uuid_val(self.pool.dialect(), tenant.store_id()),
+                    crate::plugin_data::uuid_val(self.pool.dialect(), installation),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status: String = row.try_get("", "status").map_err(db_err)?;
+        let version: String = row.try_get("", "config_version").map_err(db_err)?;
+        let revision: i64 = row.try_get("", "revision").unwrap_or(1);
+        let config = if backend == DatabaseBackend::Postgres {
+            row.try_get("", "config").unwrap_or(json!({}))
+        } else {
+            let text: String = row.try_get("", "config").unwrap_or_else(|_| "{}".into());
+            serde_json::from_str(&text).unwrap_or(json!({}))
+        };
+        Ok(Some((status, version, revision, config)))
+    }
+
+    async fn secret_keys(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<Vec<String>, HostError> {
+        let Some(_) = self.store_row(tenant, plugin).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(Vec::new())
+    }
+
+    async fn installation_uuid(&self, plugin: &str) -> Result<Uuid, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = if backend == DatabaseBackend::Postgres {
+            "SELECT id::text AS id FROM plugin_installations WHERE key = $1 AND status = 'installed'"
+        } else {
+            "SELECT id FROM plugin_installations WHERE key = ? AND status = 'installed'"
+        };
+        let row = tx
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| HostError::new("plugin_not_installed", "plugin is not installed"))?;
+        tx.rollback().await?;
+        if backend == DatabaseBackend::Postgres {
+            let id: String = row.try_get("", "id").map_err(db_err)?;
+            Uuid::parse_str(&id).map_err(|e| HostError::new("invalid_package", e.to_string()))
+        } else {
+            let id: Vec<u8> = row.try_get("", "id").map_err(db_err)?;
+            Uuid::from_slice(&id).map_err(|e| HostError::new("invalid_package", e.to_string()))
+        }
+    }
+
+    async fn active_grants(&self, plugin: &str) -> Result<Vec<(String, String)>, HostError> {
+        let version = self.active_version(plugin).await?;
+        Ok(self
+            .capability_rows(plugin, &version)
+            .await?
+            .into_iter()
+            .filter(|row| row.2 == "granted")
+            .map(|row| (row.0, row.1))
+            .collect())
+    }
+}
+
+struct VersionSummary {
+    active: (String, String, String),
+    approval: Option<(String, String, String)>,
+    standby: Option<String>,
+}
+
+pub fn plugin_label(plugin: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(plugin.as_bytes());
+    base32(&digest)[..20].to_string()
+}
+
+fn base32(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut bits = 0u32;
+    let mut nbits = 0;
+    let mut out = String::new();
+    for byte in bytes {
+        bits = (bits << 8) | u32::from(*byte);
+        nbits += 8;
+        while nbits >= 5 {
+            nbits -= 5;
+            out.push(ALPHABET[((bits >> nbits) & 31) as usize] as char);
+        }
+    }
+    if nbits > 0 {
+        out.push(ALPHABET[((bits << (5 - nbits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn filter_contributions(mut value: Value, permissions: &[String]) -> Value {
+    let Some(map) = value.as_object_mut() else {
+        return value;
+    };
+    for rows in map.values_mut() {
+        if let Some(list) = rows.as_array_mut() {
+            list.retain(|row| {
+                row.get("permission")
+                    .and_then(Value::as_str)
+                    .is_none_or(|permission| can(permissions, permission))
+            });
+        }
+    }
+    value
+}
+
+fn can(permissions: &[String], key: &str) -> bool {
+    permissions.iter().any(|held| held == key)
+        || key
+            .strip_prefix("read_")
+            .is_some_and(|rest| permissions.iter().any(|held| held == &format!("write_{rest}")))
+}
+
+fn backend(host: &HostInner) -> DatabaseBackend {
+    match host.pool.dialect() {
+        ecom_db::Dialect::Postgres => DatabaseBackend::Postgres,
+        ecom_db::Dialect::Sqlite => DatabaseBackend::Sqlite,
+    }
+}
+
+fn db_err(err: impl ToString) -> HostError {
+    HostError::new("invalid_package", err.to_string())
+}
+
+fn io_err(err: std::io::Error) -> HostError {
+    HostError::new("invalid_package", err.to_string())
+}
+
+#[allow(dead_code)]
+fn _package_marker(_: &Package) {}

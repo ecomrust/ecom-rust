@@ -1065,6 +1065,46 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_orders")),
             surfaces::admin::pricing::fees_destroy,
         )
+        .get(
+            "/store_plugins",
+            Access::Permission(PermissionKey::from_static("read_plugins")),
+            surfaces::admin::store_plugins::store_plugins_index,
+        )
+        .get(
+            "/store_plugins/{plugin}",
+            Access::Permission(PermissionKey::from_static("read_plugins")),
+            surfaces::admin::store_plugins::store_plugins_show,
+        )
+        .post(
+            "/store_plugins/{plugin}/capabilities",
+            Access::Permission(PermissionKey::from_static("write_plugins")),
+            surfaces::admin::store_plugins::store_plugins_capabilities,
+        )
+        .post(
+            "/store_plugins/{plugin}/enable",
+            Access::Permission(PermissionKey::from_static("write_plugins")),
+            surfaces::admin::store_plugins::store_plugins_enable,
+        )
+        .post(
+            "/store_plugins/{plugin}/disable",
+            Access::Permission(PermissionKey::from_static("write_plugins")),
+            surfaces::admin::store_plugins::store_plugins_disable,
+        )
+        .patch(
+            "/store_plugins/{plugin}/config",
+            Access::Permission(PermissionKey::from_static("write_plugins")),
+            surfaces::admin::store_plugins::store_plugins_config,
+        )
+        .get(
+            "/plugin_ui",
+            Access::Authenticated,
+            surfaces::admin::store_plugins::plugin_ui,
+        )
+        .post(
+            "/plugin_ui/{plugin}/data",
+            Access::Authenticated,
+            surfaces::admin::store_plugins::plugin_ui_data,
+        )
         .plugin_routes(Access::Authenticated)
         .finish();
     Router::new()

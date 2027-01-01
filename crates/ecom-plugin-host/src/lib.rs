@@ -4,6 +4,7 @@ mod error;
 mod extensions;
 mod imports;
 mod lifecycle;
+mod management;
 mod manifest;
 mod outbound;
 mod package;
@@ -12,6 +13,7 @@ mod policy;
 mod runtime;
 
 pub use authoring::{find_sdk, guest_source, plugin_build, plugin_new};
+pub use management::plugin_label;
 
 use ecom_db::Pool;
 use ecom_kernel::{
@@ -149,6 +151,41 @@ impl Host {
         plugin: &str,
     ) -> Result<(), HostError> {
         self.inner.disable_for_store(tenant, plugin).await
+    }
+
+    pub async fn list_store_plugins(&self, tenant: &TenantContext) -> Result<serde_json::Value, HostError> {
+        self.inner.list_store_plugins(tenant).await
+    }
+
+    pub async fn store_plugin_detail(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<serde_json::Value, HostError> {
+        self.inner.store_plugin_detail(tenant, plugin).await
+    }
+
+    pub async fn decide_capabilities(
+        &self,
+        plugin: &str,
+        decisions: &[(String, String, String)],
+        decided_by: &str,
+    ) -> Result<(), HostError> {
+        self.inner
+            .decide_capabilities(plugin, decisions, decided_by)
+            .await
+    }
+
+    pub async fn configure_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: &serde_json::Value,
+        revision: Option<i64>,
+    ) -> Result<(), HostError> {
+        self.inner
+            .configure_store_plugin(tenant, plugin, config, revision)
+            .await
     }
 
     pub async fn set_policy(
@@ -539,6 +576,192 @@ impl PluginHost for Host {
         rest: &str,
     ) -> Option<String> {
         extensions::route_access(&self.inner, plugin, surface, method, rest)
+    }
+
+    async fn list_store_plugins(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.inner
+            .list_store_plugins(tenant)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn store_plugin_detail(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.inner
+            .store_plugin_detail(tenant, plugin)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn decide_plugin_capabilities(
+        &self,
+        plugin: &str,
+        decisions: serde_json::Value,
+        decided_by: &str,
+    ) -> Result<(), PluginInvokeError> {
+        let rows = decisions
+            .as_array()
+            .ok_or_else(|| PluginInvokeError {
+                code: "invalid_package",
+                message: "decisions must be a list".into(),
+            })?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    row.get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    row.get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                ))
+            })
+            .collect::<Result<Vec<_>, PluginInvokeError>>()?;
+        self.inner
+            .decide_capabilities(plugin, &rows, decided_by)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn enable_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        if let Some(config) = config {
+            self.inner
+                .enable_for_store(tenant, plugin)
+                .await
+                .map_err(host_invoke)?;
+            self.inner
+                .configure_store_plugin(tenant, plugin, &config, None)
+                .await
+                .map_err(host_invoke)?;
+        } else {
+            self.inner
+                .enable_for_store(tenant, plugin)
+                .await
+                .map_err(host_invoke)?;
+        }
+        self.inner
+            .store_plugin_detail(tenant, plugin)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn disable_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.inner
+            .disable_for_store(tenant, plugin)
+            .await
+            .map_err(host_invoke)?;
+        self.inner
+            .store_plugin_detail(tenant, plugin)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn configure_store_plugin(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        config: serde_json::Value,
+        revision: Option<i64>,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.inner
+            .configure_store_plugin(tenant, plugin, &config, revision)
+            .await
+            .map_err(host_invoke)?;
+        self.inner
+            .store_plugin_detail(tenant, plugin)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn plugin_ui(
+        &self,
+        tenant: &TenantContext,
+        permissions: &[String],
+        sandbox_origin: Option<&str>,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.inner
+            .plugin_ui(tenant, permissions, sandbox_origin)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn plugin_ui_data(
+        &self,
+        tenant: &TenantContext,
+        plugin: &str,
+        permissions: &[String],
+        call: serde_json::Value,
+    ) -> Result<serde_json::Value, PluginInvokeError> {
+        self.inner
+            .plugin_ui_data(tenant, plugin, permissions, &call)
+            .await
+            .map_err(host_invoke)
+    }
+
+    async fn plugin_screen_file(
+        &self,
+        plugin_label: &str,
+        digest: &str,
+        path: &str,
+    ) -> Option<(String, Vec<u8>)> {
+        let listed = self.snapshot();
+        let registry = listed.payload::<lifecycle::RegistrySnapshot>()?;
+        for (id, _) in &registry.plugins {
+            if management::plugin_label(id) != plugin_label {
+                continue;
+            }
+            let detail_digest = self.inner.active_digest(id).await.ok()?;
+            if detail_digest != digest && digest != "package" {
+                continue;
+            }
+            let manifest = self.inner.active_manifest(id).await.ok()?;
+            let screens = manifest.ui.as_ref()?.screens.clone();
+            let entry = screens
+                .iter()
+                .find(|screen| path.starts_with(&format!("{}/", screen.id)))?;
+            let file = if path.ends_with("/index.html") || path.ends_with(&format!("{}/", entry.id))
+            {
+                entry.entry.clone()
+            } else {
+                path.to_string()
+            };
+            let bytes = self.inner.plugin_file(id, &file).await.ok()??;
+            let mime = if file.ends_with(".html") {
+                "text/html; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            };
+            return Some((mime.into(), bytes));
+        }
+        None
+    }
+}
+
+fn host_invoke(err: HostError) -> PluginInvokeError {
+    PluginInvokeError {
+        code: err.code,
+        message: err.message,
     }
 }
 

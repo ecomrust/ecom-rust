@@ -51,6 +51,8 @@ fn commerce_owner_keys() {
         "read_webhooks",
         "write_webhooks",
         "write_payments",
+        "read_plugins",
+        "write_plugins",
     ] {
         admin
             .require(&PermissionKey::from_static(key))
@@ -62,4 +64,17 @@ fn commerce_owner_keys() {
             && !FOUNDATION_ADMIN_KEYS.contains(&"write_email_templates"),
         "email template keys stay later"
     );
+}
+
+#[test]
+fn foundation_admin_keys_include_plugins() {
+    assert!(FOUNDATION_ADMIN_KEYS.contains(&"read_plugins"));
+    assert!(FOUNDATION_ADMIN_KEYS.contains(&"write_plugins"));
+}
+
+#[test]
+fn catalog_contains_plugin_keys() {
+    use ecom_kernel::permissions::catalog_contains;
+    assert!(catalog_contains("read_plugins"));
+    assert!(catalog_contains("write_plugins"));
 }

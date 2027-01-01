@@ -69,7 +69,7 @@ impl HostInner {
         *self.cache_dir.lock().expect("plugin cache dir") = dir;
     }
 
-    fn cache_root(&self) -> PathBuf {
+    pub(crate) fn cache_root(&self) -> PathBuf {
         self.cache_dir.lock().expect("plugin cache dir").clone()
     }
 
