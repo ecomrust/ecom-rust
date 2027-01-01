@@ -34,6 +34,34 @@ pub struct CatalogAssignment {
 pub struct CatalogProduct {
     pub product_id: Uuid,
     pub name: String,
+    pub variants: Vec<CatalogVariantPrice>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogVariantPrice {
+    pub variant_id: Uuid,
+    pub price: Option<CatalogMoney>,
+    pub source: Option<String>,
+    pub breaks: Vec<CatalogBreak>,
+    pub quantity_rule: Option<CatalogRule>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogMoney {
+    pub amount: String,
+    pub currency: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogBreak {
+    pub min_quantity: i32,
+    pub amount: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogRule {
+    pub minimum_order_quantity: Option<i32>,
+    pub order_multiple: Option<i32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -210,7 +238,13 @@ pub async fn update(tx: &mut Tx, catalog: Uuid, input: CatalogInput) -> Res<Cata
 
 pub async fn set_status(tx: &mut Tx, catalog: Uuid, status: &str) -> Res<Catalog> {
     begin_write(tx, "catalogs").await?;
-    load(tx, catalog).await?;
+    let current = load(tx, catalog).await?;
+    if status == "active" && current.assignments.is_empty() {
+        return Err(WorkflowError::new(
+            "audience_required",
+            "activate a catalog after assigning it",
+        ));
+    }
     exec(
         tx,
         "UPDATE catalogs SET status = $3, updated_at = now() WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL",
@@ -268,8 +302,13 @@ async fn refresh_count(tx: &Tx, catalog: Uuid) -> Res<()> {
     Ok(())
 }
 
-pub async fn products(tx: &Tx, catalog: Uuid) -> Res<Vec<CatalogProduct>> {
+pub async fn products(tx: &Tx, catalog: Uuid, currency: Option<&str>) -> Res<Vec<CatalogProduct>> {
     load(tx, catalog).await?;
+    let currency = match currency {
+        Some(code) if !code.trim().is_empty() => code.trim().to_ascii_uppercase(),
+        _ => store_currency(tx).await?,
+    };
+    let list = owned_list(tx, catalog).await?;
     let rows = all(
         tx,
         "SELECT p.id AS product_id, p.name FROM catalog_products c \
@@ -279,14 +318,130 @@ pub async fn products(tx: &Tx, catalog: Uuid) -> Res<Vec<CatalogProduct>> {
         args![catalog],
     )
     .await?;
-    rows.iter()
-        .map(|row| {
-            Ok(CatalogProduct {
-                product_id: id(tx, row, "product_id")?,
-                name: get(row, "name")?,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for row in rows {
+        let product_id = id(tx, &row, "product_id")?;
+        let mut variants = Vec::new();
+        for variant in variants_of(tx, product_id).await? {
+            variants.push(variant_price(tx, catalog, list, variant, &currency).await?);
+        }
+        out.push(CatalogProduct {
+            product_id,
+            name: get(&row, "name")?,
+            variants,
+        });
+    }
+    Ok(out)
+}
+
+async fn store_currency(tx: &Tx) -> Res<String> {
+    let row = one(
+        tx,
+        "SELECT currency FROM markets WHERE store_id = $1 AND is_default AND deleted_at IS NULL",
+        vec![],
+    )
+    .await?
+    .ok_or_else(|| WorkflowError::new("not_found", "default market was not found"))?;
+    get(&row, "currency")
+}
+
+fn money_text(tx: &Tx, row: &sea_orm::QueryResult, col: &str, currency: &str) -> Res<Option<String>> {
+    let code = ecom_types::CurrencyCode::parse(currency).map_err(sql::internal)?;
+    let amount = match tx.dialect() {
+        ecom_db::Dialect::Postgres => row.try_get::<Option<rust_decimal::Decimal>>("", col).ok().flatten(),
+        ecom_db::Dialect::Sqlite => row
+            .try_get::<Option<i64>>("", col)
+            .ok()
+            .flatten()
+            .map(|n| ecom_db::DbDecimal::<4>::from_sqlite_integer(n).0),
+    };
+    Ok(amount.map(|mut value| {
+        value = value.normalize();
+        if value.scale() < code.exponent() {
+            value.rescale(code.exponent());
+        }
+        value.to_string()
+    }))
+}
+
+async fn variant_price(
+    tx: &Tx,
+    catalog: Uuid,
+    list: Option<Uuid>,
+    variant: Uuid,
+    currency: &str,
+) -> Res<CatalogVariantPrice> {
+    let mut breaks = Vec::new();
+    if let Some(list) = list {
+        let rows = all(
+            tx,
+            "SELECT min_quantity, amount FROM prices \
+             WHERE store_id = $1 AND price_list_id = $2 AND variant_id = $3 AND currency = $4 \
+               AND deleted_at IS NULL AND amount IS NOT NULL \
+             ORDER BY min_quantity",
+            args![list, variant, currency],
+        )
+        .await?;
+        for row in rows {
+            if let Some(amount) = money_text(tx, &row, "amount", currency)? {
+                breaks.push(CatalogBreak {
+                    min_quantity: int(&row, "min_quantity")?,
+                    amount,
+                });
+            }
+        }
+    }
+    let base = one(
+        tx,
+        "SELECT amount FROM prices WHERE store_id = $1 AND variant_id = $2 AND currency = $3 \
+         AND price_list_id IS NULL AND deleted_at IS NULL",
+        args![variant, currency],
+    )
+    .await?;
+    let base_amount = match base {
+        Some(row) => money_text(tx, &row, "amount", currency)?,
+        None => None,
+    };
+    let (price, source) = if let Some(first) = breaks.first() {
+        (
+            Some(CatalogMoney {
+                amount: first.amount.clone(),
+                currency: currency.to_string(),
+            }),
+            Some("price_list".to_string()),
+        )
+    } else if let Some(amount) = base_amount {
+        (
+            Some(CatalogMoney {
+                amount,
+                currency: currency.to_string(),
+            }),
+            Some("base".to_string()),
+        )
+    } else {
+        (None, None)
+    };
+    let rule = one(
+        tx,
+        "SELECT minimum_order_quantity, order_multiple FROM catalog_quantity_rules \
+         WHERE store_id = $1 AND catalog_id = $2 AND variant_id = $3",
+        args![catalog, variant],
+    )
+    .await?;
+    let quantity_rule = match rule {
+        Some(row) => Some(CatalogRule {
+            minimum_order_quantity: opt_int(&row, "minimum_order_quantity")?,
+            order_multiple: opt_int(&row, "order_multiple")?,
+        }),
+        None => None,
+    };
+    Ok(CatalogVariantPrice {
+        variant_id: variant,
+        price,
+        source,
+        breaks,
+        quantity_rule,
+    })
 }
 
 pub async fn add_products(tx: &mut Tx, catalog: Uuid, product_ids: &[Uuid]) -> Res<u32> {

@@ -44,6 +44,7 @@ mod m20261231_000103_plugin_failure_policy;
 mod m20270101_000104_b2b;
 mod m20270101_000105_company_memberships;
 mod m20270101_000106_channel_customer_groups;
+mod m20270102_000107_list_price_unique;
 
 use sea_orm_migration::prelude::*;
 use sha2::{Digest, Sha256};
@@ -100,6 +101,7 @@ const MIGRATION_SOURCES: &[&str] = &[
     include_str!("m20270101_000104_b2b.rs"),
     include_str!("m20270101_000105_company_memberships.rs"),
     include_str!("m20270101_000106_channel_customer_groups.rs"),
+    include_str!("m20270102_000107_list_price_unique.rs"),
 ];
 
 /// Identifies the migration set a template database was built from.
@@ -174,6 +176,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000104_b2b::Migration),
             Box::new(m20270101_000105_company_memberships::Migration),
             Box::new(m20270101_000106_channel_customer_groups::Migration),
+            Box::new(m20270102_000107_list_price_unique::Migration),
         ]
     }
 }

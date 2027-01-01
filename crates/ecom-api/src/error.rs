@@ -230,6 +230,21 @@ impl ApiError {
                 "root_must_be_company",
                 "A root company cannot be a division",
             ),
+            "audience_required" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "audience_required",
+                "Activate a catalog after assigning it",
+            ),
+            "too_many_breaks" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "too_many_breaks",
+                "A price ladder holds at most 10 breaks",
+            ),
+            "rising_ladder" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "rising_ladder",
+                "A higher quantity cannot cost more",
+            ),
             "already_member" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "already_member",

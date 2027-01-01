@@ -70,6 +70,17 @@ async fn call(
     (status, json)
 }
 
+fn json_breaks(variant: &str, list: &str, rows: &[(i32, &str)]) -> serde_json::Value {
+    serde_json::json!({
+        "prices": rows.iter().map(|(qty, amount)| serde_json::json!({
+            "variant_id": variant,
+            "price_list_id": list,
+            "min_quantity": qty,
+            "price": { "amount": amount, "currency": "USD" }
+        })).collect::<Vec<_>>()
+    })
+}
+
 fn admin(shop: &Shop) -> Vec<(&'static str, String)> {
     vec![
         ("authorization", format!("Bearer {}", shop.token)),
@@ -174,11 +185,46 @@ async fn admin_api_creates_catalog_price_list_break_group_and_assignment() {
         "PATCH",
         &format!("/api/v1/admin/catalogs/{catalog_id}"),
         &admin(&shop),
-        Some(serde_json::json!({ "description": "Company assortment" })),
+        Some(serde_json::json!({
+            "description": "Company assortment",
+            "minimum_order_quantity": 6
+        })),
     )
     .await;
     assert_eq!(status, 200, "{updated}");
     assert_eq!(updated["description"], "Company assortment");
+    assert_eq!(updated["minimum_order_quantity"], 6);
+
+    let (status, cleared) = call(
+        shop.app.clone(),
+        "PATCH",
+        &format!("/api/v1/admin/catalogs/{catalog_id}"),
+        &admin(&shop),
+        Some(serde_json::json!({ "minimum_order_quantity": null })),
+    )
+    .await;
+    assert_eq!(status, 200, "{cleared}");
+    assert!(cleared["minimum_order_quantity"].is_null(), "{cleared}");
+
+    let (status, bare) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/catalogs",
+        &admin(&shop),
+        Some(serde_json::json!({ "name": "Bare" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{bare}");
+    let (status, refused) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/admin/catalogs/{}/activate", bare["id"].as_str().unwrap()),
+        &admin(&shop),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "audience_required");
 
     let (status, products) = call(
         shop.app.clone(),
@@ -318,6 +364,116 @@ async fn admin_api_creates_catalog_price_list_break_group_and_assignment() {
         .collect();
     assert!(mins.contains(&1) && mins.contains(&10), "{owned_prices}");
 
+    let (status, catalog_products) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/admin/catalogs/{catalog_id}/products?currency=USD"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{catalog_products}");
+    let variant = &catalog_products["data"][0]["variants"][0];
+    assert_eq!(variant["price"]["amount"], "9.00");
+    assert_eq!(variant["source"], "price_list");
+    assert_eq!(variant["breaks"].as_array().unwrap().len(), 2);
+    assert_eq!(variant["quantity_rule"]["minimum_order_quantity"], 6);
+
+    let rising = json_breaks(&variant_id, &owned_list, &[(1, "9.00"), (10, "11.00")]);
+    let (status, rising_body) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/prices/bulk_upsert",
+        &admin(&shop),
+        Some(rising),
+    )
+    .await;
+    assert_eq!(status, 422, "{rising_body}");
+
+    let mut eleven = Vec::new();
+    for qty in 1..=11 {
+        eleven.push(serde_json::json!({
+            "variant_id": variant_id,
+            "price_list_id": owned_list,
+            "min_quantity": qty,
+            "price": { "amount": "9.00", "currency": "USD" }
+        }));
+    }
+    let (status, too_many) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/prices/bulk_upsert",
+        &admin(&shop),
+        Some(serde_json::json!({ "prices": eleven })),
+    )
+    .await;
+    assert_eq!(status, 422, "{too_many}");
+
+    let (status, cleared_price) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/prices/bulk_upsert",
+        &admin(&shop),
+        Some(serde_json::json!({
+            "prices": [{
+                "variant_id": variant_id,
+                "price_list_id": owned_list,
+                "min_quantity": 10,
+                "price": null
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{cleared_price}");
+    let (status, after_clear) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/admin/price_lists/{owned_list}/products"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{after_clear}");
+    let mins: Vec<i64> = after_clear["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["min_quantity"].as_i64().unwrap())
+        .collect();
+    assert_eq!(mins, vec![1], "{after_clear}");
+
+    let body = serde_json::json!({
+        "prices": [{
+            "variant_id": variant_id,
+            "price_list_id": owned_list,
+            "min_quantity": 1,
+            "price": { "amount": "9.00", "currency": "USD" }
+        }]
+    });
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let app = shop.app.clone();
+        let headers = admin(&shop);
+        let body = body.clone();
+        tasks.push(tokio::spawn(async move {
+            call(app, "POST", "/api/v1/admin/prices/bulk_upsert", &headers, Some(body)).await
+        }));
+    }
+    for task in tasks {
+        let (status, body) = task.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, concurrent) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/admin/price_lists/{owned_list}/products"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{concurrent}");
+    assert_eq!(concurrent["data"].as_array().unwrap().len(), 1, "{concurrent}");
+
     let (status, activated) = call(
         shop.app.clone(),
         "POST",
@@ -350,6 +506,47 @@ async fn admin_api_creates_catalog_price_list_break_group_and_assignment() {
     .await;
     assert_eq!(status, 200, "{group_shown}");
     assert_eq!(group_shown["customers_count"], 1);
+    assert_eq!(group_shown["customer_ids"][0], customer_id);
+
+    let (status, other) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/customers",
+        &admin(&shop),
+        Some(serde_json::json!({ "email": "other@example.com" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{other}");
+    let (status, filtered) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/admin/customers?filter[customer_group_id][eq]={group_id}"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{filtered}");
+    let emails: Vec<&str> = filtered["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["email"].as_str().unwrap())
+        .collect();
+    assert_eq!(emails, vec!["buyer@example.com"], "{filtered}");
+
+    let (status, bulk_ids) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/admin/customers/bulk_add_to_groups",
+        &admin(&shop),
+        Some(serde_json::json!({
+            "ids": [other["id"]],
+            "customer_group_ids": [group_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{bulk_ids}");
+    assert_eq!(bulk_ids["added_count"], 1);
 
     let (status, companies) = call(
         shop.app.clone(),

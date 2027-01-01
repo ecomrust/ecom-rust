@@ -91,6 +91,17 @@ pub async fn show(tx: &Tx, group: Uuid) -> Res<CustomerGroup> {
     load(tx, group).await
 }
 
+pub async fn member_ids(tx: &Tx, group: Uuid) -> Res<Vec<Uuid>> {
+    load(tx, group).await?;
+    let rows = all(
+        tx,
+        "SELECT customer_id FROM customer_group_members WHERE store_id = $1 AND customer_group_id = $2 ORDER BY customer_id",
+        args![group],
+    )
+    .await?;
+    rows.iter().map(|row| id(tx, row, "customer_id")).collect()
+}
+
 pub async fn create(
     tx: &mut Tx,
     name: &str,

@@ -1984,6 +1984,7 @@ dependencies = [
  "ecom-db",
  "ecom-kernel",
  "ecom-types",
+ "rust_decimal",
  "sea-orm",
  "serde",
  "serde_json",

@@ -665,7 +665,7 @@ fn row(variant_id: Uuid, price: &str, compare_at: Option<&str>) -> ecom_pricing:
     };
     ecom_pricing::PriceRow {
         variant_id,
-        price: money(price),
+        price: Some(money(price)),
         compare_at_amount: compare_at.map(money),
         price_list_id: None,
         min_quantity: 1,

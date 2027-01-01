@@ -322,14 +322,17 @@ pub async fn add_products(tx: &mut Tx, list: Uuid, product_ids: &[Uuid]) -> Resu
             if exists.is_some() {
                 continue;
             }
-            exec(
+            let wrote = exec(
                 tx,
                 "INSERT INTO prices (id, store_id, variant_id, price_list_id, currency, amount, min_quantity, created_at, updated_at) \
-                 VALUES ($2, $1, $3, $4, $5, NULL, 1, now(), now())",
+                 VALUES ($2, $1, $3, $4, $5, NULL, 1, now(), now()) \
+                 ON CONFLICT (store_id, price_list_id, variant_id, currency, min_quantity) \
+                 WHERE price_list_id IS NOT NULL AND deleted_at IS NULL \
+                 DO NOTHING",
                 args![Uuid::now_v7(), variant, list, currency.as_str()],
             )
             .await?;
-            added += 1;
+            added += wrote as u32;
         }
     }
     Ok(added)
