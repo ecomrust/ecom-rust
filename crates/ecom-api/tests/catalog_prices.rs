@@ -313,7 +313,7 @@ async fn company_catalog_prices_breaks_and_quantity_rule() {
     assert_eq!(status, 200, "{admin_resolved}");
     assert_eq!(admin_resolved["price"]["amount"], "9.00");
 
-    let (status, store_resolved) = call(
+    let (status, store_company) = call(
         shop.app.clone(),
         "GET",
         &format!(
@@ -324,8 +324,18 @@ async fn company_catalog_prices_breaks_and_quantity_rule() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{store_resolved}");
-    assert_eq!(store_resolved["price"]["amount"], "9.00");
+    assert_eq!(status, 404, "{store_company}");
+
+    let (status, store_base) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/products/{product}"),
+        &store(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{store_base}");
+    assert_eq!(store_base["price"]["amount"], "12.00");
 
     let (status, hidden) = call(
         shop.app.clone(),
@@ -393,6 +403,44 @@ async fn company_catalog_prices_breaks_and_quantity_rule() {
     assert_eq!(status, 200, "{broken}");
     assert_eq!(broken["items"][0]["quantity"], 10);
     assert_eq!(broken["items"][0]["price"], "7.00");
+
+    let (eval_cart, eval_token) = create_cart(&shop).await;
+    let (status, eval_added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{eval_cart}/items"),
+        &guest(&shop, &eval_token),
+        Some(serde_json::json!({ "variant_id": other_variant, "quantity": 6 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{eval_added}");
+    exec(
+        &shop,
+        &format!(
+            "UPDATE carts SET company_id = {} WHERE store_id = {} AND id = {}",
+            uuid_sql(trade.company),
+            uuid_sql(shop.store_id),
+            uuid_sql(Uuid::parse_str(&eval_cart).unwrap())
+        ),
+    )
+    .await;
+    let (status, evaluated) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/store/carts/{eval_cart}"),
+        &guest(&shop, &eval_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{evaluated}");
+    let codes: Vec<&str> = evaluated["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"not_orderable"), "{evaluated}");
+    assert!(!codes.contains(&"quantity_below_catalog_rule"), "{evaluated}");
 
     let (guest_cart, guest_token) = create_cart(&shop).await;
     let (status, base_cart) = call(
@@ -542,4 +590,239 @@ async fn customer_group_catalog_prices_store_reads() {
     .await;
     assert_eq!(status, 200, "{admin}");
     assert_eq!(admin["price"]["amount"], "11.00");
+}
+
+async fn seed_priced_catalog(
+    shop: &Shop,
+    company: Uuid,
+    product: Uuid,
+    variant: Uuid,
+    name: &str,
+    amount: &str,
+) {
+    let catalog = Uuid::now_v7();
+    let list = Uuid::now_v7();
+    let store = uuid_sql(shop.store_id);
+    let now = now_sql();
+    exec(
+        shop,
+        &format!(
+            "INSERT INTO catalogs (id, store_id, name, status, products_count, created_at, updated_at) \
+             VALUES ({}, {store}, '{name}', 'active', 1, {now}, {now})",
+            uuid_sql(catalog)
+        ),
+    )
+    .await;
+    exec(
+        shop,
+        &format!(
+            "INSERT INTO catalog_assignments (id, store_id, catalog_id, audience_type, company_id, created_at, updated_at) \
+             VALUES ({}, {store}, {}, 'company', {}, {now}, {now})",
+            uuid_sql(Uuid::now_v7()),
+            uuid_sql(catalog),
+            uuid_sql(company)
+        ),
+    )
+    .await;
+    exec(
+        shop,
+        &format!(
+            "INSERT INTO catalog_products (id, store_id, catalog_id, product_id, created_at, updated_at) \
+             VALUES ({}, {store}, {}, {}, {now}, {now})",
+            uuid_sql(Uuid::now_v7()),
+            uuid_sql(catalog),
+            uuid_sql(product)
+        ),
+    )
+    .await;
+    exec(
+        shop,
+        &format!(
+            "INSERT INTO price_lists (id, store_id, name, status, catalog_id, created_at, updated_at) \
+             VALUES ({}, {store}, '{name} list', 'active', {}, {now}, {now})",
+            uuid_sql(list),
+            uuid_sql(catalog)
+        ),
+    )
+    .await;
+    exec(
+        shop,
+        &format!(
+            "INSERT INTO prices (id, store_id, variant_id, price_list_id, currency, amount, min_quantity, created_at, updated_at) \
+             VALUES ({}, {store}, {}, {}, 'USD', {}, 1, {now}, {now})",
+            uuid_sql(Uuid::now_v7()),
+            uuid_sql(variant),
+            uuid_sql(list),
+            money_sql(amount)
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nearer_company_catalog_keeps_its_price() {
+    let shop = shop().await;
+    let (product, variant) = live_product(&shop, "Nut", "12.00").await;
+    let parent = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    let store = uuid_sql(shop.store_id);
+    let now = now_sql();
+    let po = match test_dialect() {
+        Dialect::Postgres => "FALSE",
+        Dialect::Sqlite => "0",
+    };
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO companies (id, store_id, parent_id, root_id, depth, name, kind, po_number_required, created_at, updated_at) \
+             VALUES ({id}, {store}, NULL, {id}, 1, 'Parent', 'company', {po}, {now}, {now})",
+            id = uuid_sql(parent)
+        ),
+    )
+    .await;
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO companies (id, store_id, parent_id, root_id, depth, name, kind, po_number_required, created_at, updated_at) \
+             VALUES ({child}, {store}, {parent}, {parent}, 2, 'Child', 'division', {po}, {now}, {now})",
+            child = uuid_sql(child),
+            parent = uuid_sql(parent)
+        ),
+    )
+    .await;
+    seed_priced_catalog(&shop, child, product, variant, "Child trade", "9.00").await;
+    seed_priced_catalog(&shop, parent, product, variant, "Parent trade", "5.00").await;
+
+    let (status, admin) = call(
+        shop.app.clone(),
+        "GET",
+        &format!("/api/v1/admin/products/{product}?company_id={child}"),
+        &admin(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{admin}");
+    assert_eq!(admin["price"]["amount"], "9.00");
+
+    let (cart_id, token) = create_cart(&shop).await;
+    exec(
+        &shop,
+        &format!(
+            "UPDATE carts SET company_id = {} WHERE store_id = {} AND id = {}",
+            uuid_sql(child),
+            uuid_sql(shop.store_id),
+            uuid_sql(Uuid::parse_str(&cart_id).unwrap())
+        ),
+    )
+    .await;
+    let (status, added) = call(
+        shop.app.clone(),
+        "POST",
+        &format!("/api/v1/store/carts/{cart_id}/items"),
+        &guest(&shop, &token),
+        Some(serde_json::json!({ "variant_id": variant, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(added["items"][0]["price"], "9.00");
+}
+
+#[tokio::test]
+async fn store_filters_count_the_buyer_assortment() {
+    let shop = shop().await;
+    let (kept, _) = live_product(&shop, "Kept", "10.00").await;
+    let (_hidden, _) = live_product(&shop, "Hidden", "8.00").await;
+    let group = Uuid::now_v7();
+    let catalog = Uuid::now_v7();
+    let store_id = uuid_sql(shop.store_id);
+    let now = now_sql();
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO customer_groups (id, store_id, name, created_at, updated_at) \
+             VALUES ({}, {store_id}, 'Filter group', {now}, {now})",
+            uuid_sql(group)
+        ),
+    )
+    .await;
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO catalogs (id, store_id, name, status, products_count, created_at, updated_at) \
+             VALUES ({}, {store_id}, 'Filter trade', 'active', 1, {now}, {now})",
+            uuid_sql(catalog)
+        ),
+    )
+    .await;
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO catalog_assignments (id, store_id, catalog_id, audience_type, customer_group_id, created_at, updated_at) \
+             VALUES ({}, {store_id}, {}, 'customer_group', {}, {now}, {now})",
+            uuid_sql(Uuid::now_v7()),
+            uuid_sql(catalog),
+            uuid_sql(group)
+        ),
+    )
+    .await;
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO catalog_products (id, store_id, catalog_id, product_id, created_at, updated_at) \
+             VALUES ({}, {store_id}, {}, {}, {now}, {now})",
+            uuid_sql(Uuid::now_v7()),
+            uuid_sql(catalog),
+            uuid_sql(kept)
+        ),
+    )
+    .await;
+    let (status, registered) = call(
+        shop.app.clone(),
+        "POST",
+        "/api/v1/store/auth/register",
+        &store(&shop),
+        Some(serde_json::json!({
+            "email": "filter-buyer@example.com",
+            "password": "correct-horse"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{registered}");
+    let customer = Uuid::parse_str(registered["customer_id"].as_str().unwrap()).unwrap();
+    let access = registered["access_token"].as_str().unwrap().to_string();
+    exec(
+        &shop,
+        &format!(
+            "INSERT INTO customer_group_members (id, store_id, customer_group_id, customer_id, created_at, updated_at) \
+             VALUES ({}, {store_id}, {}, {}, {now}, {now})",
+            uuid_sql(Uuid::now_v7()),
+            uuid_sql(group),
+            uuid_sql(customer)
+        ),
+    )
+    .await;
+
+    let (status, guest) = call(
+        shop.app.clone(),
+        "GET",
+        "/api/v1/store/products/filters",
+        &store(&shop),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{guest}");
+    assert_eq!(guest["total_count"], 2);
+
+    let mut headers = store(&shop);
+    headers.push(("authorization", format!("Bearer {access}")));
+    let (status, filtered) = call(
+        shop.app.clone(),
+        "GET",
+        "/api/v1/store/products/filters",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{filtered}");
+    assert_eq!(filtered["total_count"], 1);
 }

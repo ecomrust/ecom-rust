@@ -306,13 +306,16 @@ fn store_buyer(
     auth: &RequestAuth,
     pairs: &[(String, String)],
 ) -> Result<ecom_catalog::PriceBuyer, ApiError> {
-    let company_id = match query_value(pairs, "company_id") {
-        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|_| ApiError::validation())?),
-        _ => None,
-    };
+    if let Some(raw) = query_value(pairs, "company_id")
+        && !raw.is_empty()
+    {
+        Uuid::parse_str(raw).map_err(|_| ApiError::validation())?;
+        // Membership is not stored yet, so a Store caller cannot prove this company.
+        return Err(ApiError::not_found());
+    }
     Ok(ecom_catalog::PriceBuyer {
         customer_id: auth.customer_id,
-        company_id,
+        company_id: None,
     })
 }
 
@@ -445,7 +448,13 @@ pub async fn products_filters(
     let (store_id, channel) = request_scope(&req)?;
     let query = list_query(&state, store_id, &pairs).await?;
     let tx = store_scope(&state, store_id, channel).await?;
-    let page = ecom_catalog::store_products(&tx, &state.kernel.ports, channel, query)
+    let auth = req
+        .extensions()
+        .get::<RequestAuth>()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    let buyer = store_buyer(&auth, &pairs)?;
+    let page = ecom_catalog::store_products_for(&tx, &state.kernel.ports, channel, query, buyer)
         .await
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;

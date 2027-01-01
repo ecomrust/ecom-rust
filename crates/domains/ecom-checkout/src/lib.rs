@@ -1456,7 +1456,7 @@ async fn evaluate(
             *summed.entry(item.variant_id).or_default() += item.quantity;
         }
         for (variant_id, quantity) in summed {
-            if ports
+            match ports
                 .pricing
                 .quantity_allowed(
                     tx,
@@ -1465,10 +1465,18 @@ async fn evaluate(
                     quantity,
                 )
                 .await
-                .is_err()
             {
-                out.push(req("cart", "quantity_below_catalog_rule"));
-                break;
+                Ok(()) => {}
+                Err(err) if err.code == "not_orderable" => {
+                    if !out.iter().any(|row| row.code == "not_orderable") {
+                        out.push(req("cart", "not_orderable"));
+                    }
+                }
+                Err(err) if err.code == "quantity_below_catalog_rule" => {
+                    out.push(req("cart", "quantity_below_catalog_rule"));
+                    break;
+                }
+                Err(err) => return Err(err),
             }
         }
     }

@@ -25,14 +25,30 @@ pub(crate) async fn resolve_catalogs(
     customer_id: Option<Uuid>,
     company_id: Option<Uuid>,
 ) -> Result<Vec<ResolvedCatalog>> {
+    Ok(resolve_catalog_groups(tx, customer_id, company_id)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+pub(crate) async fn resolve_catalog_groups(
+    tx: &Tx,
+    customer_id: Option<Uuid>,
+    company_id: Option<Uuid>,
+) -> Result<Vec<Vec<ResolvedCatalog>>> {
     if let Some(company_id) = company_id {
         let groups = company_groups(tx, company_id).await?;
         if !groups.is_empty() {
-            return Ok(groups.into_iter().flatten().collect());
+            return Ok(groups);
         }
     }
     if let Some(customer_id) = customer_id {
-        return group_catalogs(tx, customer_id).await;
+        let catalogs = group_catalogs(tx, customer_id).await?;
+        if catalogs.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![catalogs]);
     }
     Ok(Vec::new())
 }
@@ -224,7 +240,8 @@ pub(crate) async fn quotes(
     req: &PriceRequest,
     base: &HashMap<Uuid, Vec<ecom_kernel::ports::dto::BasePrice>>,
 ) -> Result<Vec<PriceQuote>> {
-    let catalogs = resolve_catalogs(tx, req.customer_id, req.company_id).await?;
+    let groups = resolve_catalog_groups(tx, req.customer_id, req.company_id).await?;
+    let catalogs: Vec<ResolvedCatalog> = groups.iter().flatten().cloned().collect();
     let mut out = Vec::new();
     for (index, variant_id) in req.variant_ids.iter().enumerate() {
         let quantity = req.quantity_at(index);
@@ -233,7 +250,7 @@ pub(crate) async fn quotes(
                 continue;
             }
         }
-        if let Some(amount) = list_price(tx, &catalogs, *variant_id, &req.currency, quantity).await? {
+        if let Some(amount) = list_price(tx, &groups, *variant_id, &req.currency, quantity).await? {
             out.push(PriceQuote {
                 variant_id: *variant_id,
                 amount,
@@ -257,34 +274,39 @@ pub(crate) async fn quotes(
 
 async fn list_price(
     tx: &Tx,
-    catalogs: &[ResolvedCatalog],
+    groups: &[Vec<ResolvedCatalog>],
     variant_id: Uuid,
     currency: &str,
     quantity: i32,
 ) -> Result<Option<String>> {
-    let mut best: Option<(Decimal, i32, Uuid, String)> = None;
-    for catalog in catalogs {
-        let Some(list_id) = owned_list(tx, catalog.id).await? else {
-            continue;
-        };
-        let Some(amount) = rung(tx, list_id, variant_id, currency, quantity).await? else {
-            continue;
-        };
-        let parsed = Decimal::from_str(&amount).unwrap_or(Decimal::ZERO);
-        let take = match &best {
-            None => true,
-            Some((best_amount, best_pos, best_id, _)) => {
-                parsed < *best_amount
-                    || (parsed == *best_amount
-                        && (catalog.position < *best_pos
-                            || (catalog.position == *best_pos && catalog.id < *best_id)))
+    for group in groups {
+        let mut best: Option<(Decimal, i32, Uuid, String)> = None;
+        for catalog in group {
+            let Some(list_id) = owned_list(tx, catalog.id).await? else {
+                continue;
+            };
+            let Some(amount) = rung(tx, list_id, variant_id, currency, quantity).await? else {
+                continue;
+            };
+            let parsed = Decimal::from_str(&amount).unwrap_or(Decimal::ZERO);
+            let take = match &best {
+                None => true,
+                Some((best_amount, best_pos, best_id, _)) => {
+                    parsed < *best_amount
+                        || (parsed == *best_amount
+                            && (catalog.position < *best_pos
+                                || (catalog.position == *best_pos && catalog.id < *best_id)))
+                }
+            };
+            if take {
+                best = Some((parsed, catalog.position, catalog.id, amount));
             }
-        };
-        if take {
-            best = Some((parsed, catalog.position, catalog.id, amount));
+        }
+        if let Some((_, _, _, amount)) = best {
+            return Ok(Some(amount));
         }
     }
-    Ok(best.map(|(_, _, _, amount)| amount))
+    Ok(None)
 }
 
 async fn owned_list(tx: &Tx, catalog_id: Uuid) -> Result<Option<Uuid>> {
