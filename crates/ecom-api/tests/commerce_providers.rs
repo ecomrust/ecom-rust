@@ -254,6 +254,7 @@ async fn storefront_search_through_host() {
             &tenant,
             &SearchRequest {
                 query: "hel".into(),
+                prices_hidden: false,
             },
         )
         .await
@@ -285,6 +286,7 @@ async fn newline_search_returns_the_published_product() {
     let tenant = TenantContext::new(shop.store_id, "storefront");
     let request = SearchRequest {
         query: "Hello\nLamp".into(),
+        prices_hidden: false,
     };
     let database = shop
         .ports

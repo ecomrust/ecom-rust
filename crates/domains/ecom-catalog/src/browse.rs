@@ -17,6 +17,9 @@ pub struct StoreListQuery {
     pub cursor: Option<Uuid>,
     pub category_id: Option<Uuid>,
     pub product_ids: Option<Vec<Uuid>>,
+    pub price_gte: Option<String>,
+    pub price_lte: Option<String>,
+    pub prices_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -77,26 +80,59 @@ pub async fn store_products_for(
             kept.push(id);
         }
     }
-    let total_count = kept.len();
-    if let Some(cursor) = query.cursor {
-        kept.retain(|id| *id > cursor);
-    }
-    let has_more = kept.len() > STORE_PAGE_SIZE;
-    kept.truncate(STORE_PAGE_SIZE);
-    let next_cursor = if has_more {
-        kept.last().copied()
-    } else {
-        None
-    };
     let mut products = load_products(tx, ports, &kept).await?;
     products.retain(|product| product.status == "active");
     crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
+    products.sort_by_key(|product| product.id);
+    if !query.prices_hidden {
+        products.retain(|product| price_in_range(product, query.price_gte.as_deref(), query.price_lte.as_deref()));
+    }
+    let total_count = products.len();
+    if let Some(cursor) = query.cursor {
+        products.retain(|product| product.id > cursor);
+    }
+    let has_more = products.len() > STORE_PAGE_SIZE;
+    products.truncate(STORE_PAGE_SIZE);
+    let next_cursor = if has_more {
+        products.last().map(|product| product.id)
+    } else {
+        None
+    };
     Ok(StoreProductPage {
         products,
         next_cursor,
         has_more,
         total_count,
     })
+}
+
+fn price_in_range(product: &ProductView, gte: Option<&str>, lte: Option<&str>) -> bool {
+    if gte.is_none() && lte.is_none() {
+        return true;
+    }
+    let Some(price) = product.price.as_ref() else {
+        return false;
+    };
+    let Ok(amount) = ecom_types::parse_canonical_amount(&price.amount) else {
+        return false;
+    };
+    if let Some(raw) = gte {
+        let Ok(min) = ecom_types::parse_canonical_amount(raw) else {
+            return false;
+        };
+        if amount < min {
+            return false;
+        }
+    }
+    if let Some(raw) = lte {
+        let Ok(max) = ecom_types::parse_canonical_amount(raw) else {
+            return false;
+        };
+        if amount > max {
+            return false;
+        }
+    }
+    true
 }
 
 pub async fn store_categories(

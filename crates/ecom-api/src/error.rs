@@ -647,6 +647,14 @@ impl ApiError {
         )
     }
 
+    pub fn trade_access_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "trade_access_required",
+            "Trade access is required",
+        )
+    }
+
     pub fn invalid_idempotency_key() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,

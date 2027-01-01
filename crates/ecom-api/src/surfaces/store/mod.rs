@@ -404,6 +404,7 @@ async fn list_query(
     state: &crate::state::AppState,
     store_id: Uuid,
     pairs: &[(String, String)],
+    prices_hidden: bool,
 ) -> Result<ecom_catalog::StoreListQuery, ApiError> {
     let cursor = match query_value(pairs, "cursor") {
         Some(raw) if !raw.is_empty() => {
@@ -428,6 +429,7 @@ async fn list_query(
                 &tenant,
                 &ecom_kernel::ports::dto::SearchRequest {
                     query: search.to_string(),
+                    prices_hidden,
                 },
             )
             .await
@@ -436,11 +438,32 @@ async fn list_query(
     } else {
         None
     };
+    let price_gte = price_bound(pairs, "filter[price][gte]")?;
+    let price_lte = price_bound(pairs, "filter[price][lte]")?;
     Ok(ecom_catalog::StoreListQuery {
         cursor,
         category_id,
         product_ids,
+        price_gte,
+        price_lte,
+        prices_hidden,
     })
+}
+
+fn price_bound(pairs: &[(String, String)], key: &str) -> Result<Option<String>, ApiError> {
+    match query_value(pairs, key) {
+        Some(raw) if !raw.is_empty() => {
+            ecom_types::parse_canonical_amount(raw).map_err(|_| ApiError::validation())?;
+            Ok(Some(raw.to_string()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn prices_hidden(req: &axum::extract::Request) -> bool {
+    req.extensions()
+        .get::<LocaleContext>()
+        .is_some_and(|locale| locale.prices_hidden)
 }
 
 #[utoipa::path(
@@ -455,7 +478,7 @@ pub async fn products_index(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let pairs = query_pairs(&req);
     let (store_id, channel) = request_scope(&req)?;
-    let query = list_query(&state, store_id, &pairs).await?;
+    let query = list_query(&state, store_id, &pairs, prices_hidden(&req)).await?;
     let tx = store_scope(&state, store_id, channel).await?;
     let auth = req
         .extensions()
@@ -497,7 +520,7 @@ pub async fn products_filters(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let pairs = query_pairs(&req);
     let (store_id, channel) = request_scope(&req)?;
-    let query = list_query(&state, store_id, &pairs).await?;
+    let query = list_query(&state, store_id, &pairs, prices_hidden(&req)).await?;
     let tx = store_scope(&state, store_id, channel).await?;
     let auth = req
         .extensions()
