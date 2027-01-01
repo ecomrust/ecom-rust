@@ -1430,9 +1430,9 @@ async fn evaluate(
     for row in extra {
         let code = row.get("code").and_then(|v| v.as_str()).unwrap_or("plugin_required");
         let step = row.get("step").and_then(|v| v.as_str()).unwrap_or("confirm");
-        if !enabled.iter().any(|plugin| code.starts_with(&format!("{plugin}."))) {
-            continue;
-        }
+        // The host returns a requirement only for a plugin this call ran, including
+        // a suspended plugin whose half-open probe just succeeded. That plugin was
+        // not in the enabled list loaded before the probe.
         if out.iter().any(|existing| existing.code == code) {
             continue;
         }
