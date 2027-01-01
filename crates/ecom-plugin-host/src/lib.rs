@@ -747,15 +747,20 @@ impl PluginHost for Host {
             let entry = screens
                 .iter()
                 .find(|screen| path.starts_with(&format!("{}/", screen.id)))?;
-            let file = if path.ends_with("/index.html") || path.ends_with(&format!("{}/", entry.id))
-            {
+            let rest = path.strip_prefix(&format!("{}/", entry.id)).unwrap_or(path);
+            let file = if rest.is_empty() || rest == "index.html" {
                 entry.entry.clone()
             } else {
-                path.to_string()
+                match entry.entry.rsplit_once('/') {
+                    Some((dir, _)) => format!("{dir}/{rest}"),
+                    None => rest.to_string(),
+                }
             };
             let bytes = self.inner.plugin_file(id, &file).await.ok()??;
             let mime = if file.ends_with(".html") {
                 "text/html; charset=utf-8"
+            } else if file.ends_with(".js") {
+                "text/javascript; charset=utf-8"
             } else {
                 "application/octet-stream"
             };
