@@ -201,7 +201,7 @@ async fn cli_bundled_defaults_uninstall_refused_after_setup() {
     )
     .await
     .expect("setup");
-    for plugin in ["ecom.tax", "ecom.shipping", "ecom.email", "ecom.payments"] {
+    for plugin in ["ecom.tax", "ecom.shipping", "ecom.email", "ecom.pricing", "ecom.inventory", "ecom.search", "ecom.payments"] {
         ecom_app::plugin_install(&format!("bundled:{plugin}"))
             .await
             .unwrap_or_else(|err| panic!("install {plugin}: {err}"));

@@ -25,11 +25,19 @@ pub fn name() -> &'static str {
 #[derive(Clone)]
 pub struct Inventory {
     db: Db,
+    plugins: Option<std::sync::Arc<ecom_kernel::Plugins>>,
 }
 
 impl Inventory {
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self { db, plugins: None }
+    }
+
+    pub fn with_plugins(db: Db, plugins: std::sync::Arc<ecom_kernel::Plugins>) -> Self {
+        Self {
+            db,
+            plugins: Some(plugins),
+        }
     }
 }
 
@@ -214,11 +222,62 @@ async fn tracked(tx: &Tx, items: &[StockLine]) -> Result<Vec<StockLine>, Workflo
     Ok(items.iter().filter(|item| !untracked.contains(&item.variant_id)).cloned().collect())
 }
 
-async fn available_count(tx: &Tx, variant: Uuid) -> Result<i32, WorkflowError> {
-    Ok(stock_counts(tx, &[variant])
-        .await?
-        .get(&variant)
-        .map_or(0, |count| count.available))
+struct PluginStockRow {
+    variant_id: Uuid,
+    stock_location_id: Uuid,
+    on_hand: i32,
+}
+
+fn plugin_stock_rows(answer: &serde_json::Value) -> Result<Vec<PluginStockRow>, WorkflowError> {
+    let rows = answer.as_array().ok_or_else(|| {
+        WorkflowError::new("plugin_unavailable", "inventory provider returned no stock rows")
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let variant_id = row["variant_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(|| {
+                WorkflowError::new("plugin_unavailable", "inventory provider returned a bad variant")
+            })?;
+        let stock_location_id = row["stock_location_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(|| {
+                WorkflowError::new("plugin_unavailable", "inventory provider returned a bad location")
+            })?;
+        let on_hand = row["on_hand"].as_i64().ok_or_else(|| {
+            WorkflowError::new("plugin_unavailable", "inventory provider returned no on_hand")
+        })?;
+        out.push(PluginStockRow {
+            variant_id,
+            stock_location_id,
+            on_hand: on_hand as i32,
+        });
+    }
+    Ok(out)
+}
+
+async fn default_location_id(tx: &Tx) -> Result<Option<Uuid>, WorkflowError> {
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "SELECT id FROM stock_locations WHERE store_id = $1::uuid AND is_default AND deleted_at IS NULL"
+        }
+        Dialect::Sqlite => {
+            "SELECT id FROM stock_locations WHERE store_id = ? AND is_default AND deleted_at IS NULL"
+        }
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [uuid_val(tx.dialect(), tx.store_id())],
+        ))
+        .await
+        .map_err(db_err)?;
+    row.map(|row| parse_uuid(tx.dialect(), &row, "id").map_err(|e| WorkflowError::new("internal_error", e)))
+        .transpose()
 }
 
 /// Counts at the default location, plus the best single location a shopper can buy from.
@@ -1063,22 +1122,103 @@ impl InventoryPort for Inventory {
         tenant: &TenantContext,
         items: &[StockQuery],
     ) -> Result<Vec<StockAnswer>, WorkflowError> {
+        let plugin_rows = if let Some(plugins) = &self.plugins
+            && !plugins.providers("inventory").await.is_empty()
+        {
+            let variant_ids: Vec<String> = items
+                .iter()
+                .map(|item| item.variant_id.to_string())
+                .collect();
+            let answer = plugins
+                .invoke_provider(
+                    tenant,
+                    ecom_kernel::ProviderCall {
+                        contract: "inventory".into(),
+                        provider: "ecom.inventory:internal".into(),
+                        operation: "stock-levels".into(),
+                        payload: serde_json::json!({
+                            "variant_ids": variant_ids,
+                            "location": null,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|err| WorkflowError::new(err.code, err.message))?;
+            Some(plugin_stock_rows(&answer)?)
+        } else {
+            None
+        };
         let tx = self
             .db
             .begin_read(tenant)
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let variants: Vec<Uuid> = items.iter().map(|item| item.variant_id).collect();
+        let counts = stock_counts(&tx, &variants).await?;
+        let default_location = default_location_id(&tx).await?;
         let mut out = Vec::new();
         for item in items {
+            let available = match &plugin_rows {
+                Some(rows) => {
+                    let core = counts.get(&item.variant_id).copied().unwrap_or_default();
+                    let plugin_on_hand = rows
+                        .iter()
+                        .find(|row| {
+                            row.variant_id == item.variant_id
+                                && default_location.is_none_or(|location| row.stock_location_id == location)
+                        })
+                        .map(|row| row.on_hand)
+                        .unwrap_or(0);
+                    let held = core.on_hand.saturating_sub(core.available);
+                    (plugin_on_hand.saturating_sub(held)).max(0)
+                }
+                None => counts
+                    .get(&item.variant_id)
+                    .map(|count| count.available)
+                    .unwrap_or(0),
+            };
             out.push(StockAnswer {
                 variant_id: item.variant_id,
-                available: available_count(&tx, item.variant_id).await?,
+                available,
             });
         }
         tx.rollback()
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
         Ok(out)
+    }
+
+    async fn stock_rows(
+        &self,
+        tenant: &TenantContext,
+        variants: &[Uuid],
+        location: Option<Uuid>,
+    ) -> Result<Vec<LevelInfo>, WorkflowError> {
+        let collect = |levels: HashMap<Uuid, Vec<LevelInfo>>| {
+            let mut rows = Vec::new();
+            for variant in variants {
+                if let Some(found) = levels.get(variant) {
+                    rows.extend(found.iter().filter(|row| {
+                        location.is_none_or(|wanted| row.stock_location_id == wanted)
+                    }).cloned());
+                }
+            }
+            rows
+        };
+        if let Some(tx) = ecom_kernel::current_held_tx() {
+            return Ok(collect(admin::levels_of(tx, variants).await?));
+        }
+        let tx = self
+            .db
+            .begin_read(tenant)
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let rows = collect(admin::levels_of(&tx, variants).await?);
+        tx.commit()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        Ok(rows)
     }
 
     async fn stock(

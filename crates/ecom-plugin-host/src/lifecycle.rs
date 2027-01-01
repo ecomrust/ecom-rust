@@ -2713,7 +2713,7 @@ async fn store_selects_bundled_default(host: &HostInner, plugin: &str) -> Result
     let platform_default = package.manifest.providers.iter().any(|provider| {
         matches!(
             contract_name(&provider.contract),
-            Some("tax" | "delivery-rate" | "email-delivery")
+            Some("tax" | "delivery-rate" | "email-delivery" | "pricing" | "inventory" | "search")
         )
     });
     if platform_default && !stores.is_empty() {

@@ -30,6 +30,9 @@ jobs:
             plugins/ecom.shipping/target
             plugins/ecom.stripe/target
             plugins/ecom.email/target
+            plugins/ecom.pricing/target
+            plugins/ecom.inventory/target
+            plugins/ecom.search/target
             crates/ecom-plugin-host/tests/fixtures/payment-charge/target
             crates/ecom-plugin-host/tests/fixtures/email-send/target
             crates/ecom-plugin-host/tests/fixtures/delivery-rate/target

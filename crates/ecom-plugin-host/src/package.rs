@@ -106,6 +106,21 @@ pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
         manifest: include_str!("../../../plugins/ecom.email/plugin.toml"),
         component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.email/component.wasm")),
     },
+    BundledPlugin {
+        id: "ecom.pricing",
+        manifest: include_str!("../../../plugins/ecom.pricing/plugin.toml"),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.pricing/component.wasm")),
+    },
+    BundledPlugin {
+        id: "ecom.inventory",
+        manifest: include_str!("../../../plugins/ecom.inventory/plugin.toml"),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.inventory/component.wasm")),
+    },
+    BundledPlugin {
+        id: "ecom.search",
+        manifest: include_str!("../../../plugins/ecom.search/plugin.toml"),
+        component: include_bytes!(concat!(env!("OUT_DIR"), "/ecom.search/component.wasm")),
+    },
 ];
 
 /// The bundled plugin an install source names, with or without the `bundled:` prefix.

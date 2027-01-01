@@ -1,0 +1,18 @@
+id = "ecom.inventory"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Internal inventory"
+description = "Bundled inventory provider that reads the store's persisted stock levels."
+kind = "extension"
+category = "inventory"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[capabilities]
+core_services = ["inventory"]
+
+[[providers]]
+contract = "inventory"
+key = "internal"
+label = "Internal inventory"

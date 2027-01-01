@@ -62,6 +62,9 @@ pub(crate) fn contract_name(contract: &str) -> Option<&'static str> {
         "tax" => Some("tax"),
         "delivery-rate" => Some("delivery-rate"),
         "email-delivery" => Some("email-delivery"),
+        "pricing" => Some("pricing"),
+        "inventory" => Some("inventory"),
+        "search" => Some("search"),
         _ => None,
     }
 }

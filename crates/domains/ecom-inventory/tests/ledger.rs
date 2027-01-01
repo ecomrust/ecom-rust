@@ -1675,3 +1675,78 @@ async fn level_with_incoming_stock_cannot_be_deleted() {
     admin::delete_level(&mut tx, destination).await.unwrap();
     tx.commit().await.unwrap();
 }
+
+struct StockPlugin {
+    location: Uuid,
+    on_hand: i64,
+}
+
+#[async_trait::async_trait]
+impl ecom_kernel::plugins::PluginHost for StockPlugin {
+    fn snapshot(&self) -> ecom_kernel::PluginSnapshot {
+        ecom_kernel::PluginSnapshot::default()
+    }
+
+    async fn providers(&self, contract: &str) -> Vec<ecom_kernel::ProviderInfo> {
+        if contract != "inventory" {
+            return Vec::new();
+        }
+        vec![ecom_kernel::ProviderInfo {
+            plugin_id: "ecom.inventory".into(),
+            key: "internal".into(),
+            label: None,
+            features: Vec::new(),
+            storefront_adapter: None,
+            secrets: Vec::new(),
+        }]
+    }
+
+    async fn invoke_provider(
+        &self,
+        _tenant: &TenantContext,
+        call: ecom_kernel::ProviderCall,
+    ) -> Result<Value, ecom_kernel::PluginInvokeError> {
+        let variant = call.payload["variant_ids"][0].as_str().unwrap_or_default();
+        Ok(json!([{
+            "variant_id": variant,
+            "stock_location_id": self.location,
+            "on_hand": self.on_hand,
+            "backorderable": false,
+        }]))
+    }
+}
+
+#[tokio::test]
+async fn availability_uses_plugin_stock_rows() {
+    let shop = Shop::new().await;
+    let variant = shop.variant(Some(5)).await;
+    shop.sql(&format!(
+        "UPDATE stock_levels SET allocated_count = 3 WHERE store_id = {} AND variant_id = {}",
+        shop.store(),
+        id(variant)
+    ))
+    .await;
+    let inventory = Inventory::with_plugins(
+        shop.db.clone(),
+        std::sync::Arc::new(ecom_kernel::Plugins::new(std::sync::Arc::new(StockPlugin {
+            location: shop.location,
+            on_hand: 11,
+        }))),
+    );
+    let answers = inventory
+        .availability(
+            &shop.ctx,
+            &[ecom_kernel::ports::dto::StockQuery {
+                variant_id: variant,
+                quantity: 1,
+            }],
+        )
+        .await
+        .expect("availability");
+    assert_eq!(
+        answers[0].available, 8,
+        "availability must use the plugin on_hand and still subtract the reserved hold"
+    );
+    assert_ne!(answers[0].available, 2, "plugin rows were discarded");
+    assert_ne!(answers[0].available, 11, "reserved subtraction was dropped");
+}

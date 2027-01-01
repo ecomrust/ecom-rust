@@ -845,6 +845,7 @@ pub fn bundled_fallback(contract: &str) -> Option<&'static str> {
     match contract.replace('_', "-").as_str() {
         "delivery-rate" => Some("ecom.shipping:internal"),
         "tax" => Some("ecom.tax:internal"),
+        "pricing" => Some("ecom.pricing:internal"),
         "search" => Some("ecom.search:database"),
         "inventory" => Some("ecom.inventory:internal"),
         _ => None,

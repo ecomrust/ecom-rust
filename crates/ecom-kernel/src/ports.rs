@@ -808,6 +808,15 @@ pub trait InventoryPort: Send + Sync {
     ) -> Result<HashMap<Uuid, Vec<dto::LevelInfo>>, WorkflowError> {
         Err(missing("InventoryPort"))
     }
+    /// Stock rows for the bundled provider. Does not call the plugin host.
+    async fn stock_rows(
+        &self,
+        _tenant: &TenantContext,
+        _variants: &[Uuid],
+        _location: Option<Uuid>,
+    ) -> Result<Vec<dto::LevelInfo>, WorkflowError> {
+        Err(missing("InventoryPort"))
+    }
     /// The store's live stock location with this name, ignoring case.
     async fn store_location_named(&self, tx: &Tx, name: &str) -> Result<Option<dto::LocationInfo>, WorkflowError> {
         let _ = (tx, name);
@@ -867,6 +876,15 @@ pub trait PricingPort: Send + Sync {
         tenant: &TenantContext,
         req: &PriceRequest,
     ) -> Result<Vec<PriceQuote>, WorkflowError>;
+    /// Persisted prices for the bundled provider. Does not call the plugin host.
+    async fn resolve_internal_prices(
+        &self,
+        tenant: &TenantContext,
+        req: &PriceRequest,
+    ) -> Result<Vec<PriceQuote>, WorkflowError> {
+        let _ = (tenant, req);
+        Err(missing("PricingPort"))
+    }
     async fn base_prices(
         &self,
         tx: &Tx,

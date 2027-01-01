@@ -120,7 +120,7 @@ ECOM_PUBLISHABLE_KEY=$(ecom api-keys create --name storefront --kind publishable
 
 `--channel CODE` binds a publishable key to a channel other than the default. Secret keys use `--kind secret --scopes read_products,read_orders` and default to read access. When several stores exist, pass `--store ID`. Both commands use `ECOM_DATABASE__URL` and the same secrets as the server.
 
-`ecom server` installs its default bundled plugins, `ecom.email`, `ecom.payments`, `ecom.shipping`, and `ecom.tax`, and upgrades them when a newer bundled version ships.
+`ecom server` installs its default bundled plugins, `ecom.email`, `ecom.inventory`, `ecom.payments`, `ecom.pricing`, `ecom.search`, `ecom.shipping`, and `ecom.tax`, and upgrades them when a newer bundled version ships.
 
 ## Email and webhooks
 

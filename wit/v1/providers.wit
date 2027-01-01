@@ -204,3 +204,61 @@ interface email-delivery-provider {
   record receipt { message-id: string }
   send: func(ctx: call-context, binding: binding, message: message) -> result<receipt, plugin-error>;
 }
+
+interface pricing-provider {
+  use types.{call-context, plugin-error, binding, id, money, currency, timestamp};
+  record pricing-context {
+    currency: currency,
+    country: option<string>,
+    market-id: option<id>,
+    channel-id: option<id>,
+    customer-id: option<id>,
+    company-id: option<id>,
+    purchase-id: option<id>,
+    at: timestamp,
+  }
+  record price-query { variant-id: id, quantity: u32 }
+  record price { amount: money, compare-at: option<money>, price-list-id: option<id> }
+  variant price-answer { priced(price), unpriced, delegate }
+  prices: func(ctx: call-context, binding: binding, context: pricing-context, items: list<price-query>) -> result<list<price-answer>, plugin-error>;
+}
+
+interface inventory-provider {
+  use types.{call-context, plugin-error, binding, id};
+  record stock-level { variant-id: id, stock-location-id: id, on-hand: s64, backorderable: bool }
+  stock-levels: func(ctx: call-context, binding: binding, variant-ids: list<id>, location: option<id>) -> result<list<stock-level>, plugin-error>;
+}
+
+interface search-provider {
+  use types.{call-context, plugin-error, binding, id, json, currency, page-request};
+  enum audience { storefront, back-office }
+  record scope {
+    audience: audience,
+    channel-id: option<id>,
+    market-id: option<id>,
+    catalog-ids: list<id>,
+    customer-id: option<id>,
+    category-id: option<id>,
+    collection-id: option<id>,
+    seller-id: option<id>,
+    locale: string,
+    currency: currency,
+    prices-hidden: bool,
+  }
+  record filter { field: string, op: string, value: json }
+  record search-request { scope: scope, query: option<string>, filters: list<filter>, sort: option<string>, page: page-request }
+  record search-result { product-ids: list<id>, total: u64, next-cursor: option<string> }
+  record facet-value { value: string, label: string, count: u64 }
+  record facet { id: string, kind: string, label: string, values: list<facet-value>, range: option<json> }
+  record sort-option { id: string, label: string }
+  record facets-result { facets: list<facet>, sorts: list<sort-option>, default-sort: string, total: u64 }
+  record custom-field-def { key: string, field-type: string, searchable: bool, sortable: bool }
+  record index-document { product-id: id, version: s64, body: json }
+
+  search: func(ctx: call-context, binding: binding, request: search-request) -> result<search-result, plugin-error>;
+  facets: func(ctx: call-context, binding: binding, request: search-request) -> result<facets-result, plugin-error>;
+  ensure-index: func(ctx: call-context, binding: binding, fields: list<custom-field-def>) -> result<_, plugin-error>;
+  index: func(ctx: call-context, binding: binding, documents: list<index-document>) -> result<_, plugin-error>;
+  remove: func(ctx: call-context, binding: binding, product-ids: list<id>) -> result<_, plugin-error>;
+  clear: func(ctx: call-context, binding: binding) -> result<_, plugin-error>;
+}

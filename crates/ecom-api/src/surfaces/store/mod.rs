@@ -348,7 +348,7 @@ async fn list_query(
             .kernel
             .ports
             .search
-            .database_search(
+            .search(
                 &tenant,
                 &ecom_kernel::ports::dto::SearchRequest {
                     query: search.to_string(),

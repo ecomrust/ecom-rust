@@ -39,6 +39,21 @@ world email-delivery {
   export email-delivery-provider;
 }
 
+world pricing {
+  include plugin-base;
+  export pricing-provider;
+}
+
+world inventory {
+  include plugin-base;
+  export inventory-provider;
+}
+
+world search {
+  include plugin-base;
+  export search-provider;
+}
+
 world extension {
   include plugin-base;
   export hook;

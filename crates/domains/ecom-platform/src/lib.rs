@@ -21,11 +21,19 @@ pub fn name() -> &'static str {
 #[derive(Clone)]
 pub struct DatabaseSearch {
     db: Db,
+    plugins: Option<std::sync::Arc<ecom_kernel::Plugins>>,
 }
 
 impl DatabaseSearch {
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self { db, plugins: None }
+    }
+
+    pub fn with_plugins(db: Db, plugins: std::sync::Arc<ecom_kernel::Plugins>) -> Self {
+        Self {
+            db,
+            plugins: Some(plugins),
+        }
     }
 }
 
@@ -36,6 +44,46 @@ impl SearchPort for DatabaseSearch {
         tenant: &TenantContext,
         req: &SearchRequest,
     ) -> Result<SearchPage, WorkflowError> {
+        if let Some(plugins) = &self.plugins
+            && !plugins.providers("search").await.is_empty()
+        {
+            let answer = plugins
+                .invoke_provider(
+                    tenant,
+                    ecom_kernel::ProviderCall {
+                        contract: "search".into(),
+                        provider: "ecom.search:database".into(),
+                        operation: "search".into(),
+                        payload: serde_json::json!({
+                            "scope": {
+                                "audience": "storefront",
+                                "catalog_ids": [],
+                                "locale": "en",
+                                "currency": "USD",
+                                "prices_hidden": false,
+                            },
+                            "query": req.query,
+                            "filters": [],
+                            "page": { "limit": 20 },
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|err| WorkflowError::new(err.code, err.message))?;
+            let mut product_ids = Vec::new();
+            if let Some(ids) = answer.get("product_ids").and_then(|ids| ids.as_array()) {
+                for id in ids {
+                    let raw = id.as_str().ok_or_else(|| {
+                        WorkflowError::new("plugin_unavailable", "search provider returned a bad id")
+                    })?;
+                    product_ids.push(Uuid::parse_str(raw).map_err(|_| {
+                        WorkflowError::new("plugin_unavailable", "search provider returned a bad id")
+                    })?);
+                }
+            }
+            return Ok(SearchPage { product_ids });
+        }
         self.database_search(tenant, req).await
     }
 
