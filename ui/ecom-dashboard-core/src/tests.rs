@@ -518,7 +518,7 @@ fn nav_follows_permission_keys() {
         all.iter().map(|e| e.key).collect::<Vec<_>>(),
         ["products", "orders"]
     );
-    assert_eq!(all[0].children.len(), 2);
+    assert_eq!(all[0].children.len(), 4);
 
     let categories = navigation(&perms(&["read_categories"]));
     assert_eq!(categories[0].path, "products/categories");
@@ -550,9 +550,13 @@ fn routes_match_the_shell() {
     assert_eq!(match_path("/admin/s1/settings/unknown"), Matched::NotFound);
     for key in [
         "nav.products",
+        "nav.catalogs",
+        "nav.price_lists",
         "nav.categories",
         "nav.options",
         "nav.orders",
+        "nav.customer_groups",
+        "nav.companies",
     ] {
         assert_ne!(text(key), key);
     }
@@ -580,6 +584,15 @@ fn commerce_routes_match() {
         ("transfers/t1", Transfer, Some("t1"), "read_stock"),
         ("customers", Customers, None, "read_customers"),
         ("customers/c1", Customer, Some("c1"), "read_customers"),
+        ("customers/groups", CustomerGroups, None, "read_customers"),
+        ("customers/groups/g1", CustomerGroup, Some("g1"), "read_customers"),
+        ("companies", Companies, None, "read_customers"),
+        ("companies/co1", Company, Some("co1"), "read_customers"),
+        ("products/catalogs", Catalogs, None, "read_products"),
+        ("products/catalogs/cat1", Catalog, Some("cat1"), "read_products"),
+        ("products/price-lists", PriceLists, None, "read_products"),
+        ("products/price_lists", PriceLists, None, "read_products"),
+        ("products/price-lists/pl1", PriceList, Some("pl1"), "read_products"),
         ("loyalty/gift-cards", GiftCards, None, "read_gift_cards"),
         (
             "loyalty/store-credits",
@@ -630,6 +643,22 @@ fn commerce_routes_match() {
     assert!(!Imports.allowed(&perms(&["read_products", "read_customers"])));
     assert!(Settings.allowed(&perms(&["read_webhooks"])));
     assert_eq!(match_path("/admin/s1/loyalty"), Matched::NotFound);
+    assert_eq!(
+        match_path("/admin/s1/products/catalogs"),
+        Matched::Page {
+            route: Catalogs,
+            store: Some("s1".into()),
+            id: None,
+        }
+    );
+    assert_ne!(
+        match_path("/admin/s1/products/catalogs"),
+        Matched::Page {
+            route: Product,
+            store: Some("s1".into()),
+            id: Some("catalogs".into()),
+        }
+    );
 }
 
 #[test]
@@ -654,15 +683,21 @@ fn commerce_nav_order() {
             "orders",
             "inventory",
             "customers",
+            "companies",
             "loyalty",
             "promotions",
             "settings"
         ]
     );
+    assert_eq!(
+        keys(&nav[0].children),
+        ["catalogs", "price_lists", "categories", "options"]
+    );
     assert_eq!(keys(&nav[2].children), ["transfers"]);
-    assert_eq!(nav[4].path, "loyalty/gift-cards");
-    assert_eq!(keys(&nav[4].children), ["gift_cards", "store_credits"]);
-    assert!(nav[6].children.is_empty());
+    assert_eq!(keys(&nav[3].children), ["customer_groups"]);
+    assert_eq!(nav[5].path, "loyalty/gift-cards");
+    assert_eq!(keys(&nav[5].children), ["gift_cards", "store_credits"]);
+    assert!(nav[7].children.is_empty());
     for entry in nav
         .iter()
         .flat_map(|e| std::iter::once(e).chain(&e.children))

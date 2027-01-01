@@ -226,7 +226,7 @@ async fn dispatch(
             Ok(record(customer_json(&customer)))
         }
         ("list", "customers") => {
-            let (customers, next) = ecom_customers::list(tx, search(call).unwrap_or(""), None, 50)
+            let (customers, next) = ecom_customers::list(tx, search(call).unwrap_or(""), None, 50, None)
                 .await
                 .map_err(ApiError::from_workflow)?;
             Ok(json!({

@@ -2,6 +2,7 @@
 
 pub mod addresses;
 pub mod companies;
+pub mod groups;
 mod csv;
 mod sql;
 
@@ -272,7 +273,13 @@ pub async fn update(tx: &mut Tx, id: Uuid, patch: CustomerPatch) -> Res<(Custome
 }
 
 /// Customers newest first, matching `search` on email, name, or phone.
-pub async fn list(tx: &Tx, search: &str, cursor: Option<Uuid>, limit: i32) -> Res<(Vec<Customer>, Option<Uuid>)> {
+pub async fn list(
+    tx: &Tx,
+    search: &str,
+    cursor: Option<Uuid>,
+    limit: i32,
+    group: Option<Uuid>,
+) -> Res<(Vec<Customer>, Option<Uuid>)> {
     let search = search.trim();
     if search.chars().count() > 256 || search.contains('\0') {
         return Err(WorkflowError::invalid("search", "is longer than 256 characters"));
@@ -282,11 +289,21 @@ pub async fn list(tx: &Tx, search: &str, cursor: Option<Uuid>, limit: i32) -> Re
     if !search.is_empty() {
         let escaped = search.replace('!', "!!").replace('%', "!%").replace('_', "!_");
         binds.push(format!("%{escaped}%").into());
-        select.push_str(
-            " AND (lower(email) LIKE lower($2) ESCAPE '!' \
-             OR lower(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) LIKE lower($2) ESCAPE '!' \
-             OR lower(phone) LIKE lower($2) ESCAPE '!')",
-        );
+        select.push_str(&format!(
+            " AND (lower(email) LIKE lower(${}) ESCAPE '!' \
+             OR lower(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) LIKE lower(${}) ESCAPE '!' \
+             OR lower(phone) LIKE lower(${}) ESCAPE '!')",
+            binds.len() + 1,
+            binds.len() + 1,
+            binds.len() + 1
+        ));
+    }
+    if let Some(group) = group {
+        binds.push(group.into());
+        select.push_str(&format!(
+            " AND id IN (SELECT customer_id FROM customer_group_members WHERE store_id = $1 AND customer_group_id = ${})",
+            binds.len() + 1
+        ));
     }
     if let Some(cursor) = cursor {
         binds.push(cursor.into());
