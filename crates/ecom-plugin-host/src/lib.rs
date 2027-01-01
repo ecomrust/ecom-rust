@@ -254,7 +254,7 @@ impl PluginHost for Host {
         let pinned = ecom_kernel::current_plugin_snapshot();
         let snapshot = pinned.clone().unwrap_or_else(|| self.snapshot());
         let mut found = self.inner.provider_in(&snapshot, contract, &call.provider);
-        if found.is_none() && pinned.is_none() {
+        if found.is_none() && pinned.is_none() && !ecom_kernel::sqlite_tx_held() {
             self.inner
                 .reload_installed()
                 .await
@@ -377,7 +377,7 @@ impl PluginHost for Host {
         let pinned = ecom_kernel::current_plugin_snapshot();
         let snapshot = pinned.clone().unwrap_or_else(|| self.snapshot());
         let mut found = self.inner.provider_in(&snapshot, contract, provider);
-        if found.is_none() && pinned.is_none() {
+        if found.is_none() && pinned.is_none() && !ecom_kernel::sqlite_tx_held() {
             self.inner.reload_installed().await.ok()?;
             found = self.inner.provider_in(&self.snapshot(), contract, provider);
         }
@@ -400,7 +400,7 @@ impl PluginHost for Host {
             return Vec::new();
         };
         // Pick up plugins installed by another process; a failed reload keeps the loaded ones.
-        if ecom_kernel::current_plugin_snapshot().is_none() {
+        if ecom_kernel::current_plugin_snapshot().is_none() && !ecom_kernel::sqlite_tx_held() {
             let _ = self.inner.reload_installed().await;
         }
         let snapshot = ecom_kernel::current_plugin_snapshot().unwrap_or_else(|| self.snapshot());

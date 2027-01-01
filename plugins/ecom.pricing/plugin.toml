@@ -1,0 +1,18 @@
+id = "ecom.pricing"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Internal pricing"
+description = "Bundled pricing provider that reads the store's persisted prices."
+kind = "extension"
+category = "pricing"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[capabilities]
+core_services = ["pricing"]
+
+[[providers]]
+contract = "pricing"
+key = "internal"
+label = "Internal pricing"

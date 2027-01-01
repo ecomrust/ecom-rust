@@ -85,6 +85,58 @@ fn parse_amount(raw: &str, currency: CurrencyCode) -> Result<Money> {
     Ok(money)
 }
 
+async fn quotes_for_currency(
+    pricing: &Pricing,
+    tx: &Tx,
+    req: &PriceRequest,
+) -> Result<Vec<PriceQuote>> {
+    let rows = pricing.base_prices(tx, &req.variant_ids).await?;
+    let mut out = Vec::new();
+    for variant_id in &req.variant_ids {
+        if let Some(price) = rows
+            .get(variant_id)
+            .and_then(|rows| rows.iter().find(|row| row.currency == req.currency))
+        {
+            out.push(PriceQuote {
+                variant_id: *variant_id,
+                amount: price.amount.clone(),
+                currency: price.currency.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn quotes_from_answers(
+    variant_ids: &[Uuid],
+    currency: &str,
+    answer: &serde_json::Value,
+) -> Result<Vec<PriceQuote>> {
+    let rows = answer
+        .as_array()
+        .ok_or_else(|| WorkflowError::new("plugin_unavailable", "pricing provider returned no prices"))?;
+    let mut out = Vec::new();
+    for (variant_id, row) in variant_ids.iter().zip(rows) {
+        let Some(price) = row.get("priced").or_else(|| row.get("amount").map(|_| row)) else {
+            continue;
+        };
+        let amount = price["amount"]["amount"]
+            .as_str()
+            .or_else(|| price["amount"].as_str())
+            .ok_or_else(|| WorkflowError::new("plugin_unavailable", "pricing provider returned no amount"))?;
+        let quoted = price["amount"]["currency"].as_str().unwrap_or(currency);
+        if quoted != currency {
+            continue;
+        }
+        out.push(PriceQuote {
+            variant_id: *variant_id,
+            amount: amount.to_string(),
+            currency: quoted.to_string(),
+        });
+    }
+    Ok(out)
+}
+
 fn currency_code(raw: &str) -> Result<CurrencyCode> {
     CurrencyCode::parse(raw).map_err(|e| sql::db_err(e))
 }
@@ -283,12 +335,52 @@ pub async fn bulk_upsert(tx: &mut Tx, ports: &Ports, rows: &[PriceRow]) -> Resul
 
 #[async_trait::async_trait]
 impl PricingPort for Pricing {
-    async fn prices(&self, tenant: &TenantContext, _req: &PriceRequest) -> Result<Vec<PriceQuote>> {
-        let _ = tenant;
-        Err(WorkflowError::new(
-            "port_unimplemented",
-            "browse price quotes land with checkout",
-        ))
+    async fn prices(&self, tenant: &TenantContext, req: &PriceRequest) -> Result<Vec<PriceQuote>> {
+        if let Some((_, plugins)) = &self.host
+            && !plugins.providers("pricing").await.is_empty()
+        {
+            let items: Vec<serde_json::Value> = req
+                .variant_ids
+                .iter()
+                .map(|id| serde_json::json!({ "variant_id": id.to_string(), "quantity": 1 }))
+                .collect();
+            let answer = plugins
+                .invoke_provider(
+                    tenant,
+                    ecom_kernel::ProviderCall {
+                        contract: "pricing".into(),
+                        provider: "ecom.pricing:internal".into(),
+                        operation: "prices".into(),
+                        payload: serde_json::json!({
+                            "context": {
+                                "currency": req.currency,
+                                "at": 0,
+                            },
+                            "items": items,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|err| WorkflowError::new(err.code, err.message))?;
+            return quotes_from_answers(&req.variant_ids, &req.currency, &answer);
+        }
+        self.resolve_internal_prices(tenant, req).await
+    }
+
+    async fn resolve_internal_prices(
+        &self,
+        tenant: &TenantContext,
+        req: &PriceRequest,
+    ) -> Result<Vec<PriceQuote>> {
+        let (db, _) = self.host()?;
+        if let Some(tx) = ecom_kernel::current_held_tx() {
+            return quotes_for_currency(self, tx, req).await;
+        }
+        let tx = db.begin_read(tenant).await.map_err(sql::db_err)?;
+        let quotes = quotes_for_currency(self, &tx, req).await?;
+        tx.commit().await.map_err(sql::db_err)?;
+        Ok(quotes)
     }
 
     async fn base_prices(

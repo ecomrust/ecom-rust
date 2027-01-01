@@ -6,8 +6,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::context::TenantContext;
-use crate::ports::dto::{ProviderRef, TaxDestination, TaxRateInfo, WorkflowError};
-use crate::ports::{Ports, PricingPort, ProviderBindingPort};
+use crate::ports::dto::{
+    LevelInfo, PriceQuote, PriceRequest, ProviderRef, SearchRequest, TaxDestination, TaxRateInfo,
+    WorkflowError,
+};
+use crate::ports::{InventoryPort, Ports, PricingPort, ProviderBindingPort, SearchPort};
 
 tokio::task_local! {
     static PLUGIN_SNAPSHOT: PluginSnapshot;
@@ -180,11 +183,42 @@ pub trait CoreServices: Send + Sync {
         let _ = (tenant, provider, owner, key);
         Ok(None)
     }
+
+    async fn resolve_prices(
+        &self,
+        tenant: &TenantContext,
+        currency: &str,
+        items: &[(Uuid, u32)],
+    ) -> Result<Vec<PriceQuote>, WorkflowError> {
+        let _ = (tenant, currency, items);
+        Err(WorkflowError::unimplemented("CoreServices"))
+    }
+
+    async fn stock_levels(
+        &self,
+        tenant: &TenantContext,
+        variants: &[Uuid],
+        location: Option<Uuid>,
+    ) -> Result<Vec<LevelInfo>, WorkflowError> {
+        let _ = (tenant, variants, location);
+        Err(WorkflowError::unimplemented("CoreServices"))
+    }
+
+    async fn search_products(
+        &self,
+        tenant: &TenantContext,
+        query: &str,
+    ) -> Result<Vec<Uuid>, WorkflowError> {
+        let _ = (tenant, query);
+        Err(WorkflowError::unimplemented("CoreServices"))
+    }
 }
 
 /// Serves host imports from the assembled ports.
 pub struct PortServices {
     pricing: Arc<dyn PricingPort>,
+    inventory: Arc<dyn InventoryPort>,
+    search: Arc<dyn SearchPort>,
     bindings: Arc<dyn ProviderBindingPort>,
 }
 
@@ -192,6 +226,8 @@ impl PortServices {
     pub fn new(ports: &Ports) -> Self {
         Self {
             pricing: ports.pricing.clone(),
+            inventory: ports.inventory.clone(),
+            search: ports.search.clone(),
             bindings: ports.provider_binding.clone(),
         }
     }
@@ -218,6 +254,50 @@ impl CoreServices for PortServices {
         self.bindings
             .binding_secret(tenant, provider, owner, key)
             .await
+    }
+
+    async fn resolve_prices(
+        &self,
+        tenant: &TenantContext,
+        currency: &str,
+        items: &[(Uuid, u32)],
+    ) -> Result<Vec<PriceQuote>, WorkflowError> {
+        let variant_ids = items.iter().map(|(id, _)| *id).collect();
+        self.pricing
+            .resolve_internal_prices(
+                tenant,
+                &PriceRequest {
+                    variant_ids,
+                    currency: currency.to_string(),
+                },
+            )
+            .await
+    }
+
+    async fn stock_levels(
+        &self,
+        tenant: &TenantContext,
+        variants: &[Uuid],
+        location: Option<Uuid>,
+    ) -> Result<Vec<LevelInfo>, WorkflowError> {
+        self.inventory.stock_rows(tenant, variants, location).await
+    }
+
+    async fn search_products(
+        &self,
+        tenant: &TenantContext,
+        query: &str,
+    ) -> Result<Vec<Uuid>, WorkflowError> {
+        Ok(self
+            .search
+            .database_search(
+                tenant,
+                &SearchRequest {
+                    query: query.to_string(),
+                },
+            )
+            .await?
+            .product_ids)
     }
 }
 

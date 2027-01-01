@@ -11,6 +11,9 @@ fn main() {
     build_guest(&repo, "ecom.shipping", "ecom_shipping.wasm");
     build_guest(&repo, "ecom.stripe", "ecom_stripe.wasm");
     build_guest(&repo, "ecom.email", "ecom_email.wasm");
+    build_guest(&repo, "ecom.pricing", "ecom_pricing_plugin.wasm");
+    build_guest(&repo, "ecom.inventory", "ecom_inventory_plugin.wasm");
+    build_guest(&repo, "ecom.search", "ecom_search_plugin.wasm");
     let fixtures = manifest_dir.join("tests/fixtures");
     build_fixture_guest(
         &fixtures.join("payment-charge"),

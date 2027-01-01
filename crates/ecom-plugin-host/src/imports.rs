@@ -17,6 +17,9 @@ pub(crate) mod bindings {
             "ecom:plugin/http.send": async,
             "ecom:plugin/core-services.tax-rates": async,
             "ecom:plugin/core-services.smtp-send": async,
+            "ecom:plugin/core-services.resolve-prices": async,
+            "ecom:plugin/core-services.stock-levels": async,
+            "ecom:plugin/core-services.search-products": async,
             "ecom:plugin/storage.select": async,
             "ecom:plugin/storage.aggregate-rows": async,
             "ecom:plugin/storage.insert": async,
@@ -374,11 +377,122 @@ impl core_services::Host for CallState {
         send_smtp(&config, relay, message, password, call.remaining()).await
     }
 
+    async fn resolve_prices(
+        &mut self,
+        context: String,
+        items: Vec<core_services::PriceLookup>,
+    ) -> Result<Vec<core_services::PriceRow>, HostError> {
+        let call = self.call()?;
+        if !call.has_core_service("pricing") {
+            return Err(denied("resolve-prices"));
+        }
+        let currency = serde_json::from_str::<serde_json::Value>(&context)
+            .ok()
+            .and_then(|value| value.get("currency")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| call.context.currency.clone());
+        let parsed = items
+            .iter()
+            .map(|item| {
+                item.variant_id
+                    .parse::<uuid::Uuid>()
+                    .map(|id| (id, item.quantity))
+                    .map_err(|_| invalid("variant_id", "variant id is invalid"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let services = call
+            .services
+            .core()
+            .ok_or_else(|| unavailable("core services are not attached"))?;
+        let quotes = services
+            .resolve_prices(&call.tenant, &currency, &parsed)
+            .await
+            .map_err(|_| unavailable("prices could not be read"))?;
+        Ok(quotes
+            .into_iter()
+            .map(|quote| core_services::PriceRow {
+                variant_id: quote.variant_id.to_string(),
+                amount: bindings::ecom::plugin::types::Money {
+                    amount: quote.amount,
+                    currency: quote.currency,
+                },
+                compare_at: None,
+                price_list_id: None,
+            })
+            .collect())
+    }
+
+    async fn stock_levels(
+        &mut self,
+        variant_ids: Vec<String>,
+        location: Option<String>,
+    ) -> Result<Vec<core_services::StockRow>, HostError> {
+        let call = self.call()?;
+        if !call.has_core_service("inventory") {
+            return Err(denied("stock-levels"));
+        }
+        let variants = variant_ids
+            .iter()
+            .map(|id| {
+                id.parse::<uuid::Uuid>()
+                    .map_err(|_| invalid("variant_ids", "variant id is invalid"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let location = location
+            .map(|id| {
+                id.parse::<uuid::Uuid>()
+                    .map_err(|_| invalid("location", "location id is invalid"))
+            })
+            .transpose()?;
+        let services = call
+            .services
+            .core()
+            .ok_or_else(|| unavailable("core services are not attached"))?;
+        let rows = services
+            .stock_levels(&call.tenant, &variants, location)
+            .await
+            .map_err(|_| unavailable("stock levels could not be read"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| core_services::StockRow {
+                variant_id: row.variant_id.to_string(),
+                stock_location_id: row.stock_location_id.to_string(),
+                on_hand: i64::from(row.count_on_hand),
+                reserved: i64::from(row.reserved_count),
+                backorderable: row.backorderable,
+            })
+            .collect())
+    }
+
+    async fn search_products(&mut self, request: String) -> Result<String, HostError> {
+        let call = self.call()?;
+        if !call.has_core_service("search") {
+            return Err(denied("search-products"));
+        }
+        let query = serde_json::from_str::<serde_json::Value>(&request)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("query")
+                    .and_then(|query| query.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(request);
+        let services = call
+            .services
+            .core()
+            .ok_or_else(|| unavailable("core services are not attached"))?;
+        let ids = services
+            .search_products(&call.tenant, &query)
+            .await
+            .map_err(|_| unavailable("search documents could not be read"))?;
+        Ok(json!({
+            "product_ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        })
+        .to_string())
+    }
+
     deny! {
-        search_products(request: String) -> String;
         search_facets(request: String) -> String;
-        resolve_prices(context: String, items: Vec<core_services::PriceLookup>) -> Vec<core_services::PriceRow>;
-        stock_levels(variant_ids: Vec<String>, location: Option<String>) -> Vec<core_services::StockRow>;
         file_url(file_id: String, expires_in_seconds: u32) -> String;
         verify_password(email: String, password: String) -> Option<String>;
     }

@@ -18,6 +18,9 @@ world!(
         feature = "payment",
         feature = "delivery-rate",
         feature = "email-delivery",
+        feature = "pricing",
+        feature = "inventory",
+        feature = "search",
         feature = "extension",
         feature = "extension-hook",
         feature = "extension-route",
@@ -46,6 +49,45 @@ world!(
     )
 );
 world!(
+    "pricing",
+    all(
+        feature = "pricing",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery"
+        ))
+    )
+);
+world!(
+    "inventory",
+    all(
+        feature = "inventory",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing"
+        ))
+    )
+);
+world!(
+    "search",
+    all(
+        feature = "search",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory"
+        ))
+    )
+);
+world!(
     "extension",
     all(
         feature = "extension",
@@ -53,7 +95,10 @@ world!(
             ecom_plugin_payment,
             feature = "payment",
             feature = "delivery-rate",
-            feature = "email-delivery"
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory",
+            feature = "search"
         ))
     )
 );
@@ -69,6 +114,9 @@ macro_rules! extension_world {
                     feature = "payment",
                     feature = "delivery-rate",
                     feature = "email-delivery",
+                    feature = "pricing",
+                    feature = "inventory",
+                    feature = "search",
                     feature = "extension"
                 ))
             )
@@ -86,6 +134,36 @@ pub mod prelude {
     pub use crate::Plugin;
     pub use crate::ecom::plugin::types::{Address, CallContext, HostError, Money, PluginError};
     #[cfg(all(
+        any(feature = "extension", feature = "extension-calculator"),
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory",
+            feature = "search"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::calculator::{
+        Binding, CalcRequest, CalcResult, Guest as Calculator, Target,
+    };
+    #[cfg(all(
+        any(feature = "extension", feature = "extension-checkout"),
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory",
+            feature = "search"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::checkout_requirement::{
+        Binding as RequirementBinding, Guest as CheckoutRequirement, Requirement,
+    };
+    #[cfg(all(
         feature = "delivery-rate",
         not(any(ecom_plugin_payment, feature = "payment"))
     ))]
@@ -100,51 +178,52 @@ pub mod prelude {
         Attachment, Binding, Guest as EmailDeliveryProvider, Mailbox, Message, Receipt,
     };
     #[cfg(all(
-        any(feature = "extension", feature = "extension-calculator"),
-        not(any(
-            ecom_plugin_payment,
-            feature = "payment",
-            feature = "delivery-rate",
-            feature = "email-delivery"
-        ))
-    ))]
-    pub use crate::exports::ecom::plugin::calculator::{
-        Binding, CalcRequest, CalcResult, Guest as Calculator, Target,
-    };
-    #[cfg(all(
-        any(feature = "extension", feature = "extension-checkout"),
-        not(any(
-            ecom_plugin_payment,
-            feature = "payment",
-            feature = "delivery-rate",
-            feature = "email-delivery"
-        ))
-    ))]
-    pub use crate::exports::ecom::plugin::checkout_requirement::{
-        Binding as RequirementBinding, Guest as CheckoutRequirement, Requirement,
-    };
-    #[cfg(all(
         any(feature = "extension", feature = "extension-hook"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
             feature = "delivery-rate",
-            feature = "email-delivery"
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory",
+            feature = "search"
         ))
     ))]
     pub use crate::exports::ecom::plugin::hook::{Guest as Hook, HookInput, HookKind, HookOutput};
+    #[cfg(all(
+        feature = "inventory",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::inventory_provider::{
+        Binding, Guest as InventoryProvider, StockLevel,
+    };
     #[cfg(all(
         any(feature = "extension", feature = "extension-job"),
         not(any(
             ecom_plugin_payment,
             feature = "payment",
             feature = "delivery-rate",
-            feature = "email-delivery"
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory",
+            feature = "search"
         ))
     ))]
     pub use crate::exports::ecom::plugin::job_runner::{Guest as JobRunner, Job, JobResult};
+    pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
+    #[cfg(any(ecom_plugin_payment, feature = "payment"))]
+    pub use crate::exports::ecom::plugin::payment_provider::{
+        Binding, ChargeRequest, Guest as PaymentProvider, ModifyRequest, Outcome, PaymentResult,
+        Purchase,
+    };
     #[cfg(all(
-        any(feature = "extension", feature = "extension-route"),
+        feature = "pricing",
         not(any(
             ecom_plugin_payment,
             feature = "payment",
@@ -152,20 +231,47 @@ pub mod prelude {
             feature = "email-delivery"
         ))
     ))]
+    pub use crate::exports::ecom::plugin::pricing_provider::{
+        Binding, Guest as PricingProvider, Price, PriceAnswer, PriceQuery, PricingContext,
+    };
+    #[cfg(all(
+        any(feature = "extension", feature = "extension-route"),
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory",
+            feature = "search"
+        ))
+    ))]
     pub use crate::exports::ecom::plugin::route_handler::{
         Guest as RouteHandler, RouteRequest, RouteResponse,
     };
-    pub use crate::exports::ecom::plugin::lifecycle::{Guest as Lifecycle, SetupIssue};
-    #[cfg(any(ecom_plugin_payment, feature = "payment"))]
-    pub use crate::exports::ecom::plugin::payment_provider::{
-        Binding, ChargeRequest, Guest as PaymentProvider, ModifyRequest, Outcome, PaymentResult,
-        Purchase,
+    #[cfg(all(
+        feature = "search",
+        not(any(
+            ecom_plugin_payment,
+            feature = "payment",
+            feature = "delivery-rate",
+            feature = "email-delivery",
+            feature = "pricing",
+            feature = "inventory"
+        ))
+    ))]
+    pub use crate::exports::ecom::plugin::search_provider::{
+        Binding, CustomFieldDef, FacetsResult, Guest as SearchProvider, IndexDocument,
+        SearchRequest, SearchResult,
     };
     #[cfg(not(any(
         ecom_plugin_payment,
         feature = "payment",
         feature = "delivery-rate",
         feature = "email-delivery",
+        feature = "pricing",
+        feature = "inventory",
+        feature = "search",
         feature = "extension",
         feature = "extension-hook",
         feature = "extension-route",
@@ -186,6 +292,9 @@ pub use exports::ecom::plugin::payment_provider::Guest as PaymentProvider;
     feature = "payment",
     feature = "delivery-rate",
     feature = "email-delivery",
+    feature = "pricing",
+    feature = "inventory",
+    feature = "search",
     feature = "extension",
     feature = "extension-hook",
     feature = "extension-route",

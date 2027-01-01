@@ -1,0 +1,18 @@
+id = "ecom.search"
+version = "0.1.0"
+host_api = "^1.0"
+name = "Database search"
+description = "Bundled search provider that reads the store's persisted search documents."
+kind = "extension"
+category = "search"
+license = "Apache-2.0"
+component = "component.wasm"
+default_enabled = true
+
+[capabilities]
+core_services = ["search"]
+
+[[providers]]
+contract = "search"
+key = "database"
+label = "Database search"

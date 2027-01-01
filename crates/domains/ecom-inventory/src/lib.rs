@@ -25,11 +25,19 @@ pub fn name() -> &'static str {
 #[derive(Clone)]
 pub struct Inventory {
     db: Db,
+    plugins: Option<std::sync::Arc<ecom_kernel::Plugins>>,
 }
 
 impl Inventory {
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self { db, plugins: None }
+    }
+
+    pub fn with_plugins(db: Db, plugins: std::sync::Arc<ecom_kernel::Plugins>) -> Self {
+        Self {
+            db,
+            plugins: Some(plugins),
+        }
     }
 }
 
@@ -1063,6 +1071,30 @@ impl InventoryPort for Inventory {
         tenant: &TenantContext,
         items: &[StockQuery],
     ) -> Result<Vec<StockAnswer>, WorkflowError> {
+        if let Some(plugins) = &self.plugins
+            && !plugins.providers("inventory").await.is_empty()
+        {
+            let variant_ids: Vec<String> = items
+                .iter()
+                .map(|item| item.variant_id.to_string())
+                .collect();
+            plugins
+                .invoke_provider(
+                    tenant,
+                    ecom_kernel::ProviderCall {
+                        contract: "inventory".into(),
+                        provider: "ecom.inventory:internal".into(),
+                        operation: "stock-levels".into(),
+                        payload: serde_json::json!({
+                            "variant_ids": variant_ids,
+                            "location": null,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|err| WorkflowError::new(err.code, err.message))?;
+        }
         let tx = self
             .db
             .begin_read(tenant)
@@ -1079,6 +1111,38 @@ impl InventoryPort for Inventory {
             .await
             .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
         Ok(out)
+    }
+
+    async fn stock_rows(
+        &self,
+        tenant: &TenantContext,
+        variants: &[Uuid],
+        location: Option<Uuid>,
+    ) -> Result<Vec<LevelInfo>, WorkflowError> {
+        let collect = |levels: HashMap<Uuid, Vec<LevelInfo>>| {
+            let mut rows = Vec::new();
+            for variant in variants {
+                if let Some(found) = levels.get(variant) {
+                    rows.extend(found.iter().filter(|row| {
+                        location.is_none_or(|wanted| row.stock_location_id == wanted)
+                    }).cloned());
+                }
+            }
+            rows
+        };
+        if let Some(tx) = ecom_kernel::current_held_tx() {
+            return Ok(collect(admin::levels_of(tx, variants).await?));
+        }
+        let tx = self
+            .db
+            .begin_read(tenant)
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        let rows = collect(admin::levels_of(&tx, variants).await?);
+        tx.commit()
+            .await
+            .map_err(|e| WorkflowError::new("internal_error", e.to_string()))?;
+        Ok(rows)
     }
 
     async fn stock(

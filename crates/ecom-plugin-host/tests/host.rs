@@ -295,6 +295,54 @@ impl CoreServices for Services {
                 .then(|| "sk_live_hidden".to_string()),
         )
     }
+
+    async fn resolve_prices(
+        &self,
+        _tenant: &TenantContext,
+        currency: &str,
+        items: &[(Uuid, u32)],
+    ) -> Result<Vec<ecom_kernel::ports::dto::PriceQuote>, WorkflowError> {
+        Ok(items
+            .iter()
+            .map(|(variant_id, _)| ecom_kernel::ports::dto::PriceQuote {
+                variant_id: *variant_id,
+                amount: "12.50".into(),
+                currency: currency.to_string(),
+            })
+            .collect())
+    }
+
+    async fn stock_levels(
+        &self,
+        _tenant: &TenantContext,
+        variants: &[Uuid],
+        _location: Option<Uuid>,
+    ) -> Result<Vec<ecom_kernel::ports::dto::LevelInfo>, WorkflowError> {
+        Ok(variants
+            .iter()
+            .map(|variant_id| ecom_kernel::ports::dto::LevelInfo {
+                id: Uuid::now_v7(),
+                stock_location_id: Uuid::now_v7(),
+                variant_id: *variant_id,
+                count_on_hand: 4,
+                allocated_count: 0,
+                reserved_count: 1,
+                incoming_count: 0,
+                backorderable: false,
+            })
+            .collect())
+    }
+
+    async fn search_products(
+        &self,
+        _tenant: &TenantContext,
+        query: &str,
+    ) -> Result<Vec<Uuid>, WorkflowError> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Uuid::now_v7()])
+    }
 }
 
 async fn http_server() -> String {
@@ -5653,4 +5701,103 @@ async fn sqlite_checkout_failed_probe_reopens_breaker() {
         breaker_open_count(&db, tenant.store_id(), "acme.need").await,
         2
     );
+}
+
+#[tokio::test]
+async fn bundled_pricing_invokes() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install("bundled:ecom.pricing").await.expect("install");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let out = host
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "pricing".into(),
+                provider: "ecom.pricing:internal".into(),
+                operation: "prices".into(),
+                payload: json!({
+                    "context": { "currency": "USD", "at": 0 },
+                    "items": [
+                        { "variant_id": first, "quantity": 1 },
+                        { "variant_id": second, "quantity": 2 },
+                    ],
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("batched prices");
+    let rows = out.as_array().expect("price answers");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["priced"]["amount"]["amount"], "12.50");
+    assert_eq!(rows[1]["priced"]["amount"]["currency"], "USD");
+}
+
+#[tokio::test]
+async fn bundled_inventory_invokes() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install("bundled:ecom.inventory")
+        .await
+        .expect("install");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let variant = Uuid::now_v7();
+    let out = host
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "inventory".into(),
+                provider: "ecom.inventory:internal".into(),
+                operation: "stock-levels".into(),
+                payload: json!({
+                    "variant_ids": [variant],
+                    "location": null,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stock levels");
+    assert_eq!(out[0]["on_hand"], 4);
+    assert_eq!(out[0]["variant_id"], variant.to_string());
+}
+
+#[tokio::test]
+async fn bundled_search_invokes() {
+    let db = TestDb::new().await;
+    let host = Host::new(db.db().clone()).expect("host");
+    host.attach_core_services(Arc::new(Services));
+    host.install("bundled:ecom.search").await.expect("install");
+    let tenant = TenantContext::new(Uuid::now_v7(), "test");
+    let out = host
+        .invoke_provider(
+            &tenant,
+            ProviderCall {
+                contract: "search".into(),
+                provider: "ecom.search:database".into(),
+                operation: "search".into(),
+                payload: json!({
+                    "scope": {
+                        "audience": "storefront",
+                        "catalog_ids": [],
+                        "locale": "en",
+                        "currency": "USD",
+                        "prices_hidden": false,
+                    },
+                    "query": "lamp",
+                    "filters": [],
+                    "page": { "limit": 20 },
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("search");
+    assert_eq!(out["product_ids"].as_array().expect("ids").len(), 1);
+    assert_eq!(out["total"], 1);
 }
