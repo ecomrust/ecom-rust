@@ -294,7 +294,7 @@ pub async fn record_success(
         defer_breaker(host.pool.clone(), tenant.clone(), plugin.to_string(), None);
         return Ok(());
     }
-    update_breaker(&host.pool, tenant, plugin, None).await
+    update_breaker(&host.pool, tenant, plugin, None, false).await
 }
 
 pub async fn record_failure(
@@ -307,15 +307,42 @@ pub async fn record_failure(
         return Ok(());
     }
     if sqlite_checkout_holds_connection(host) {
-        defer_breaker(
+        let probe = breaker_is_half_open(tenant, plugin).await;
+        defer_breaker_probe(
             host.pool.clone(),
             tenant.clone(),
             plugin.to_string(),
             Some(err.clone()),
+            probe,
         );
         return Ok(());
     }
-    update_breaker(&host.pool, tenant, plugin, Some(err)).await
+    update_breaker(&host.pool, tenant, plugin, Some(err), false).await
+}
+
+async fn breaker_is_half_open(tenant: &TenantContext, plugin: &str) -> bool {
+    let Some(tx) = ecom_kernel::current_held_tx() else {
+        return false;
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            backend(ecom_db::Dialect::Sqlite),
+            "SELECT b.status AS status FROM plugin_circuit_breakers b \
+             JOIN store_plugins sp ON sp.store_id = b.store_id AND sp.id = b.store_plugin_id \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE b.store_id = ? AND i.key = ?",
+            [
+                tenant.store_id().as_bytes().to_vec().into(),
+                plugin.into(),
+            ],
+        ))
+        .await
+        .ok()
+        .flatten();
+    row.and_then(|row| row.try_get::<String>("", "status").ok())
+        .as_deref()
+        == Some("half_open")
 }
 
 fn defer_breaker(
@@ -324,9 +351,19 @@ fn defer_breaker(
     plugin: String,
     failure: Option<HostError>,
 ) {
+    defer_breaker_probe(pool, tenant, plugin, failure, false);
+}
+
+fn defer_breaker_probe(
+    pool: ecom_db::Pool,
+    tenant: TenantContext,
+    plugin: String,
+    failure: Option<HostError>,
+    probe: bool,
+) {
     tokio::spawn(async move {
         for _ in 0..50 {
-            if update_breaker(&pool, &tenant, &plugin, failure.as_ref())
+            if update_breaker(&pool, &tenant, &plugin, failure.as_ref(), probe)
                 .await
                 .is_ok()
             {
@@ -361,9 +398,7 @@ pub async fn gate_call(
     match status.as_deref() {
         Some("enabled") => Ok(CallGate::Proceed),
         Some("suspended") => {
-            if sqlite_checkout_holds_connection(host) {
-                Ok(CallGate::Blocked)
-            } else if claim_probe(&host.pool, tenant, plugin).await? {
+            if claim_probe(&host.pool, tenant, plugin).await? {
                 Ok(CallGate::Probe)
             } else {
                 Ok(CallGate::Blocked)
@@ -379,10 +414,28 @@ async fn claim_probe(
     plugin: &str,
 ) -> Result<bool, HostError> {
     let dialect = pool.dialect();
+    if dialect == ecom_db::Dialect::Sqlite {
+        if let Some(tx) = ecom_kernel::current_held_tx() {
+            return claim_probe_on(tx.conn(), dialect, tenant, plugin).await;
+        }
+    }
     let db = ecom_kernel::Db::new(pool.clone());
     let Ok(tx) = db.begin(tenant).await else {
         return Ok(false);
     };
+    let claimed = claim_probe_on(tx.conn(), dialect, tenant, plugin).await?;
+    tx.commit()
+        .await
+        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
+    Ok(claimed)
+}
+
+async fn claim_probe_on(
+    conn: &impl sea_orm::ConnectionTrait,
+    dialect: ecom_db::Dialect,
+    tenant: &TenantContext,
+    plugin: &str,
+) -> Result<bool, HostError> {
     let backend = backend(dialect);
     let lookup = match dialect {
         ecom_db::Dialect::Postgres => {
@@ -396,8 +449,7 @@ async fn claim_probe(
              WHERE sp.store_id = ? AND i.key = ?"
         }
     };
-    let Some(row) = tx
-        .conn()
+    let Some(row) = conn
         .query_one_raw(Statement::from_sql_and_values(
             backend,
             lookup,
@@ -413,7 +465,6 @@ async fn claim_probe(
         .await
         .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?
     else {
-        let _ = tx.commit().await;
         return Ok(false);
     };
     let store_plugin_id = read_uuid(dialect, &row, "id")?;
@@ -429,8 +480,7 @@ async fn claim_probe(
                AND status = 'open' AND retry_at IS NOT NULL AND retry_at <= datetime('now')"
         }
     };
-    let result = tx
-        .conn()
+    let result = conn
         .execute_raw(Statement::from_sql_and_values(
             backend,
             claim,
@@ -441,9 +491,6 @@ async fn claim_probe(
         ))
         .await
         .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
-    tx.commit()
-        .await
-        .map_err(|e| HostError::new("plugin_unavailable", e.to_string()))?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -452,6 +499,7 @@ async fn update_breaker(
     tenant: &TenantContext,
     plugin: &str,
     failure: Option<&HostError>,
+    probe_failure: bool,
 ) -> Result<(), HostError> {
     let dialect = pool.dialect();
     let db = ecom_kernel::Db::new(pool.clone());
@@ -630,7 +678,7 @@ async fn update_breaker(
                 .unwrap_or(0)
         }
     };
-    let probe = status == "half_open";
+    let probe = status == "half_open" || probe_failure;
     let open = failure.is_some()
         && !bundled
         && (probe || (status == "closed" && count >= OPEN_AFTER));
