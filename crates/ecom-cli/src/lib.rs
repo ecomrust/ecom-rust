@@ -106,6 +106,18 @@ enum PluginCommand {
         /// Plugin id
         plugin: String,
     },
+    /// Set a failure-policy override
+    Policy {
+        /// Plugin id
+        plugin: String,
+        /// Extension point, provider contract, or *
+        point: String,
+        /// fail, skip, fallback, or retry
+        policy: String,
+        /// Provider used when policy is fallback
+        #[arg(long)]
+        fallback: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -207,6 +219,20 @@ pub fn run() -> ExitCode {
         Some(Command::Plugin {
             command: PluginCommand::Purge { plugin },
         }) => run_async(ecom_app::plugin_purge(&plugin)),
+        Some(Command::Plugin {
+            command:
+                PluginCommand::Policy {
+                    plugin,
+                    point,
+                    policy,
+                    fallback,
+                },
+        }) => run_async(ecom_app::plugin_policy(
+            &plugin,
+            &point,
+            &policy,
+            fallback.as_deref(),
+        )),
         None => {
             let _ = <Cli as clap::CommandFactory>::command().print_help();
             println!();

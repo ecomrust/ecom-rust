@@ -18,6 +18,7 @@ struct Shop {
     publishable: String,
     app: axum::Router,
     ports: ecom_kernel::Ports,
+    keys: AuthKeys,
 }
 
 async fn shop(email: &str, store: &str) -> Shop {
@@ -151,7 +152,7 @@ async fn build_shop(
     let mut ports = ecom_api::commerce_ports(db.clone(), plugins.clone());
     ports.file = Arc::new(ecom_kernel::files::LocalFiles::new(db.clone(), files));
     let kernel = Kernel::with_ports(db.clone(), plugins, ports.clone());
-    let app = build_router(AppState::new(db.clone(), keys, kernel));
+    let app = build_router(AppState::new(db.clone(), keys.clone(), kernel));
     Shop {
         _db: test_db,
         kernel_db: db,
@@ -160,6 +161,7 @@ async fn build_shop(
         publishable: setup.publishable_key,
         app,
         ports,
+        keys,
     }
 }
 
@@ -3879,7 +3881,7 @@ mod stripe {
         let mock = StripeMock::start().await;
         let plugins = ecom_test_support::stripe_plugins(&db, &mock).await;
         let files = std::env::temp_dir().join(format!("ecom-complete-{}", setup.store_id));
-        let state = AppState::commerce_with_plugins(db.clone(), keys, files, plugins);
+        let state = AppState::commerce_with_plugins(db.clone(), keys.clone(), files, plugins);
         let ports = state.kernel.ports.clone();
         let shop = Shop {
             _db: test_db,
@@ -3889,6 +3891,7 @@ mod stripe {
             publishable: setup.publishable_key,
             app: build_router(state),
             ports,
+            keys,
         };
         let (_, settings) = as_admin(&shop, "GET", "/store", None).await;
         let patch = json!({"storefront_url": "https://shop.example", "lock_version": settings["lock_version"]});
@@ -5513,4 +5516,199 @@ async fn later_partial_refund_event_uses_this_amount() {
         })
         .collect();
     assert_eq!(amounts, ["5.00", "13.00"]);
+}
+
+#[tokio::test]
+async fn probed_desk_requirement_stays_on_checkout() {
+    let mut shop = shop("probe@example.com", "Probe Shop").await;
+    let host = ecom_plugin_host::Host::new(shop.kernel_db.pool().clone()).expect("host");
+    let manifest = ecom_plugin_host::DESK_MANIFEST;
+    host.install_package_approved(ecom_plugin_host::Package {
+        manifest: ecom_plugin_host::parse_manifest(manifest).expect("manifest"),
+        manifest_toml: manifest.into(),
+        component: ecom_plugin_host::DESK_WASM.to_vec(),
+        source_kind: "file",
+        source_ref: "plugins/acme.desk".into(),
+        bundled: false,
+        digest: None,
+        archive: None,
+        publisher_key_id: None,
+        migrations: vec![(
+            "0001_notes.toml".into(),
+            include_str!("../../../plugins/acme.desk/migrations/0001_notes.toml").into(),
+        )],
+    })
+    .await
+    .expect("install desk");
+    let tenant = TenantContext::new(shop.store_id, "test");
+    host.enable_for_store(&tenant, "acme.desk")
+        .await
+        .expect("enable desk");
+    let plugins = ecom_test_support::fixture_plugins(&shop.kernel_db).await;
+    let mut ports = ecom_api::commerce_ports(shop.kernel_db.clone(), plugins.clone());
+    ports.file = shop.ports.file.clone();
+    let kernel = Kernel::with_ports(shop.kernel_db.clone(), plugins, ports.clone());
+    shop.ports = ports;
+    shop.app = build_router(AppState::new(
+        shop.kernel_db.clone(),
+        shop.keys.clone(),
+        kernel,
+    ));
+    let variant = live_variant(&shop, "Probe Tote", 2).await;
+    let (cart_id, token) = fill_cart(&shop, variant, 1).await;
+    pay(&shop, &cart_id, &token, false).await;
+    let tx = shop.kernel_db.begin(&tenant).await.expect("suspend");
+    let lookup = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT sp.id::text AS id FROM store_plugins sp \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE sp.store_id = $1::uuid AND i.key = 'acme.desk'"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT sp.id AS id FROM store_plugins sp \
+             JOIN plugin_installations i ON i.id = sp.plugin_id \
+             WHERE sp.store_id = ? AND i.key = 'acme.desk'"
+        }
+    };
+    let lookup_values = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => vec![shop.store_id.to_string().into()],
+        ecom_db::Dialect::Sqlite => vec![shop.store_id.as_bytes().to_vec().into()],
+    };
+    let row = tx
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            shop.kernel_db.pool().conn().get_database_backend(),
+            lookup,
+            lookup_values,
+        ))
+        .await
+        .expect("store plugin")
+        .expect("row");
+    let store_plugin_id = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => {
+            Uuid::parse_str(&row.try_get::<String>("", "id").expect("id")).expect("uuid")
+        }
+        ecom_db::Dialect::Sqlite => {
+            Uuid::from_slice(&row.try_get::<Vec<u8>>("", "id").expect("id")).expect("uuid")
+        }
+    };
+    let suspend = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE store_plugins SET status = 'suspended' WHERE store_id = $1::uuid AND id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE store_plugins SET status = 'suspended' WHERE store_id = ? AND id = ?"
+        }
+    };
+    let id_values = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => vec![
+            shop.store_id.to_string().into(),
+            store_plugin_id.to_string().into(),
+        ],
+        ecom_db::Dialect::Sqlite => vec![
+            shop.store_id.as_bytes().to_vec().into(),
+            store_plugin_id.as_bytes().to_vec().into(),
+        ],
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            shop.kernel_db.pool().conn().get_database_backend(),
+            suspend,
+            id_values,
+        ))
+        .await
+        .expect("suspend");
+    let open = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => {
+            "UPDATE plugin_circuit_breakers SET status = 'open', failure_count = 5, open_count = 1, \
+             retry_at = now() - interval '1 second', updated_at = now() \
+             WHERE store_id = $1::uuid AND store_plugin_id = $2::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "UPDATE plugin_circuit_breakers SET status = 'open', failure_count = 5, open_count = 1, \
+             retry_at = datetime('now', '-1 second'), updated_at = datetime('now') \
+             WHERE store_id = ? AND store_plugin_id = ?"
+        }
+    };
+    let open_values = match shop.kernel_db.pool().dialect() {
+        ecom_db::Dialect::Postgres => vec![
+            shop.store_id.to_string().into(),
+            store_plugin_id.to_string().into(),
+        ],
+        ecom_db::Dialect::Sqlite => vec![
+            shop.store_id.as_bytes().to_vec().into(),
+            store_plugin_id.as_bytes().to_vec().into(),
+        ],
+    };
+    let updated = tx
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            shop.kernel_db.pool().conn().get_database_backend(),
+            open,
+            open_values.clone(),
+        ))
+        .await
+        .expect("open breaker");
+    if updated.rows_affected() == 0 {
+        let insert = match shop.kernel_db.pool().dialect() {
+            ecom_db::Dialect::Postgres => {
+                "INSERT INTO plugin_circuit_breakers \
+                 (id, store_id, store_plugin_id, status, failure_count, open_count, retry_at, created_at, updated_at) \
+                 VALUES ($1::uuid, $2::uuid, $3::uuid, 'open', 5, 1, now() - interval '1 second', now(), now())"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "INSERT INTO plugin_circuit_breakers \
+                 (id, store_id, store_plugin_id, status, failure_count, open_count, retry_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'open', 5, 1, datetime('now', '-1 second'), datetime('now'), datetime('now'))"
+            }
+        };
+        let breaker_id = Uuid::now_v7();
+        let insert_values = match shop.kernel_db.pool().dialect() {
+            ecom_db::Dialect::Postgres => vec![
+                breaker_id.to_string().into(),
+                shop.store_id.to_string().into(),
+                store_plugin_id.to_string().into(),
+            ],
+            ecom_db::Dialect::Sqlite => vec![
+                breaker_id.as_bytes().to_vec().into(),
+                shop.store_id.as_bytes().to_vec().into(),
+                store_plugin_id.as_bytes().to_vec().into(),
+            ],
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                shop.kernel_db.pool().conn().get_database_backend(),
+                insert,
+                insert_values,
+            ))
+            .await
+            .expect("breaker");
+    }
+    tx.commit().await.expect("commit suspend");
+    // This cart read is the first checkout after retry_at. Complete later
+    // reloads requirements after the probe has already restored enabled, so
+    // the first response is the one that must still carry the desk requirement.
+    let probed = cart_of(&shop, &cart_id, &token).await;
+    let requirements = probed["requirements"].as_array().expect("requirements");
+    assert!(
+        requirements
+            .iter()
+            .any(|row| row["code"] == "acme.desk.desk_required"),
+        "{probed}"
+    );
+    let (status, refused) = complete(&shop, &cart_id, &token).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "checkout_incomplete");
+    assert_ne!(refused["kind"], "order");
+    let details = refused["error"]["details"]["requirements"]
+        .as_array()
+        .expect("complete requirements");
+    assert!(
+        details
+            .iter()
+            .any(|row| row["code"] == "acme.desk.desk_required"),
+        "{refused}"
+    );
+    let cart = cart_of(&shop, &cart_id, &token).await;
+    assert!(cart["order_id"].is_null(), "{cart}");
 }

@@ -1,9 +1,42 @@
+use std::future::Future;
+
 use crate::context::TenantContext;
 use ecom_db::Pool;
 use ecom_db::pool::DbError;
 use ecom_db::tx::DbTx;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use uuid::Uuid;
+
+struct HeldTx(*const Tx);
+
+// The pointer is only dereferenced while `with_held_tx` is awaiting the caller
+// future, and that future cannot outlive the borrowed transaction.
+unsafe impl Send for HeldTx {}
+unsafe impl Sync for HeldTx {}
+
+tokio::task_local! {
+    static HELD_TX: HeldTx;
+}
+
+/// Runs `fut` with `tx` available to readers that must stay on this connection.
+pub async fn with_held_tx<F, T>(tx: &Tx, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    HELD_TX.scope(HeldTx(tx as *const Tx), fut).await
+}
+
+/// True when this task already published the transaction it is holding.
+pub fn sqlite_tx_held() -> bool {
+    HELD_TX.try_with(|_| ()).is_ok()
+}
+
+/// The transaction this task published, valid only while `with_held_tx` is running.
+pub fn current_held_tx() -> Option<&'static Tx> {
+    let ptr = HELD_TX.try_with(|held| held.0).ok()?;
+    // SAFETY: `with_held_tx` keeps `tx` alive until the scoped future finishes.
+    Some(unsafe { &*ptr })
+}
 
 #[derive(Clone)]
 pub struct Db {

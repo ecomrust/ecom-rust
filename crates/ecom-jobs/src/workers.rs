@@ -166,7 +166,13 @@ impl Jobs {
                 };
                 ecom_kernel::with_plugin_call(call, plugins.run_plugin_job(tenant, &payload))
                     .await
-                    .map_err(|err| JobError::retry(err.message))?;
+                    .map_err(|err| {
+                        if err.code == "fatal" {
+                            JobError::fatal(err.message)
+                        } else {
+                            JobError::retry(err.message)
+                        }
+                    })?;
                 Ok(())
             }
         });
