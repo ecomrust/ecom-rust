@@ -88,7 +88,24 @@ async fn sandbox_origin_serves_screen() {
         .headers()
         .get("content-security-policy")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
+    let script = axum::http::Request::get(format!("/{digest}/desk/screen.js"))
+        .header("host", format!("{label}.sandbox.localhost:8080"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(script).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "text/javascript; charset=utf-8"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let script = String::from_utf8(body.to_vec()).unwrap();
+    assert!(script.contains("type: \"hello\""), "{script}");
+    assert!(script.contains("versions: [1]"), "{script}");
     assert!(csp.contains("base-uri 'none'"), "{csp}");
     assert!(csp.contains("form-action 'none'"), "{csp}");
     assert!(csp.contains("connect-src 'self'"), "{csp}");
@@ -161,6 +178,33 @@ async fn missing_sandbox_omits_screens() {
         .find(|plugin| plugin["plugin"] == "acme.desk")
         .expect("desk");
     assert!(desk["screens"].as_array().unwrap().is_empty(), "{body}");
+}
+
+fn screen_sends_hello(screen: &str) {
+    assert!(screen.contains("location.hash"), "{screen}");
+    assert!(screen.contains("ecom: \"ui\""), "{screen}");
+    assert!(screen.contains("type: \"hello\""), "{screen}");
+    assert!(screen.contains("versions: [1]"), "{screen}");
+    assert!(screen.contains("window.parent"), "{screen}");
+}
+
+#[test]
+fn committed_desk_screen_sends_hello() {
+    let html = std::fs::read_to_string(desk_dir().join("ui/screen.html")).unwrap();
+    let script = std::fs::read_to_string(desk_dir().join("ui/screen.js")).unwrap();
+    assert!(html.contains("screen.js"), "{html}");
+    screen_sends_hello(&script);
+    let archive = std::fs::read(desk_dir().join("dist/acme.desk-1.0.0.ecompkg")).unwrap();
+    let packed_html = ecom_plugin_host::archive_file(&archive, "ui/screen.html")
+        .unwrap()
+        .expect("archive screen");
+    let packed_script = ecom_plugin_host::archive_file(&archive, "ui/screen.js")
+        .unwrap()
+        .expect("archive screen script");
+    let packed_html = String::from_utf8(packed_html).unwrap();
+    let packed_script = String::from_utf8(packed_script).unwrap();
+    assert!(packed_html.contains("screen.js"), "{packed_html}");
+    screen_sends_hello(&packed_script);
 }
 
 #[tokio::test]

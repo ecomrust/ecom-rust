@@ -683,6 +683,132 @@ fn commerce_nav_order() {
 }
 
 #[test]
+fn parented_plugin_entry_stays_under_core_nav() {
+    let all = perms(&[
+        "write_products",
+        "read_categories",
+        "read_orders",
+        "read_stock",
+        "read_customers",
+        "read_gift_cards",
+        "read_store_credits",
+        "read_promotions",
+        "read_settings",
+    ]);
+    let core = navigation(&all);
+    let nav = with_plugin_nav(
+        &core,
+        &[PluginNavChild {
+            parent: "products".into(),
+            label: "Desk".into(),
+            path: "x/acme.desk/desk.nav".into(),
+        }],
+    );
+    let products = nav
+        .iter()
+        .find(|entry| entry.key == "products")
+        .expect("products");
+    assert!(
+        products
+            .children
+            .iter()
+            .any(|child| child.label.as_deref() == Some("Desk")
+                && child.path == "x/acme.desk/desk.nav"),
+        "{products:?}"
+    );
+    assert!(
+        products
+            .children
+            .iter()
+            .any(|child| child.key == "categories"),
+        "{products:?}"
+    );
+    assert_eq!(
+        nav.iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        core.iter().map(|entry| entry.key).collect::<Vec<_>>()
+    );
+}
+
+fn drawn_plugin_nav(parent: &str) -> (Vec<crate::shell::ShellNavRow>, Vec<(String, String)>) {
+    let all = perms(&[
+        "write_products",
+        "read_categories",
+        "read_orders",
+        "read_stock",
+        "read_customers",
+        "read_gift_cards",
+        "read_store_credits",
+        "read_promotions",
+        "read_settings",
+    ]);
+    let nav = with_plugin_nav(
+        &navigation(&all),
+        &[PluginNavChild {
+            parent: parent.into(),
+            label: "Desk".into(),
+            path: "x/acme.desk/desk.nav".into(),
+        }],
+    );
+    (
+        crate::shell::shell_nav_rows(&nav, "s1"),
+        crate::shell::drawn_nav_links(&nav, "s1"),
+    )
+}
+
+fn find_nav_row<'a>(
+    rows: &'a [crate::shell::ShellNavRow],
+    label: &str,
+) -> Option<&'a crate::shell::ShellNavRow> {
+    for row in rows {
+        if row.label == label {
+            return Some(row);
+        }
+        if let Some(found) = find_nav_row(&row.children, label) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn nested_parent_plugin_row_is_drawn_under_categories() {
+    let (rows, drawn) = drawn_plugin_nav("categories");
+    let categories = find_nav_row(&rows, "Categories").expect("categories");
+    assert!(
+        categories
+            .children
+            .iter()
+            .any(|child| child.label == "Desk" && child.href == "/admin/s1/x/acme.desk/desk.nav"),
+        "{categories:?}"
+    );
+    assert!(
+        drawn
+            .iter()
+            .any(|(label, href)| label == "Desk" && href == "/admin/s1/x/acme.desk/desk.nav"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn shell_draws_the_runtime_plugin_label_and_path() {
+    let (_, drawn) = drawn_plugin_nav("products");
+    assert!(
+        drawn
+            .iter()
+            .any(|(label, href)| label == "Desk" && href == "/admin/s1/x/acme.desk/desk.nav"),
+        "{drawn:?}"
+    );
+    assert!(
+        drawn
+            .iter()
+            .all(|(label, _)| label != "nav.x/acme.desk/desk.nav"),
+        "{drawn:?}"
+    );
+}
+
+#[test]
 fn nav_hides_unregistered_pages() {
     let all = perms(&[
         "write_products",
