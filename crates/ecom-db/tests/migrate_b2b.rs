@@ -311,14 +311,28 @@ async fn company_root_and_depth_are_constrained() {
     .await;
     assert!(root_division.is_err(), "root kind must be company");
 
+    let parent = Uuid::now_v7();
+    exec_store(
+        &db,
+        stores.store_a,
+        &format!(
+            "INSERT INTO companies (id, store_id, parent_id, root_id, depth, name, kind, po_number_required, created_at, updated_at) \
+             VALUES ({id}, {store}, NULL, {id}, 1, 'Parent', 'company', {po}, {now}, {now})",
+            id = uuid_sql(parent)
+        ),
+    )
+    .await
+    .expect("insert parent company");
+
     let deep = Uuid::now_v7();
     let too_deep = exec_store(
         &db,
         stores.store_a,
         &format!(
             "INSERT INTO companies (id, store_id, parent_id, root_id, depth, name, kind, po_number_required, created_at, updated_at) \
-             VALUES ({id}, {store}, NULL, {id}, 6, 'Too deep', 'company', {po}, {now}, {now})",
-            id = uuid_sql(deep)
+             VALUES ({id}, {store}, {parent}, {parent}, 6, 'Too deep', 'division', {po}, {now}, {now})",
+            id = uuid_sql(deep),
+            parent = uuid_sql(parent)
         ),
     )
     .await;
