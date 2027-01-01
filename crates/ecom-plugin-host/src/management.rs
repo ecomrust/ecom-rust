@@ -45,39 +45,8 @@ impl HostInner {
         decided_by: &str,
     ) -> Result<(), HostError> {
         let version = self.approval_version(plugin).await?;
-        let requested = self.capability_rows(plugin, &version).await?;
-        let pending: Vec<_> = requested
-            .iter()
-            .filter(|row| row.2 == "requested")
-            .cloned()
-            .collect();
-        if pending.len() != decisions.len()
-            || pending.iter().any(|(kind, value, _)| {
-                !decisions
-                    .iter()
-                    .any(|(got_kind, got_value, _)| got_kind == kind && got_value == value)
-            })
-        {
-            return Err(HostError::new(
-                "invalid_package",
-                "capability decisions must cover every requested row",
-            ));
-        }
-        for (kind, value, status) in decisions {
-            let grant = match status.as_str() {
-                "granted" => true,
-                "denied" => false,
-                _ => {
-                    return Err(HostError::new(
-                        "invalid_package",
-                        "capability status must be granted or denied",
-                    ));
-                }
-            };
-            self.decide_capability(plugin, &version, kind, value, grant, decided_by)
-                .await?;
-        }
-        Ok(())
+        self.decide_capabilities_atomic(plugin, &version, decisions, decided_by)
+            .await
     }
 
     pub async fn configure_store_plugin(
@@ -163,9 +132,10 @@ impl HostInner {
             let mut contributions = filter_contributions(contributions, permissions);
             resolve_labels(&mut contributions, &strings);
             let mut screens = Vec::new();
-            if let Some(origin) = sandbox_origin {
+            if let Some(origin) = sandbox_origin
+                && let Some(digest) = item["digest"].as_str().filter(|digest| !digest.is_empty())
+            {
                 let label = plugin_label(plugin);
-                let digest = item["digest"].as_str().unwrap_or("package");
                 let screen_origin = origin
                     .split_once("://")
                     .map(|(scheme, host)| format!("{scheme}://{label}.{host}"))
@@ -277,7 +247,10 @@ impl HostInner {
             .await?
             .is_some_and(|(status, _, _, _)| status == "enabled");
         if !enabled {
-            return Err(HostError::new("plugin_unavailable", "plugin is not enabled"));
+            return Err(HostError::new(
+                "plugin_unavailable",
+                "plugin is not enabled",
+            ));
         }
         let op = call.get("op").and_then(Value::as_str).unwrap_or("get");
         let resource = call
@@ -292,21 +265,35 @@ impl HostInner {
             kind == "data" && (value == &write_grant || (!write && value == &read_grant))
         });
         if !granted {
-            return Err(HostError::new("capability_denied", "plugin data grant is missing"));
+            return Err(HostError::new(
+                "capability_denied",
+                "plugin data grant is missing",
+            ));
         }
         let permission = format!("{}{resource}", if write { "write_" } else { "read_" });
         if !can(permissions, &permission) {
-            return Err(HostError::new("access_denied", "caller permission is missing"));
+            return Err(HostError::new(
+                "access_denied",
+                "caller permission is missing",
+            ));
         }
         Ok(call.clone())
     }
 
-    pub async fn plugin_file(&self, plugin: &str, path: &str) -> Result<Option<Vec<u8>>, HostError> {
+    pub async fn plugin_file(
+        &self,
+        plugin: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, HostError> {
         if path.is_empty() || path.contains("..") {
             return Ok(None);
         }
         let version = self.active_version(plugin).await?;
-        let dir = self.cache_root().join("plugins").join(plugin).join(&version);
+        let dir = self
+            .cache_root()
+            .join("plugins")
+            .join(plugin)
+            .join(&version);
         let archive = dir.join("package.ecompkg");
         if archive.is_file() {
             let bytes = fs::read(&archive).map_err(io_err)?;
@@ -325,7 +312,10 @@ impl HostInner {
         Ok(None)
     }
 
-    async fn active_source_dir(&self, plugin: &str) -> Result<Option<std::path::PathBuf>, HostError> {
+    async fn active_source_dir(
+        &self,
+        plugin: &str,
+    ) -> Result<Option<std::path::PathBuf>, HostError> {
         let backend = backend(self);
         let tx = self.pool.begin_global().await?;
         let sql = if backend == DatabaseBackend::Postgres {
@@ -339,7 +329,11 @@ impl HostInner {
         };
         let row = tx
             .conn()
-            .query_one_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [plugin.into()],
+            ))
             .await
             .map_err(db_err)?;
         tx.rollback().await?;
@@ -364,7 +358,12 @@ impl HostInner {
         detail: bool,
     ) -> Result<Value, HostError> {
         let versions = self.version_summary(plugin).await?;
-        let manifest = self.manifest_for(plugin, &versions.approval.as_ref().unwrap_or(&versions.active).0).await?;
+        let manifest = self
+            .manifest_for(
+                plugin,
+                &versions.approval.as_ref().unwrap_or(&versions.active).0,
+            )
+            .await?;
         let store = self.store_row(tenant, plugin).await?;
         let status = store
             .as_ref()
@@ -390,10 +389,7 @@ impl HostInner {
             })).collect::<Vec<_>>(),
         });
         if detail {
-            let mut config = store
-                .as_ref()
-                .map(|row| row.3.clone())
-                .unwrap_or(json!({}));
+            let mut config = store.as_ref().map(|row| row.3.clone()).unwrap_or(json!({}));
             let declared = manifest.config.clone().unwrap_or_default();
             let stored = self.secret_keys(tenant, plugin).await?;
             if let Some(object) = config.as_object_mut() {
@@ -435,12 +431,19 @@ impl HostInner {
         };
         let rows = tx
             .conn()
-            .query_all_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [plugin.into()],
+            ))
             .await
             .map_err(db_err)?;
         tx.rollback().await?;
         if rows.is_empty() {
-            return Err(HostError::new("plugin_not_installed", "plugin is not installed"));
+            return Err(HostError::new(
+                "plugin_not_installed",
+                "plugin is not installed",
+            ));
         }
         let mut active = None;
         let mut approval = None;
@@ -473,7 +476,7 @@ impl HostInner {
         })
     }
 
-    async fn capability_rows(
+    pub(crate) async fn capability_rows(
         &self,
         plugin: &str,
         version: &str,
@@ -526,8 +529,39 @@ impl HostInner {
         Ok(self.version_summary(plugin).await?.active.0)
     }
 
-    pub(crate) async fn active_digest(&self, plugin: &str) -> Result<String, HostError> {
-        Ok(self.version_summary(plugin).await?.active.2)
+    pub(crate) async fn screen_digest_matches(
+        &self,
+        plugin: &str,
+        digest: &str,
+    ) -> Result<bool, HostError> {
+        let backend = backend(self);
+        let tx = self.pool.begin_global().await?;
+        let sql = if backend == DatabaseBackend::Postgres {
+            "SELECT v.digest AS digest FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = $1 AND v.status IN ('active', 'standby')"
+        } else {
+            "SELECT v.digest AS digest FROM plugin_versions v \
+             JOIN plugin_installations i ON i.id = v.plugin_id \
+             WHERE i.key = ? AND v.status IN ('active', 'standby')"
+        };
+        let rows = tx
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [plugin.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        tx.rollback().await?;
+        for row in rows {
+            let stored: String = row.try_get("", "digest").map_err(db_err)?;
+            if stored == digest {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) async fn active_manifest(&self, plugin: &str) -> Result<Manifest, HostError> {
@@ -560,7 +594,8 @@ impl HostInner {
         tx.rollback().await?;
         let manifest = if backend == DatabaseBackend::Postgres {
             let value: Value = row.try_get("", "manifest").map_err(db_err)?;
-            serde_json::from_value(value).map_err(|e| HostError::new("invalid_manifest", e.to_string()))?
+            serde_json::from_value(value)
+                .map_err(|e| HostError::new("invalid_manifest", e.to_string()))?
         } else {
             let text: String = row.try_get("", "manifest").map_err(db_err)?;
             if text.trim_start().starts_with('{') {
@@ -717,7 +752,11 @@ impl HostInner {
         };
         let row = tx
             .conn()
-            .query_one_raw(Statement::from_sql_and_values(backend, sql, [plugin.into()]))
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [plugin.into()],
+            ))
             .await
             .map_err(db_err)?
             .ok_or_else(|| HostError::new("plugin_not_installed", "plugin is not installed"))?;
@@ -833,9 +872,11 @@ fn filter_contributions(mut value: Value, permissions: &[String]) -> Value {
 
 fn can(permissions: &[String], key: &str) -> bool {
     permissions.iter().any(|held| held == key)
-        || key
-            .strip_prefix("read_")
-            .is_some_and(|rest| permissions.iter().any(|held| held == &format!("write_{rest}")))
+        || key.strip_prefix("read_").is_some_and(|rest| {
+            permissions
+                .iter()
+                .any(|held| held == &format!("write_{rest}"))
+        })
 }
 
 fn backend(host: &HostInner) -> DatabaseBackend {

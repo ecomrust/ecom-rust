@@ -360,9 +360,9 @@ fn frame(app: App, tenant: TenantCtx, pathname: Memo<String>) -> AnyView {
                         None => message(text("shell.nothing_available")),
                     },
                     Matched::Page { route, store: Some(store), id } if store == tenant.api.store_id() => {
-                        match route.permission() {
-                            Some(key) if !route.allowed(&tenant.permissions) => {
-                                message(text("shell.forbidden").replace("{permission}", key))
+                        match route.page_permission(id.as_deref()) {
+                            Some(key) if !route.allowed_page(id.as_deref(), &tenant.permissions) => {
+                                message(text("shell.forbidden").replace("{permission}", &key))
                             }
                             _ => app.page(route, Some(tenant.clone()), id),
                         }

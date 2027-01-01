@@ -53,3 +53,41 @@ fn plugin_build_signs_package() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plugin_build_reads_cargo_target_dir() {
+    if std::env::var_os("ECOM_PLUGIN_BUILD_CHILD").is_some() {
+        let dir = PathBuf::from(std::env::var_os("ECOM_PLUGIN_BUILD_DIR").expect("dir"));
+        let package = ecom_plugin_host::plugin_build(&dir, None).expect("plugin build");
+        assert!(package.is_file());
+        return;
+    }
+    let dir = temp_dir("target");
+    let target = temp_dir("cargo-target");
+    ecom_plugin_host::plugin_new("acme.hello", &dir, &sdk()).expect("plugin new");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("ECOM_PLUGIN_BUILD_CHILD", "1")
+        .env("ECOM_PLUGIN_BUILD_DIR", &dir)
+        .env("CARGO_TARGET_DIR", &target)
+        .args([
+            "plugin_build_reads_cargo_target_dir",
+            "--exact",
+            "--nocapture",
+        ])
+        .status()
+        .expect("child build");
+    assert!(status.success());
+    assert!(
+        target
+            .join("wasm32-wasip2/release")
+            .read_dir()
+            .ok()
+            .is_some_and(|entries| entries
+                .filter_map(Result::ok)
+                .any(|entry| { entry.path().extension().is_some_and(|ext| ext == "wasm") })),
+        "guest wasm missing under CARGO_TARGET_DIR"
+    );
+    assert!(!dir.join("target/wasm32-wasip2/release").exists());
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&target);
+}

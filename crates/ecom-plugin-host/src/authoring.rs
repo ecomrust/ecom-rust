@@ -52,7 +52,11 @@ pub fn plugin_new(id: &str, dir: &Path, sdk: &Path) -> Result<(), HostError> {
     rand::rngs::OsRng.fill_bytes(&mut secret);
     let signing = SigningKey::from_bytes(&secret);
     fs::write(dir.join("keys/local.sec"), secret).map_err(io_err)?;
-    fs::write(dir.join("keys/local.pub"), signing.verifying_key().to_bytes()).map_err(io_err)?;
+    fs::write(
+        dir.join("keys/local.pub"),
+        signing.verifying_key().to_bytes(),
+    )
+    .map_err(io_err)?;
     generate_lockfile(dir)?;
     Ok(())
 }
@@ -63,7 +67,9 @@ pub fn plugin_build(dir: &Path, key: Option<&Path>) -> Result<PathBuf, HostError
     let manifest = parse_manifest(&manifest_toml)?;
     build_guest(dir)?;
     let wasm_name = format!("{}.wasm", dir_crate_name(dir)?);
-    let built = dir.join("target/wasm32-wasip2/release").join(&wasm_name);
+    let built = cargo_target_dir(dir)?
+        .join("wasm32-wasip2/release")
+        .join(&wasm_name);
     if !built.is_file() {
         return Err(HostError::new(
             "invalid_package",
@@ -137,6 +143,33 @@ pub fn guest_source(mark: &str) -> String {
     )
 }
 
+fn cargo_target_dir(dir: &Path) -> Result<PathBuf, HostError> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(dir.join("Cargo.toml"))
+        .output()
+        .map_err(io_err)?;
+    if !output.status.success() {
+        return Err(HostError::new(
+            "invalid_package",
+            "plugin target directory lookup failed",
+        ));
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
+    let target = meta["target_directory"]
+        .as_str()
+        .ok_or_else(|| HostError::new("invalid_package", "plugin target directory missing"))?;
+    Ok(PathBuf::from(target))
+}
+
 fn build_guest(dir: &Path) -> Result<(), HostError> {
     if !dir.join("Cargo.lock").is_file() {
         generate_lockfile(dir)?;
@@ -158,7 +191,10 @@ fn build_guest(dir: &Path) -> Result<(), HostError> {
         .status()
         .map_err(|e| HostError::new("invalid_package", e.to_string()))?;
     if !status.success() {
-        return Err(HostError::new("invalid_package", "plugin guest build failed"));
+        return Err(HostError::new(
+            "invalid_package",
+            "plugin guest build failed",
+        ));
     }
     Ok(())
 }
@@ -190,7 +226,10 @@ fn dir_crate_name(dir: &Path) -> Result<String, HostError> {
             return Ok(name.trim_matches('"').replace('-', "_"));
         }
     }
-    Err(HostError::new("invalid_package", "plugin crate name is missing"))
+    Err(HostError::new(
+        "invalid_package",
+        "plugin crate name is missing",
+    ))
 }
 
 fn collect_tree(
@@ -226,12 +265,9 @@ fn collect_tree_inner(
 
 fn read_secret(path: &Path) -> Result<[u8; 32], HostError> {
     let bytes = fs::read(path).map_err(io_err)?;
-    bytes.try_into().map_err(|_| {
-        HostError::new(
-            "invalid_package",
-            "plugin signing key must be 32 raw bytes",
-        )
-    })
+    bytes
+        .try_into()
+        .map_err(|_| HostError::new("invalid_package", "plugin signing key must be 32 raw bytes"))
 }
 
 fn require_plugin_id(id: &str) -> Result<(), HostError> {

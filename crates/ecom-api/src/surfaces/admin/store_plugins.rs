@@ -70,6 +70,7 @@ async fn mark_claim(
     Ok(())
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/store_plugins", responses((status = 200, description = "Installed store plugins")), tag = "admin")]
 pub async fn store_plugins_index(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -84,6 +85,7 @@ pub async fn store_plugins_index(
         .map_err(map_plugin)
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/store_plugins/{plugin}", responses((status = 200, description = "Store plugin")), tag = "admin")]
 pub async fn store_plugins_show(
     State(state): State<AppState>,
     Path(plugin): Path<String>,
@@ -99,6 +101,7 @@ pub async fn store_plugins_show(
         .map_err(map_plugin)
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/store_plugins/{plugin}/capabilities", responses((status = 200, description = "Capability decisions recorded")), tag = "admin")]
 pub async fn store_plugins_capabilities(
     State(state): State<AppState>,
     Path(plugin): Path<String>,
@@ -130,6 +133,7 @@ pub async fn store_plugins_capabilities(
         .map_err(map_plugin)
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/store_plugins/{plugin}/enable", responses((status = 200, description = "Store plugin enabled")), tag = "admin")]
 pub async fn store_plugins_enable(
     State(state): State<AppState>,
     Path(plugin): Path<String>,
@@ -166,6 +170,7 @@ pub async fn store_plugins_enable(
         .map_err(map_plugin)
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/store_plugins/{plugin}/disable", responses((status = 200, description = "Store plugin disabled")), tag = "admin")]
 pub async fn store_plugins_disable(
     State(state): State<AppState>,
     Path(plugin): Path<String>,
@@ -183,6 +188,7 @@ pub async fn store_plugins_disable(
     Ok(Json(detail))
 }
 
+#[utoipa::path(patch, path = "/api/v1/admin/store_plugins/{plugin}/config", responses((status = 200, description = "Store plugin settings")), tag = "admin")]
 pub async fn store_plugins_config(
     State(state): State<AppState>,
     Path(plugin): Path<String>,
@@ -216,6 +222,7 @@ pub async fn store_plugins_config(
         .map_err(map_plugin)
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/plugin_ui", responses((status = 200, description = "Plugin UI for the caller")), tag = "admin")]
 pub async fn plugin_ui(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -271,6 +278,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/plugin_ui/{plugin}/data", responses((status = 200, description = "Plugin data call")), tag = "admin")]
 pub async fn plugin_ui_data(
     State(state): State<AppState>,
     Path(plugin): Path<String>,
@@ -333,7 +341,14 @@ async fn store_secrets(
             continue;
         }
         let id = uuid::Uuid::now_v7();
-        let hint = plain.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>();
+        let hint = plain
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
         let ciphertext = state
             .settings
             .secrets
@@ -345,7 +360,11 @@ async fn store_secrets(
                 plain.as_bytes(),
             )
             .map_err(|_| ApiError::internal())?;
-        let tx = state.db.begin(ctx).await.map_err(|_| ApiError::internal())?;
+        let tx = state
+            .db
+            .begin(ctx)
+            .await
+            .map_err(|_| ApiError::internal())?;
         let backend = backend(tx.dialect());
         let delete = match tx.dialect() {
             ecom_db::Dialect::Postgres => {
@@ -424,10 +443,7 @@ async fn store_plugin_row(
         .query_one_raw(sea_orm::Statement::from_sql_and_values(
             backend(tx.dialect()),
             sql,
-            [
-                uuid_val(tx.dialect(), ctx.store_id()),
-                plugin.into(),
-            ],
+            [uuid_val(tx.dialect(), ctx.store_id()), plugin.into()],
         ))
         .await
         .map_err(|_| ApiError::internal())?;

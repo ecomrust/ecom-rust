@@ -14,10 +14,23 @@ use crate::Config;
 
 const CONFIG_MARKER: &str = "<!--ecom-config-->";
 
+fn sandbox_csp(portal_origin: &str) -> String {
+    let files = portal_origin.trim_end_matches('/');
+    let img = if files.is_empty() {
+        "img-src 'self' data: blob:".to_string()
+    } else {
+        format!("img-src 'self' data: blob: {files}")
+    };
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+style-src-attr 'unsafe-inline'; {img}; connect-src 'self'; frame-ancestors {portal_origin}; \
+base-uri 'none'; form-action 'none'"
+    )
+}
+
 fn portal_csp(sandbox_origin: Option<&str>) -> String {
-    let mut frame = String::from(
-        "frame-src https://www.youtube-nocookie.com https://player.vimeo.com",
-    );
+    let mut frame =
+        String::from("frame-src https://www.youtube-nocookie.com https://player.vimeo.com");
     if let Some(origin) = sandbox_origin {
         frame.push(' ');
         frame.push_str(origin);
@@ -110,10 +123,7 @@ async fn sandbox_gate(
                 (header::CONTENT_TYPE, mime),
                 (
                     header::CONTENT_SECURITY_POLICY,
-                    format!(
-                        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; frame-ancestors {}",
-                        api.settings.public_url
-                    ),
+                    sandbox_csp(&api.settings.public_url),
                 ),
             ],
             bytes,
@@ -208,8 +218,6 @@ fn collect(
     }
     Ok(())
 }
-
-
 
 fn mime_type(name: &str) -> Option<&'static str> {
     Some(match name.rsplit_once('.')?.1 {

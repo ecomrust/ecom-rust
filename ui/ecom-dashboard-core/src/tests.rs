@@ -858,6 +858,10 @@ fn plugins_routes_exist() {
         },
         (Route::PluginPage, Some("acme.desk".into()))
     );
+    let plugins_only = Permissions::new(["read_plugins".into()]);
+    assert!(!Route::PluginPage.allowed_page(Some("acme.desk"), &plugins_only));
+    let desk = Permissions::new(["read_acme.desk".into()]);
+    assert!(Route::PluginPage.allowed_page(Some("acme.desk"), &desk));
 }
 
 #[test]

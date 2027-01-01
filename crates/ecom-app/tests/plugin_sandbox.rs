@@ -84,6 +84,25 @@ async fn sandbox_origin_serves_screen() {
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), 200);
+    let csp = response
+        .headers()
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("base-uri 'none'"), "{csp}");
+    assert!(csp.contains("form-action 'none'"), "{csp}");
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+    assert!(csp.contains("img-src 'self' data: blob:"), "{csp}");
+    assert!(
+        csp.contains("frame-ancestors http://admin.example"),
+        "{csp}"
+    );
+    let packaged = axum::http::Request::get("/package/desk/index.html")
+        .header("host", format!("{label}.sandbox.localhost:8080"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(packaged).await.unwrap();
+    assert_eq!(response.status(), 404);
     let portal = axum::http::Request::get("/health/live")
         .header("host", "admin.example")
         .body(axum::body::Body::empty())
@@ -189,7 +208,14 @@ async fn signed_fixture_installs_panel_and_screen() {
     assert!(manifest.contains("ui/screen.html"));
     assert!(contributions.contains("desk.panel"));
     let parsed = parse_manifest(&manifest).unwrap();
-    assert!(parsed.ui.unwrap().screens.iter().any(|screen| screen.id == "desk"));
+    assert!(
+        parsed
+            .ui
+            .unwrap()
+            .screens
+            .iter()
+            .any(|screen| screen.id == "desk")
+    );
 }
 
 #[tokio::test]

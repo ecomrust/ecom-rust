@@ -33,10 +33,9 @@ pub use package::{
     FIXTURE_EXTENSION_WASM, FIXTURE_HOOK_WASM, FIXTURE_PAYMENT_WASM, FIXTURE_TRAP_CALCULATOR_WASM,
     FIXTURE_TRAP_CHECKOUT_WASM, FIXTURE_TRAP_DELIVERY_WASM, FIXTURE_TRAP_HOOK_WASM,
     FIXTURE_TRAP_JOB_WASM, FIXTURE_TRAP_PAYMENT_WASM, FetchedSource, Package, TrustedKey,
-    archive_is_signed,
-    bundled_package, bundled_source, digest_hex, fetch_source, load_trusted_keys,
-    archive_file, open_unsigned_archive, pack_signed_archive, read_archive_file, read_package_dir,
-    resolve_source, store_archive, verify_signed_archive,
+    archive_file, archive_is_signed, bundled_package, bundled_source, digest_hex, fetch_source,
+    load_trusted_keys, open_unsigned_archive, pack_signed_archive, read_archive_file,
+    read_package_dir, resolve_source, store_archive, verify_signed_archive,
 };
 pub use plugin_data::{apply_storage_timeout, sqlite_storage_deadline};
 pub use policy::default_policy;
@@ -153,7 +152,10 @@ impl Host {
         self.inner.disable_for_store(tenant, plugin).await
     }
 
-    pub async fn list_store_plugins(&self, tenant: &TenantContext) -> Result<serde_json::Value, HostError> {
+    pub async fn list_store_plugins(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<serde_json::Value, HostError> {
         self.inner.list_store_plugins(tenant).await
     }
 
@@ -732,8 +734,12 @@ impl PluginHost for Host {
             if management::plugin_label(id) != plugin_label {
                 continue;
             }
-            let detail_digest = self.inner.active_digest(id).await.ok()?;
-            if detail_digest != digest && digest != "package" {
+            if !self
+                .inner
+                .screen_digest_matches(id, digest)
+                .await
+                .unwrap_or(false)
+            {
                 continue;
             }
             let manifest = self.inner.active_manifest(id).await.ok()?;

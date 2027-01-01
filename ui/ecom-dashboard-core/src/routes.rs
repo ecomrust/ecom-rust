@@ -58,8 +58,24 @@ impl Route {
     }
 
     pub fn allowed(self, permissions: &Permissions) -> bool {
+        self.allowed_page(None, permissions)
+    }
+
+    /// Plugin pages use the plugin's own permission. The path carries the plugin id,
+    /// so the shared route can refuse a caller who only holds `read_plugins`.
+    pub fn allowed_page(self, plugin: Option<&str>, permissions: &Permissions) -> bool {
+        if self == Self::PluginPage {
+            return plugin.is_some_and(|plugin| permissions.can(&format!("read_{plugin}")));
+        }
         let keys = self.keys();
         keys.is_empty() || keys.iter().any(|key| permissions.can(key))
+    }
+
+    pub fn page_permission(self, plugin: Option<&str>) -> Option<String> {
+        if self == Self::PluginPage {
+            return plugin.map(|plugin| format!("read_{plugin}"));
+        }
+        self.permission().map(str::to_string)
     }
 
     fn keys(self) -> &'static [&'static str] {

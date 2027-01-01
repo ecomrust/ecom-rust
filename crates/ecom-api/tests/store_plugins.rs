@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use ecom_api::{build_router, AppState};
-use ecom_identity::{consume_setup, issue_setup_token, AuthKeys, SetupInput};
+use ecom_api::{AppState, build_router};
+use ecom_identity::{AuthKeys, SetupInput, consume_setup, create_secret_key, issue_setup_token};
 use ecom_kernel::{Db, Plugins, TenantContext};
-use ecom_plugin_host::{parse_manifest, Host, Package, DESK_MANIFEST, DESK_WASM};
+use ecom_plugin_host::{DESK_MANIFEST, DESK_WASM, Host, Package, parse_manifest};
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -29,7 +29,7 @@ fn desk_package() -> Package {
     }
 }
 
-async fn shop() -> (TestDb, axum::Router, String, uuid::Uuid, Host) {
+async fn shop() -> (TestDb, axum::Router, String, uuid::Uuid, Host, Db, AuthKeys) {
     let test_db = TestDb::new().await;
     let db = Db::new(test_db.db().clone());
     let keys = AuthKeys::generate().expect("keys");
@@ -52,14 +52,26 @@ async fn shop() -> (TestDb, axum::Router, String, uuid::Uuid, Host) {
     let host = Host::new(test_db.db().clone()).expect("host");
     let files = std::env::temp_dir().join(format!("ecom-store-plugins-{}", setup.store_id));
     let plugins = Arc::new(Plugins::new(Arc::new(host.clone())));
-    let state = AppState::commerce_with_plugins(db, keys, files, plugins);
+    let mut state = AppState::commerce_with_plugins(db.clone(), keys.clone(), files, plugins);
+    let mut settings = (*state.settings).clone();
+    settings.sandbox_origin = Some("http://sandbox.localhost:8080".into());
+    state = state.with_settings(settings);
     (
         test_db,
         build_router(state),
         setup.access_token,
         setup.store_id,
         host,
+        db,
+        keys,
     )
+}
+
+async fn plugins_reader(db: &Db, keys: &AuthKeys, store: uuid::Uuid) -> String {
+    create_secret_key(db, keys, store, "plugins", &["read_plugins".into()])
+        .await
+        .expect("read_plugins key")
+        .plaintext_token
 }
 
 async fn call(
@@ -116,17 +128,28 @@ async fn call_etag(
 
 #[tokio::test]
 async fn list_store_plugins() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     host.install_package(desk_package()).await.expect("install");
-    let (status, body) = call(app, "GET", "/api/v1/admin/store_plugins", &token, store, None).await;
+    let (status, body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/store_plugins",
+        &token,
+        store,
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     let rows = body["data"].as_array().expect("data");
-    assert!(rows.iter().any(|row| row["plugin"] == "acme.desk"), "{body}");
+    assert!(
+        rows.iter().any(|row| row["plugin"] == "acme.desk"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
 async fn get_store_plugin() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     host.install_package(desk_package()).await.expect("install");
     let (status, body) = call(
         app,
@@ -148,7 +171,7 @@ async fn get_store_plugin() {
 
 #[tokio::test]
 async fn decide_capabilities() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     host.install_package(desk_package()).await.expect("install");
     let (_, detail) = call(
         app.clone(),
@@ -190,8 +213,100 @@ async fn decide_capabilities() {
 }
 
 #[tokio::test]
+async fn failed_capability_save_leaves_no_grants() {
+    let (_db, app, token, store, host, _, _) = shop().await;
+    let cache = std::env::temp_dir().join(format!("ecom-cap-{}", uuid::Uuid::now_v7()));
+    host.set_cache_dir(&cache);
+    host.install_package(desk_package()).await.expect("install");
+    let (_, detail) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/store_plugins/acme.desk",
+        &token,
+        store,
+        None,
+    )
+    .await;
+    let decisions: Vec<_> = detail["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["status"] == "requested")
+        .map(|row| {
+            serde_json::json!({
+                "kind": row["kind"],
+                "value": row["value"],
+                "status": "granted",
+            })
+        })
+        .collect();
+    assert!(decisions.len() > 1, "{detail}");
+    let stored = cache.join("plugins/acme.desk/1.0.0");
+    let backup = cache.join("backup");
+    std::fs::rename(&stored, &backup).expect("remove stored package");
+    let body = serde_json::json!({ "decisions": decisions });
+    let (status, failed) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/admin/store_plugins/acme.desk/capabilities",
+        &token,
+        store,
+        Some(body.clone()),
+    )
+    .await;
+    assert_ne!(status, 200, "{failed}");
+    let (_, after) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/store_plugins/acme.desk",
+        &token,
+        store,
+        None,
+    )
+    .await;
+    let rows = after["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        rows.iter().all(|row| row["status"] == "requested"),
+        "failed save left grants written: {after}"
+    );
+    std::fs::rename(&backup, &stored).expect("restore stored package");
+    let (status, done) = call(
+        app,
+        "POST",
+        "/api/v1/admin/store_plugins/acme.desk/capabilities",
+        &token,
+        store,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["version_status"], "active", "{done}");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn enable_before_approval_is_plugin_not_active() {
+    let (_db, app, token, store, host, _, _) = shop().await;
+    host.install_package(desk_package()).await.expect("install");
+    let (status, body) = call(
+        app,
+        "POST",
+        "/api/v1/admin/store_plugins/acme.desk/enable",
+        &token,
+        store,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "plugin_not_active", "{body}");
+}
+
+#[tokio::test]
 async fn enable_disable_config() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     host.install_package_approved(desk_package())
         .await
         .expect("install");
@@ -231,27 +346,126 @@ async fn enable_disable_config() {
 }
 
 #[tokio::test]
+async fn plugin_ui_generation_changes_on_enable_and_disable() {
+    let (_db, app, _token, store, host, db, keys) = shop().await;
+    host.install_package_approved(desk_package())
+        .await
+        .expect("install");
+    let reader = plugins_reader(&db, &keys, store).await;
+    let (status, before, _) =
+        call_etag(app.clone(), "/api/v1/admin/plugin_ui", &reader, store).await;
+    assert_eq!(status, 200);
+    let before_generation = plugin_ui_generation(&app, &reader, store).await;
+    host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
+        .await
+        .expect("enable");
+    let enabled_generation = plugin_ui_generation(&app, &reader, store).await;
+    let (_, enabled_etag, _) =
+        call_etag(app.clone(), "/api/v1/admin/plugin_ui", &reader, store).await;
+    assert_ne!(
+        enabled_generation, before_generation,
+        "enable left generation unchanged"
+    );
+    assert_ne!(enabled_etag, before, "enable left the ETag unchanged");
+    host.disable_for_store(&TenantContext::new(store, "test"), "acme.desk")
+        .await
+        .expect("disable");
+    let disabled_generation = plugin_ui_generation(&app, &reader, store).await;
+    let (_, disabled_etag, _) =
+        call_etag(app.clone(), "/api/v1/admin/plugin_ui", &reader, store).await;
+    assert_ne!(
+        disabled_generation, enabled_generation,
+        "disable left generation unchanged"
+    );
+    assert_ne!(
+        disabled_etag, enabled_etag,
+        "disable left the ETag unchanged"
+    );
+    let restarted = Host::new(_db.db().clone()).expect("restart");
+    restarted.reload_installed().await.expect("load generation");
+    let ui = ecom_kernel::Plugins::new(std::sync::Arc::new(restarted))
+        .plugin_ui(
+            &TenantContext::new(store, "test"),
+            &["read_plugins".into()],
+            None,
+            "en",
+        )
+        .await
+        .expect("plugin ui");
+    assert_eq!(ui["generation"], disabled_generation);
+}
+
+async fn plugin_ui_generation(app: &axum::Router, token: &str, store: uuid::Uuid) -> u64 {
+    let (_, _, body) = call_etag(app.clone(), "/api/v1/admin/plugin_ui", token, store).await;
+    body["generation"].as_u64().unwrap_or(0)
+}
+
+#[tokio::test]
 async fn plugin_ui_filters_permissions() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, db, keys) = shop().await;
     host.install_package_approved(desk_package())
         .await
         .expect("install");
     host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
         .await
         .expect("enable");
-    let (status, body) = call(app, "GET", "/api/v1/admin/plugin_ui", &token, store, None).await;
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/plugin_ui",
+        &token,
+        store,
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     assert!(body.get("generation").is_some(), "{body}");
     let plugins = body["plugins"].as_array().cloned().unwrap_or_default();
+    let desk = plugins
+        .iter()
+        .find(|plugin| plugin["plugin"] == "acme.desk")
+        .cloned()
+        .expect("desk");
     assert!(
-        plugins.iter().any(|plugin| plugin["plugin"] == "acme.desk"),
+        desk["contributions"]["panels"]
+            .as_array()
+            .is_some_and(|panels| panels.iter().any(|panel| panel["id"] == "desk.panel")),
+        "{body}"
+    );
+    assert!(
+        desk["screens"]
+            .as_array()
+            .is_some_and(|screens| screens.iter().any(|screen| screen["id"] == "desk")),
+        "{body}"
+    );
+    let limited = plugins_reader(&db, &keys, store).await;
+    let (status, body) = call(app, "GET", "/api/v1/admin/plugin_ui", &limited, store, None).await;
+    assert_eq!(status, 200, "{body}");
+    let plugins = body["plugins"].as_array().cloned().unwrap_or_default();
+    let desk = plugins
+        .iter()
+        .find(|plugin| plugin["plugin"] == "acme.desk");
+    let panels = desk
+        .and_then(|plugin| plugin["contributions"]["panels"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let screens = desk
+        .and_then(|plugin| plugin["screens"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !panels.iter().any(|panel| panel["id"] == "desk.panel"),
+        "{body}"
+    );
+    assert!(
+        !screens.iter().any(|screen| screen["id"] == "desk"),
         "{body}"
     );
 }
 
 #[tokio::test]
 async fn plugin_ui_includes_routes_locale_and_etag() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     host.install_package_approved(desk_package())
         .await
         .expect("install");
@@ -266,22 +480,32 @@ async fn plugin_ui_includes_routes_locale_and_etag() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert!(etag.as_deref().is_some_and(|value| value.len() > 2), "{etag:?}");
+    assert!(
+        etag.as_deref().is_some_and(|value| value.len() > 2),
+        "{etag:?}"
+    );
     let plugin = body["plugins"]
         .as_array()
-        .and_then(|plugins| plugins.iter().find(|plugin| plugin["plugin"] == "acme.desk"))
+        .and_then(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin["plugin"] == "acme.desk")
+        })
         .cloned()
         .expect("plugin");
     assert_eq!(plugin["routes"]["ping"]["path"], "/ping", "{plugin}");
     assert_eq!(plugin["strings"]["desk.panel"], "Schreibtisch", "{plugin}");
-    assert_eq!(plugin["contributions"]["panels"][0]["label"], "Schreibtisch", "{plugin}");
+    assert_eq!(
+        plugin["contributions"]["panels"][0]["label"], "Schreibtisch",
+        "{plugin}"
+    );
     let (_, other, _) = call_etag(app, "/api/v1/admin/plugin_ui?locale=en", &token, store).await;
     assert_ne!(etag, other);
 }
 
 #[tokio::test]
 async fn plugin_ui_data_requires_grant() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     host.install_package_approved(desk_package())
         .await
         .expect("install");
@@ -299,14 +523,16 @@ async fn plugin_ui_data_requires_grant() {
     .await;
     assert_eq!(status, 403, "{body}");
 
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     let mut granted = desk_package();
     granted.manifest_toml = granted.manifest_toml.replace(
         "[capabilities]\nstorage = true",
         "[capabilities]\ndata = [\"read:products\"]\nstorage = true",
     );
     granted.manifest = parse_manifest(&granted.manifest_toml).expect("grant");
-    host.install_package_approved(granted).await.expect("install");
+    host.install_package_approved(granted)
+        .await
+        .expect("install");
     host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
         .await
         .expect("enable");
@@ -337,14 +563,16 @@ async fn plugin_ui_data_requires_grant() {
 
 #[tokio::test]
 async fn plugin_ui_data_runs_granted_write_and_category() {
-    let (_db, app, token, store, host) = shop().await;
+    let (_db, app, token, store, host, _, _) = shop().await;
     let mut granted = desk_package();
     granted.manifest_toml = granted.manifest_toml.replace(
         "[capabilities]\nstorage = true",
         "[capabilities]\ndata = [\"write:products\", \"read:categories\"]\nstorage = true",
     );
     granted.manifest = parse_manifest(&granted.manifest_toml).expect("grant");
-    host.install_package_approved(granted).await.expect("install");
+    host.install_package_approved(granted)
+        .await
+        .expect("install");
     host.enable_for_store(&TenantContext::new(store, "test"), "acme.desk")
         .await
         .expect("enable");
