@@ -82,6 +82,7 @@ pub fn plugin_build(dir: &Path, key: Option<&Path>) -> Result<PathBuf, HostError
     );
     collect_tree(dir, "migrations", &mut files)?;
     collect_tree(dir, "ui", &mut files)?;
+    collect_tree(dir, "locales", &mut files)?;
     let publisher = manifest
         .id
         .split('.')

@@ -169,9 +169,24 @@ async fn signed_fixture_installs_panel_and_screen() {
     ecom_app::plugin_install_with(package.to_str().unwrap(), true)
         .await
         .expect("signed fixture install");
+    let archive = std::fs::read(&package).unwrap();
+    let contributions = ecom_plugin_host::archive_file(&archive, "ui/contributions.json")
+        .unwrap()
+        .expect("archive contributions");
+    let contributions = String::from_utf8(contributions).unwrap();
+    assert!(contributions.contains("@desk.panel"), "{contributions}");
+    assert!(
+        ecom_plugin_host::archive_file(&archive, "locales/en.json")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ecom_plugin_host::archive_file(&archive, "locales/de.json")
+            .unwrap()
+            .is_some()
+    );
     let manifest = std::fs::read_to_string(desk_dir().join("plugin.toml")).unwrap();
     assert!(manifest.contains("ui/screen.html"));
-    let contributions = std::fs::read_to_string(desk_dir().join("ui/contributions.json")).unwrap();
     assert!(contributions.contains("desk.panel"));
     let parsed = parse_manifest(&manifest).unwrap();
     assert!(parsed.ui.unwrap().screens.iter().any(|screen| screen.id == "desk"));
