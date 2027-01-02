@@ -10,7 +10,10 @@ fn tenant(req: &axum::extract::Request) -> Result<ecom_kernel::TenantContext, Ap
     super::admin_tenant(req)
 }
 
-fn store_json(store: ecom_stores::AdminStoreSettings, surcharge: Option<ecom_pricing::OrderSurcharge>) -> serde_json::Value {
+fn store_json(
+    store: ecom_stores::AdminStoreSettings,
+    surcharge: Option<ecom_pricing::OrderSurcharge>,
+) -> serde_json::Value {
     serde_json::json!({
         "name": store.name,
         "timezone": store.timezone,
@@ -23,6 +26,17 @@ fn store_json(store: ecom_stores::AdminStoreSettings, surcharge: Option<ecom_pri
         "tax_inclusive": store.tax_inclusive,
         "return_window_days": store.return_window_days,
         "order_surcharge": surcharge,
+        "marketplace": {
+            "auto_approve_sellers": store.marketplace.auto_approve_sellers,
+            "auto_approve_seller_products": store.marketplace.auto_approve_seller_products,
+            "default_commission_tax_rate": store.marketplace.default_commission_tax_rate,
+            "default_payouts_schedule_interval": store.marketplace.default_payouts_schedule_interval,
+            "default_minimum_payout_amount": store.marketplace.default_minimum_payout_amount,
+            "seller_digital_assets_enabled": store.marketplace.seller_digital_assets_enabled,
+            "seller_digital_asset_content_types": store.marketplace.seller_digital_asset_content_types,
+            "review_seller_digital_asset_changes": store.marketplace.review_seller_digital_asset_changes,
+            "seller_option_additions": store.marketplace.seller_option_additions,
+        },
     })
 }
 
@@ -52,7 +66,9 @@ pub async fn store_show(
     let store = load_admin_store(&tx)
         .await
         .map_err(ApiError::from_workflow)?;
-    let surcharge = ecom_pricing::order_surcharge(&tx).await.map_err(ApiError::from_workflow)?;
+    let surcharge = ecom_pricing::order_surcharge(&tx)
+        .await
+        .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(Json(store_json(store, surcharge)))
 }
@@ -70,9 +86,26 @@ struct StorePatchBody {
     lock_version: Option<i32>,
     #[serde(default, deserialize_with = "nullable")]
     order_surcharge: Option<Option<ecom_pricing::OrderSurchargeInput>>,
+    auto_approve_sellers: Option<bool>,
+    auto_approve_seller_products: Option<bool>,
+    default_commission_tax_rate: Option<String>,
+    default_payouts_schedule_interval: Option<String>,
+    default_minimum_payout_amount: Option<String>,
+    seller_digital_assets_enabled: Option<bool>,
+    seller_digital_asset_content_types: Option<Vec<String>>,
+    review_seller_digital_asset_changes: Option<bool>,
+    seller_option_additions: Option<String>,
 }
 
-fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+fn marketplace_keys_present(value: &serde_json::Value) -> bool {
+    ecom_stores::MARKETPLACE_SETTING_KEYS
+        .iter()
+        .any(|key| value.get(*key).is_some())
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(d).map(Some)
 }
 
@@ -89,7 +122,26 @@ pub async fn store_update(
         serde_json::from_slice(&bytes).map_err(|_| ApiError::validation())?;
     let body: StorePatchBody =
         serde_json::from_value(value.clone()).map_err(|_| ApiError::validation())?;
+    if marketplace_keys_present(&value) && !state.settings.marketplace {
+        return Err(ApiError::from_workflow(
+            ecom_kernel::ports::dto::WorkflowError::new(
+                "feature_disabled",
+                "marketplace is not enabled",
+            ),
+        ));
+    }
     let lock_version = body.lock_version.ok_or_else(ApiError::validation)?;
+    let marketplace = marketplace_keys_present(&value).then(|| ecom_stores::MarketplacePatch {
+        auto_approve_sellers: body.auto_approve_sellers,
+        auto_approve_seller_products: body.auto_approve_seller_products,
+        default_commission_tax_rate: body.default_commission_tax_rate.clone(),
+        default_payouts_schedule_interval: body.default_payouts_schedule_interval.clone(),
+        default_minimum_payout_amount: body.default_minimum_payout_amount.clone(),
+        seller_digital_assets_enabled: body.seller_digital_assets_enabled,
+        seller_digital_asset_content_types: body.seller_digital_asset_content_types.clone(),
+        review_seller_digital_asset_changes: body.review_seller_digital_asset_changes,
+        seller_option_additions: body.seller_option_additions.clone(),
+    });
     let mut tx = state
         .db
         .begin(&ctx)
@@ -110,6 +162,7 @@ pub async fn store_update(
             } else {
                 None
             },
+            marketplace,
             lock_version,
         },
     )

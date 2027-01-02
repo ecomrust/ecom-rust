@@ -51,6 +51,14 @@ impl ApiError {
         )
     }
 
+    pub fn seller_required() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "seller_required",
+            "X-Ecom-Seller-Id is required",
+        )
+    }
+
     pub fn authentication_required() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
@@ -569,6 +577,11 @@ impl ApiError {
             "invalid_timezone" => Self::validation().with_field("timezone", err.message),
             "invalid_sender_email" => Self::validation().with_field("sender_email", err.message),
             "invalid_support_email" => Self::validation().with_field("support_email", err.message),
+            "feature_disabled" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "feature_disabled",
+                "Marketplace is not enabled",
+            ),
             _ => Self::internal(),
         }
     }
@@ -601,6 +614,22 @@ impl ApiError {
                 StatusCode::CONFLICT,
                 "refresh_in_progress",
                 "Refresh is already in progress",
+            ),
+            "not_found" => Self::new(StatusCode::NOT_FOUND, "record_not_found", "Record was not found"),
+            "invitation_invalid" => Self::new(
+                StatusCode::CONFLICT,
+                "invitation_invalid",
+                "Invitation is invalid",
+            ),
+            "already_member" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "already_member",
+                "Already a member",
+            ),
+            "invalid_role" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_role",
+                "Role is invalid",
             ),
             _ => Self::internal(),
         }

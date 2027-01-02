@@ -332,6 +332,115 @@ pub struct AdminStoreSettings {
     pub lock_version: i32,
     pub tax_inclusive: bool,
     pub return_window_days: Option<i32>,
+    pub marketplace: MarketplaceSettings,
+}
+
+#[derive(Clone, Debug)]
+pub struct MarketplaceSettings {
+    pub auto_approve_sellers: bool,
+    pub auto_approve_seller_products: bool,
+    pub default_commission_tax_rate: String,
+    pub default_payouts_schedule_interval: String,
+    pub default_minimum_payout_amount: String,
+    pub seller_digital_assets_enabled: bool,
+    pub seller_digital_asset_content_types: Vec<String>,
+    pub review_seller_digital_asset_changes: bool,
+    pub seller_option_additions: String,
+}
+
+impl Default for MarketplaceSettings {
+    fn default() -> Self {
+        Self {
+            auto_approve_sellers: false,
+            auto_approve_seller_products: false,
+            default_commission_tax_rate: "0".into(),
+            default_payouts_schedule_interval: "monthly".into(),
+            default_minimum_payout_amount: "0".into(),
+            seller_digital_assets_enabled: false,
+            seller_digital_asset_content_types: default_seller_digital_types(),
+            review_seller_digital_asset_changes: true,
+            seller_option_additions: "none".into(),
+        }
+    }
+}
+
+pub const MARKETPLACE_SETTING_KEYS: &[&str] = &[
+    "auto_approve_sellers",
+    "auto_approve_seller_products",
+    "default_commission_tax_rate",
+    "default_payouts_schedule_interval",
+    "default_minimum_payout_amount",
+    "seller_digital_assets_enabled",
+    "seller_digital_asset_content_types",
+    "review_seller_digital_asset_changes",
+    "seller_option_additions",
+];
+
+fn default_seller_digital_types() -> Vec<String> {
+    [
+        "application/pdf",
+        "application/zip",
+        "audio/*",
+        "video/*",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn marketplace_from(settings: &serde_json::Value) -> MarketplaceSettings {
+    let defaults = MarketplaceSettings::default();
+    MarketplaceSettings {
+        auto_approve_sellers: settings
+            .get("auto_approve_sellers")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.auto_approve_sellers),
+        auto_approve_seller_products: settings
+            .get("auto_approve_seller_products")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.auto_approve_seller_products),
+        default_commission_tax_rate: settings
+            .get("default_commission_tax_rate")
+            .map(json_decimal)
+            .unwrap_or(defaults.default_commission_tax_rate),
+        default_payouts_schedule_interval: json_str(settings, "default_payouts_schedule_interval")
+            .unwrap_or(defaults.default_payouts_schedule_interval),
+        default_minimum_payout_amount: settings
+            .get("default_minimum_payout_amount")
+            .map(json_decimal)
+            .unwrap_or(defaults.default_minimum_payout_amount),
+        seller_digital_assets_enabled: settings
+            .get("seller_digital_assets_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.seller_digital_assets_enabled),
+        seller_digital_asset_content_types: settings
+            .get("seller_digital_asset_content_types")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or(defaults.seller_digital_asset_content_types),
+        review_seller_digital_asset_changes: settings
+            .get("review_seller_digital_asset_changes")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.review_seller_digital_asset_changes),
+        seller_option_additions: json_str(settings, "seller_option_additions")
+            .unwrap_or(defaults.seller_option_additions),
+    }
+}
+
+fn json_decimal(value: &serde_json::Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    value.to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -344,7 +453,21 @@ pub struct AdminStorePatch {
     pub send_customer_emails: Option<bool>,
     pub reservation_hold_minutes: Option<i32>,
     pub return_window_days: Option<Option<i32>>,
+    pub marketplace: Option<MarketplacePatch>,
     pub lock_version: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MarketplacePatch {
+    pub auto_approve_sellers: Option<bool>,
+    pub auto_approve_seller_products: Option<bool>,
+    pub default_commission_tax_rate: Option<String>,
+    pub default_payouts_schedule_interval: Option<String>,
+    pub default_minimum_payout_amount: Option<String>,
+    pub seller_digital_assets_enabled: Option<bool>,
+    pub seller_digital_asset_content_types: Option<Vec<String>>,
+    pub review_seller_digital_asset_changes: Option<bool>,
+    pub seller_option_additions: Option<String>,
 }
 
 fn workflow(
@@ -441,16 +564,26 @@ pub async fn load_admin_store(
             .map_err(|e| workflow("internal_error", e.to_string()))?,
         tax_inclusive,
         return_window_days: row.try_get("", "return_window_days").ok().flatten(),
+        marketplace: marketplace_from(&settings),
     })
 }
 
 /// A normalized absolute http(s) address without credentials.
 fn storefront_address(raw: &str) -> Option<String> {
-    if raw.len() > 2048 || !raw.contains("://") || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+    if raw.len() > 2048
+        || !raw.contains("://")
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
         return None;
     }
     let parsed = url::Url::parse(raw).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
@@ -529,7 +662,10 @@ pub async fn save_admin_store(
         // A value stored before validation stays until it is changed.
         Some(Some(raw)) if Some(&raw) != current.storefront_url.as_ref() && !raw.is_empty() => {
             Some(storefront_address(&raw).ok_or_else(|| {
-                ecom_kernel::ports::dto::WorkflowError::invalid("storefront_url", "storefront_url must be an absolute http or https URL")
+                ecom_kernel::ports::dto::WorkflowError::invalid(
+                    "storefront_url",
+                    "storefront_url must be an absolute http or https URL",
+                )
             })?)
         }
         Some(value) => value,
@@ -543,6 +679,9 @@ pub async fn save_admin_store(
         "send_customer_emails": patch.send_customer_emails.unwrap_or(current.send_customer_emails),
         "reservation_hold_minutes": hold,
     });
+    if let Some(market) = patch.marketplace.as_ref() {
+        apply_marketplace_patch(&mut settings, &current.marketplace, market)?;
+    }
     // Keep unknown keys already stored on the row.
     let existing_sql = match tx.dialect() {
         Dialect::Postgres => {
@@ -611,6 +750,122 @@ pub async fn save_admin_store(
         patch_default_market_window(tx, days).await?;
     }
     load_admin_store(tx).await
+}
+
+fn apply_marketplace_patch(
+    settings: &mut serde_json::Value,
+    current: &MarketplaceSettings,
+    patch: &MarketplacePatch,
+) -> Result<(), ecom_kernel::ports::dto::WorkflowError> {
+    let mut next = current.clone();
+    if let Some(value) = patch.auto_approve_sellers {
+        next.auto_approve_sellers = value;
+    }
+    if let Some(value) = patch.auto_approve_seller_products {
+        next.auto_approve_seller_products = value;
+    }
+    if let Some(value) = patch.default_commission_tax_rate.as_deref() {
+        let rate: rust_decimal::Decimal = value
+            .parse()
+            .map_err(|_| workflow("validation_error", "default_commission_tax_rate is invalid"))?;
+        if rate < rust_decimal::Decimal::ZERO || rate > rust_decimal::Decimal::ONE {
+            return Err(workflow(
+                "validation_error",
+                "default_commission_tax_rate must be 0 to 1",
+            ));
+        }
+        next.default_commission_tax_rate = rate.normalize().to_string();
+    }
+    if let Some(value) = patch.default_payouts_schedule_interval.as_deref() {
+        if !matches!(
+            value,
+            "daily" | "weekly" | "biweekly" | "monthly" | "manual"
+        ) {
+            return Err(workflow(
+                "validation_error",
+                "default_payouts_schedule_interval is invalid",
+            ));
+        }
+        next.default_payouts_schedule_interval = value.to_string();
+    }
+    if let Some(value) = patch.default_minimum_payout_amount.as_deref() {
+        let amount: rust_decimal::Decimal = value.parse().map_err(|_| {
+            workflow(
+                "validation_error",
+                "default_minimum_payout_amount is invalid",
+            )
+        })?;
+        if amount < rust_decimal::Decimal::ZERO {
+            return Err(workflow(
+                "validation_error",
+                "default_minimum_payout_amount must be at least 0",
+            ));
+        }
+        next.default_minimum_payout_amount = amount.normalize().to_string();
+    }
+    if let Some(value) = patch.seller_digital_assets_enabled {
+        next.seller_digital_assets_enabled = value;
+    }
+    if let Some(value) = patch.seller_digital_asset_content_types.clone() {
+        if value.iter().any(|item| item.trim().is_empty()) {
+            return Err(workflow(
+                "validation_error",
+                "seller_digital_asset_content_types is invalid",
+            ));
+        }
+        next.seller_digital_asset_content_types = value;
+    }
+    if let Some(value) = patch.review_seller_digital_asset_changes {
+        next.review_seller_digital_asset_changes = value;
+    }
+    if let Some(value) = patch.seller_option_additions.as_deref() {
+        if !matches!(value, "none" | "product" | "variant") {
+            return Err(workflow(
+                "validation_error",
+                "seller_option_additions is invalid",
+            ));
+        }
+        next.seller_option_additions = value.to_string();
+    }
+    if let serde_json::Value::Object(map) = settings {
+        map.insert(
+            "auto_approve_sellers".into(),
+            next.auto_approve_sellers.into(),
+        );
+        map.insert(
+            "auto_approve_seller_products".into(),
+            next.auto_approve_seller_products.into(),
+        );
+        map.insert(
+            "default_commission_tax_rate".into(),
+            next.default_commission_tax_rate.into(),
+        );
+        map.insert(
+            "default_payouts_schedule_interval".into(),
+            next.default_payouts_schedule_interval.into(),
+        );
+        map.insert(
+            "default_minimum_payout_amount".into(),
+            next.default_minimum_payout_amount.into(),
+        );
+        map.insert(
+            "seller_digital_assets_enabled".into(),
+            next.seller_digital_assets_enabled.into(),
+        );
+        map.insert(
+            "seller_digital_asset_content_types".into(),
+            next.seller_digital_asset_content_types.into(),
+        );
+        map.insert(
+            "review_seller_digital_asset_changes".into(),
+            next.review_seller_digital_asset_changes.into(),
+        );
+        map.insert(
+            "seller_option_additions".into(),
+            next.seller_option_additions.into(),
+        );
+    }
+    Ok(())
 }
 
 async fn patch_default_market_window(

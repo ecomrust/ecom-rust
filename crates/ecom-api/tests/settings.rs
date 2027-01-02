@@ -544,3 +544,22 @@ async fn settings_require_store_and_permission() {
     .await;
     assert_eq!(status, 403, "{denied}");
 }
+
+#[tokio::test]
+async fn marketplace_settings_are_rejected_when_the_feature_is_off() {
+    let shop = shop("market-off@example.com", "Market Off").await;
+    let headers = admin(&shop);
+    let (status, body) = call(
+        shop.app.clone(),
+        "PATCH",
+        "/api/v1/admin/store",
+        &headers,
+        Some(serde_json::json!({
+            "lock_version": 0,
+            "auto_approve_sellers": true
+        })),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"]["code"], "feature_disabled");
+}
