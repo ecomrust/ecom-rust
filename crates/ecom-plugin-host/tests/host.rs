@@ -299,15 +299,15 @@ impl CoreServices for Services {
     async fn resolve_prices(
         &self,
         _tenant: &TenantContext,
-        currency: &str,
-        items: &[(Uuid, u32)],
+        req: &ecom_kernel::ports::dto::PriceRequest,
     ) -> Result<Vec<ecom_kernel::ports::dto::PriceQuote>, WorkflowError> {
-        Ok(items
+        Ok(req
+            .variant_ids
             .iter()
-            .map(|(variant_id, _)| ecom_kernel::ports::dto::PriceQuote {
+            .map(|variant_id| ecom_kernel::ports::dto::PriceQuote {
                 variant_id: *variant_id,
                 amount: "12.50".into(),
-                currency: currency.to_string(),
+                currency: req.currency.clone(),
             })
             .collect())
     }

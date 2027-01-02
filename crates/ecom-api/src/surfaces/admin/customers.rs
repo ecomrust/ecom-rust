@@ -50,7 +50,8 @@ pub async fn customers_index(State(state): State<AppState>, req: Request) -> Rep
     let params = Params::of(&req);
     let paging = params.paging()?;
     let tx = read(&state, req).await?;
-    let (data, next) = ecom_customers::list(&tx, params.search(), paging.cursor, paging.limit)
+    let group = params.id("filter[customer_group_id][eq]")?;
+    let (data, next) = ecom_customers::list(&tx, params.search(), paging.cursor, paging.limit, group)
         .await
         .map_err(ApiError::from_workflow)?;
     let ids: Vec<Uuid> = data.iter().map(|c| c.id).collect();

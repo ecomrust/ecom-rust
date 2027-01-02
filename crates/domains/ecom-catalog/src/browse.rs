@@ -17,6 +17,9 @@ pub struct StoreListQuery {
     pub cursor: Option<Uuid>,
     pub category_id: Option<Uuid>,
     pub product_ids: Option<Vec<Uuid>>,
+    pub price_gte: Option<String>,
+    pub price_lte: Option<String>,
+    pub prices_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +36,16 @@ pub async fn store_products(
     channel: Uuid,
     query: StoreListQuery,
 ) -> Result<StoreProductPage, WorkflowError> {
+    store_products_for(tx, ports, channel, query, crate::PriceBuyer::default()).await
+}
+
+pub async fn store_products_for(
+    tx: &Tx,
+    ports: &Ports,
+    channel: Uuid,
+    query: StoreListQuery,
+    buyer: crate::PriceBuyer,
+) -> Result<StoreProductPage, WorkflowError> {
     let mut ids = candidate_ids(tx, query.category_id, query.product_ids.as_deref()).await?;
     if query.product_ids.is_some() {
         if let Some(category_id) = query.category_id {
@@ -47,25 +60,102 @@ pub async fn store_products(
         .await?;
     let mut visible = visible;
     visible.sort();
-    let total_count = visible.len();
-    if let Some(cursor) = query.cursor {
-        visible.retain(|id| *id > cursor);
+    let mut kept = Vec::new();
+    for id in visible {
+        let blocked = ports
+            .pricing
+            .catalog_blocks_product(
+                tx,
+                &ecom_kernel::ports::dto::PriceRequest {
+                    variant_ids: Vec::new(),
+                    currency: String::new(),
+                    customer_id: buyer.customer_id,
+                    company_id: buyer.company_id,
+                    quantities: Vec::new(),
+                },
+                id,
+            )
+            .await?;
+        if !blocked {
+            kept.push(id);
+        }
     }
-    let has_more = visible.len() > STORE_PAGE_SIZE;
-    visible.truncate(STORE_PAGE_SIZE);
+    let price_filter = !query.prices_hidden && (query.price_gte.is_some() || query.price_lte.is_some());
+    if price_filter {
+        let mut products = load_products(tx, ports, &kept).await?;
+        products.retain(|product| product.status == "active");
+        crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
+        products.sort_by_key(|product| product.id);
+        products.retain(|product| {
+            price_in_range(product, query.price_gte.as_deref(), query.price_lte.as_deref())
+        });
+        let total_count = products.len();
+        if let Some(cursor) = query.cursor {
+            products.retain(|product| product.id > cursor);
+        }
+        let has_more = products.len() > STORE_PAGE_SIZE;
+        products.truncate(STORE_PAGE_SIZE);
+        let next_cursor = if has_more {
+            products.last().map(|product| product.id)
+        } else {
+            None
+        };
+        return Ok(StoreProductPage {
+            products,
+            next_cursor,
+            has_more,
+            total_count,
+        });
+    }
+    let total_count = kept.len();
+    if let Some(cursor) = query.cursor {
+        kept.retain(|id| *id > cursor);
+    }
+    let has_more = kept.len() > STORE_PAGE_SIZE;
+    kept.truncate(STORE_PAGE_SIZE);
     let next_cursor = if has_more {
-        visible.last().copied()
+        kept.last().copied()
     } else {
         None
     };
-    let mut products = load_products(tx, ports, &visible).await?;
+    let mut products = load_products(tx, ports, &kept).await?;
     products.retain(|product| product.status == "active");
+    crate::apply_buyer_prices(tx, ports, &mut products, buyer).await?;
     Ok(StoreProductPage {
         products,
         next_cursor,
         has_more,
         total_count,
     })
+}
+
+fn price_in_range(product: &ProductView, gte: Option<&str>, lte: Option<&str>) -> bool {
+    if gte.is_none() && lte.is_none() {
+        return true;
+    }
+    let Some(price) = product.price.as_ref() else {
+        return false;
+    };
+    let Ok(amount) = ecom_types::parse_canonical_amount(&price.amount) else {
+        return false;
+    };
+    if let Some(raw) = gte {
+        let Ok(min) = ecom_types::parse_canonical_amount(raw) else {
+            return false;
+        };
+        if amount < min {
+            return false;
+        }
+    }
+    if let Some(raw) = lte {
+        let Ok(max) = ecom_types::parse_canonical_amount(raw) else {
+            return false;
+        };
+        if amount > max {
+            return false;
+        }
+    }
+    true
 }
 
 pub async fn store_categories(

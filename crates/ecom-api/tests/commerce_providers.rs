@@ -127,10 +127,7 @@ async fn checkout_prices_through_host() {
         .pricing
         .prices(
             &tenant,
-            &PriceRequest {
-                variant_ids: vec![first, second],
-                currency: "USD".into(),
-            },
+            &PriceRequest::of(vec![first, second], "USD"),
         )
         .await
         .expect("batched prices");
@@ -257,6 +254,7 @@ async fn storefront_search_through_host() {
             &tenant,
             &SearchRequest {
                 query: "hel".into(),
+                prices_hidden: false,
             },
         )
         .await
@@ -288,6 +286,7 @@ async fn newline_search_returns_the_published_product() {
     let tenant = TenantContext::new(shop.store_id, "storefront");
     let request = SearchRequest {
         query: "Hello\nLamp".into(),
+        prices_hidden: false,
     };
     let database = shop
         .ports
@@ -323,10 +322,7 @@ async fn disabled_store_pricing_does_not_return_plugin_prices() {
         .pricing
         .prices(
             &tenant,
-            &PriceRequest {
-                variant_ids: vec![variant],
-                currency: "USD".into(),
-            },
+            &PriceRequest::of(vec![variant], "USD"),
         )
         .await
         .expect("enabled prices");
@@ -341,10 +337,7 @@ async fn disabled_store_pricing_does_not_return_plugin_prices() {
         .pricing
         .prices(
             &tenant,
-            &PriceRequest {
-                variant_ids: vec![variant],
-                currency: "USD".into(),
-            },
+            &PriceRequest::of(vec![variant], "USD"),
         )
         .await;
     assert!(

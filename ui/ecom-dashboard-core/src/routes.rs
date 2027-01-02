@@ -10,6 +10,10 @@ pub enum Route {
     Products,
     NewProduct,
     Product,
+    Catalogs,
+    Catalog,
+    PriceLists,
+    PriceList,
     Categories,
     Options,
     Orders,
@@ -19,6 +23,10 @@ pub enum Route {
     Transfer,
     Customers,
     Customer,
+    CustomerGroups,
+    CustomerGroup,
+    Companies,
+    Company,
     GiftCards,
     StoreCredits,
     Promotions,
@@ -81,14 +89,25 @@ impl Route {
     fn keys(self) -> &'static [&'static str] {
         match self {
             Self::Setup | Self::Login | Self::StorePicker => &[],
-            Self::Products | Self::Product | Self::Options => &["read_products"],
+            Self::Products
+            | Self::Product
+            | Self::Options
+            | Self::Catalogs
+            | Self::Catalog
+            | Self::PriceLists
+            | Self::PriceList => &["read_products"],
             Self::NewProduct => &["write_products"],
             Self::Categories => &["read_categories"],
             Self::Orders | Self::Order => &["read_orders"],
             Self::Inventory | Self::Transfers | Self::Transfer | Self::StockLocations => {
                 &["read_stock"]
             }
-            Self::Customers | Self::Customer => &["read_customers"],
+            Self::Customers
+            | Self::Customer
+            | Self::CustomerGroups
+            | Self::CustomerGroup
+            | Self::Companies
+            | Self::Company => &["read_customers"],
             Self::GiftCards => &["read_gift_cards"],
             Self::StoreCredits => &["read_store_credits"],
             Self::Promotions | Self::Promotion => &["read_promotions"],
@@ -153,6 +172,12 @@ pub fn match_path(path: &str) -> Matched {
         ["products", "new"] => (Route::NewProduct, None),
         ["products", "categories"] => (Route::Categories, None),
         ["products", "options"] => (Route::Options, None),
+        ["products", "catalogs"] => (Route::Catalogs, None),
+        ["products", "catalogs", id] => (Route::Catalog, Some(*id)),
+        ["products", "price-lists"] | ["products", "price_lists"] => (Route::PriceLists, None),
+        ["products", "price-lists", id] | ["products", "price_lists", id] => {
+            (Route::PriceList, Some(*id))
+        }
         ["products", id] => (Route::Product, Some(*id)),
         ["orders"] => (Route::Orders, None),
         ["orders", id] => (Route::Order, Some(*id)),
@@ -160,7 +185,11 @@ pub fn match_path(path: &str) -> Matched {
         ["transfers"] => (Route::Transfers, None),
         ["transfers", id] => (Route::Transfer, Some(*id)),
         ["customers"] => (Route::Customers, None),
+        ["customers", "groups"] | ["customer_groups"] => (Route::CustomerGroups, None),
+        ["customers", "groups", id] | ["customer_groups", id] => (Route::CustomerGroup, Some(*id)),
         ["customers", id] => (Route::Customer, Some(*id)),
+        ["companies"] => (Route::Companies, None),
+        ["companies", id] => (Route::Company, Some(*id)),
         ["loyalty", "gift-cards"] => (Route::GiftCards, None),
         ["loyalty", "store-credits"] => (Route::StoreCredits, None),
         ["promotions"] => (Route::Promotions, None),
@@ -417,6 +446,8 @@ pub(crate) fn registered_navigation(
             "products",
             entry("products", "products", Route::Products),
             &[
+                ("catalogs", "products/catalogs", Route::Catalogs),
+                ("price_lists", "products/price-lists", Route::PriceLists),
                 ("categories", "products/categories", Route::Categories),
                 ("options", "products/options", Route::Options),
             ],
@@ -427,7 +458,12 @@ pub(crate) fn registered_navigation(
             entry("inventory", "inventory", Route::Inventory),
             &[("transfers", "transfers", Route::Transfers)],
         ),
-        entry("customers", "customers", Route::Customers),
+        group(
+            "customers",
+            entry("customers", "customers", Route::Customers),
+            &[("customer_groups", "customers/groups", Route::CustomerGroups)],
+        ),
+        entry("companies", "companies", Route::Companies),
         group(
             "loyalty",
             None,

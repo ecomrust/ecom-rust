@@ -280,6 +280,8 @@ pub async fn choose_fulfillment(
         None => None,
     };
     let patch = crate::UpdateCart {
+        company_id: None,
+        po_number: None,
         delivery_method_id: method,
         preferred_stock_location_id: Some(Some(pickup)),
         ..Default::default()

@@ -171,6 +171,30 @@ pub mod dto {
     pub struct PriceRequest {
         pub variant_ids: Vec<Uuid>,
         pub currency: String,
+        pub customer_id: Option<Uuid>,
+        pub company_id: Option<Uuid>,
+        /// Parallel to `variant_ids`. An empty list prices every item at quantity 1.
+        pub quantities: Vec<i32>,
+    }
+
+    impl PriceRequest {
+        pub fn of(variant_ids: Vec<Uuid>, currency: impl Into<String>) -> Self {
+            Self {
+                variant_ids,
+                currency: currency.into(),
+                customer_id: None,
+                company_id: None,
+                quantities: Vec::new(),
+            }
+        }
+
+        pub fn quantity_at(&self, index: usize) -> i32 {
+            self.quantities
+                .get(index)
+                .copied()
+                .unwrap_or(1)
+                .max(1)
+        }
     }
 
     /// Decimal amount as a string, matching the money wire format.
@@ -305,6 +329,7 @@ pub mod dto {
     #[derive(Clone, Debug)]
     pub struct SearchRequest {
         pub query: String,
+        pub prices_hidden: bool,
     }
 
     #[derive(Clone, Debug)]
@@ -676,14 +701,51 @@ pub mod dto {
         pub items: Vec<(String, i32)>,
     }
 
-    /// Marketplace company surface. Left unset until that phase.
-    pub trait CompanyPort: Send + Sync {}
+    #[derive(Clone, Debug)]
+    pub struct CompanyInfo {
+        pub id: Uuid,
+        pub name: String,
+        pub kind: String,
+        pub parent_id: Option<Uuid>,
+        pub root_id: Uuid,
+        pub depth: i32,
+        pub po_number_required: bool,
+        pub legal_entity_id: Uuid,
+    }
 
     /// Marketplace seller surface. Left unset until that phase.
     pub trait SellerPort: Send + Sync {}
 }
 
 use dto::*;
+
+/// Company tree, standing, and purchase checks.
+#[async_trait::async_trait]
+pub trait CompanyPort: Send + Sync {
+    async fn company(&self, tx: &Tx, id: Uuid) -> Result<CompanyInfo, WorkflowError>;
+    async fn ancestors(&self, tx: &Tx, id: Uuid) -> Result<Vec<Uuid>, WorkflowError>;
+    async fn legal_entity(&self, tx: &Tx, id: Uuid) -> Result<Uuid, WorkflowError>;
+    async fn lock_tree(&self, tx: &mut Tx, id: Uuid) -> Result<Uuid, WorkflowError>;
+    async fn sole_standing(
+        &self,
+        tx: &mut Tx,
+        customer: Uuid,
+    ) -> Result<Option<Uuid>, WorkflowError>;
+    async fn purchasable_by(
+        &self,
+        tx: &mut Tx,
+        id: Uuid,
+        customer: Uuid,
+    ) -> Result<bool, WorkflowError>;
+    async fn purchasable_by_read(
+        &self,
+        tx: &Tx,
+        id: Uuid,
+        customer: Uuid,
+    ) -> Result<bool, WorkflowError>;
+    async fn is_member(&self, tx: &Tx, customer: Uuid) -> Result<bool, WorkflowError>;
+    async fn po_number_required(&self, tx: &Tx, id: Uuid) -> Result<bool, WorkflowError>;
+}
 
 #[async_trait::async_trait]
 pub trait StorePort: Send + Sync {
@@ -890,6 +952,36 @@ pub trait PricingPort: Send + Sync {
         tx: &Tx,
         variants: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<BasePrice>>, WorkflowError>;
+    /// Resolve prices on the caller's transaction, including a catalog list when one applies.
+    async fn resolved_prices(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+    ) -> Result<Vec<PriceQuote>, WorkflowError> {
+        let _ = (tx, req);
+        Err(missing("PricingPort"))
+    }
+    /// Refuse a quantity the buyer's catalog does not allow. No catalog is a no-op.
+    async fn quantity_allowed(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+        variant_id: Uuid,
+        quantity: i32,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, req, variant_id, quantity);
+        Ok(())
+    }
+    /// True when a narrowing catalog assortment excludes the product.
+    async fn catalog_blocks_product(
+        &self,
+        tx: &Tx,
+        req: &PriceRequest,
+        product_id: Uuid,
+    ) -> Result<bool, WorkflowError> {
+        let _ = (tx, req, product_id);
+        Ok(false)
+    }
     async fn replace_base_prices(
         &self,
         tx: &mut Tx,

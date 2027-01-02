@@ -19,7 +19,16 @@ impl PricingProvider for Pricing {
                 quantity: item.quantity,
             })
             .collect::<Vec<_>>();
-        let context = format!("{{\"currency\":\"{}\"}}", context.currency);
+        let json_id = |id: &Option<String>| match id {
+            Some(id) => format!("\"{id}\""),
+            None => "null".into(),
+        };
+        let context = format!(
+            "{{\"currency\":\"{}\",\"customer_id\":{},\"company_id\":{}}}",
+            context.currency,
+            json_id(&context.customer_id),
+            json_id(&context.company_id)
+        );
         let rows = resolve_prices(&context, &lookups)
             .map_err(|_| PluginError::Unavailable("prices could not be read".into()))?;
         Ok(items

@@ -37,6 +37,10 @@ pub struct LocaleContext {
     pub channel_id: Uuid,
     pub channel_code: String,
     pub market_id: Uuid,
+    pub prices_hidden: bool,
+    pub trade_access: bool,
+    login_required: bool,
+    trade_channel: bool,
 }
 
 pub async fn pipeline(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -103,10 +107,11 @@ async fn dispatch(
     next: Next,
 ) -> Result<Response, ApiError> {
     load_permissions(&state, &spec, &mut auth).await?;
-    if let Some(locale) = locale_context(&state, &spec, req.headers(), &auth).await? {
+    let locale = locale_context(&state, &spec, req.headers(), &auth).await?;
+    if let Some(locale) = locale.clone() {
         req.extensions_mut().insert(locale);
     }
-    authorize(&spec, &auth)?;
+    authorize(&spec, &auth, locale.as_ref())?;
 
     let mutating = matches!(spec.method, "POST" | "PUT" | "PATCH" | "DELETE")
         && !(spec.surface == Surface::Store && spec.path.starts_with("/auth/"));
@@ -152,9 +157,10 @@ async fn dispatch(
         }
     }
 
-    req.extensions_mut().insert(auth);
+    req.extensions_mut().insert(auth.clone());
     if !mutating {
-        return Ok(next.run(req).await);
+        let response = next.run(req).await;
+        return hide_store_prices(locale.as_ref(), &auth, response).await;
     }
     // Detached so a client disconnect cannot drop a claim, a write or its stored response.
     // Task-local storage does not follow the spawn, so the request snapshot is cloned in.
@@ -169,14 +175,16 @@ async fn dispatch(
             match crate::idempotency::claim(&state, &spec, &auth, &key, &fingerprint, &identity)
                 .await?
             {
-                crate::idempotency::ClaimOutcome::Replay(response) => return Ok(response),
+                crate::idempotency::ClaimOutcome::Replay(response) => {
+                    return hide_store_prices(locale.as_ref(), &auth, response).await;
+                }
                 crate::idempotency::ClaimOutcome::Proceed(found) => {
                     req.extensions_mut().insert(found.clone());
                     claim = Some(found);
                 }
             }
         }
-        let response = next.run(req).await;
+        let response = hide_store_prices(locale.as_ref(), &auth, next.run(req).await).await?;
         let Some(claim) = claim else {
             return Ok(response);
         };
@@ -1044,7 +1052,6 @@ async fn locale_context(
     let bound = bound_channel(&tx, api_key_id).await?;
     let channels = load_channels(&tx).await?;
     let market_id = default_market(&tx).await?;
-    tx.rollback().await.map_err(|_| ApiError::internal())?;
     let header = channel_header(headers);
     let channel_id = ecom_stores::resolve_channel(&channels, bound, header.as_deref()).map_err(
         |err| match err {
@@ -1053,15 +1060,40 @@ async fn locale_context(
             ecom_stores::ChannelError::Inactive => ApiError::channel_inactive(),
         },
     )?;
+    let gate = ecom_stores::load_gate(&tx, channel_id)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let trade = match auth.customer_id {
+        Some(customer) => ecom_stores::trade_access(&tx, channel_id, customer)
+            .await
+            .map_err(|_| ApiError::internal())?,
+        None => false,
+    };
+    tx.rollback().await.map_err(|_| ApiError::internal())?;
     let channel_code = channels
         .iter()
         .find(|channel| channel.id == channel_id)
         .map(|channel| channel.code.clone())
         .unwrap_or_default();
+    let trade_channel = gate.kind == "trade";
+    let signed_in = auth.customer_id.is_some();
+    let sees_prices = match gate.access {
+        ecom_stores::StorefrontAccess::Public => true,
+        ecom_stores::StorefrontAccess::LoginRequired => {
+            signed_in && (!trade_channel || trade)
+        }
+        ecom_stores::StorefrontAccess::PricesHidden => {
+            signed_in && (!trade_channel || trade)
+        }
+    };
     Ok(Some(LocaleContext {
         channel_id,
         channel_code,
         market_id,
+        prices_hidden: !sees_prices,
+        trade_access: trade,
+        login_required: gate.access == ecom_stores::StorefrontAccess::LoginRequired,
+        trade_channel,
     }))
 }
 
@@ -1204,7 +1236,11 @@ fn flag(row: &sea_orm::QueryResult, col: &str) -> Result<bool, ApiError> {
     Err(ApiError::internal())
 }
 
-fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
+fn authorize(
+    spec: &RouteSpec,
+    auth: &RequestAuth,
+    locale: Option<&LocaleContext>,
+) -> Result<(), ApiError> {
     match &spec.access {
         Access::Public => Ok(()),
         Access::Authenticated => {
@@ -1246,7 +1282,132 @@ fn authorize(spec: &RouteSpec, auth: &RequestAuth) -> Result<(), ApiError> {
                 .any(|key| auth.permissions.contains(&ecom_kernel::permissions::PermissionKey::from_static(key)));
             if held { Ok(()) } else { Err(ApiError::access_denied()) }
         }
+    }?;
+    gate_storefront(spec, auth, locale)
+}
+
+fn gate_storefront(
+    spec: &RouteSpec,
+    auth: &RequestAuth,
+    locale: Option<&LocaleContext>,
+) -> Result<(), ApiError> {
+    if spec.surface != Surface::Store {
+        return Ok(());
     }
+    let Some(locale) = locale else {
+        return Ok(());
+    };
+    if !locale.login_required {
+        return Ok(());
+    }
+    if auth.customer_id.is_none() && !pre_login(spec.path) {
+        return Err(ApiError::authentication_required());
+    }
+    if locale.trade_channel
+        && auth.customer_id.is_some()
+        && !locale.trade_access
+        && catalog_or_purchase(spec)
+    {
+        return Err(ApiError::trade_access_required());
+    }
+    Ok(())
+}
+
+fn pre_login(path: &str) -> bool {
+    path == "/"
+        || path == "/store"
+        || path.starts_with("/auth/")
+        || path.starts_with("/digital_links/")
+}
+
+fn catalog_or_purchase(spec: &RouteSpec) -> bool {
+    matches!(spec.access, Access::Purchase)
+        || spec.path.starts_with("/products")
+        || spec.path.starts_with("/categories")
+        || spec.path.starts_with("/carts")
+        || spec.path.starts_with("/orders")
+        || spec.path.starts_with("/delivery_methods")
+}
+
+async fn hide_store_prices(
+    locale: Option<&LocaleContext>,
+    auth: &RequestAuth,
+    mut response: Response,
+) -> Result<Response, ApiError> {
+    let hide = locale.is_some_and(|locale| locale.prices_hidden);
+    let private = hide || auth.customer_id.is_some();
+    if private {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
+    }
+    if !hide {
+        return Ok(response);
+    }
+    let json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !json {
+        return Ok(response);
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(Response::from_parts(parts, axum::body::Body::from(bytes)));
+    };
+    hide_money(&mut value);
+    let hidden = serde_json::to_vec(&value).map_err(|_| ApiError::internal())?;
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Ok(Response::from_parts(parts, axum::body::Body::from(hidden)))
+}
+
+fn hide_money(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if money_key(key) {
+                    *child = serde_json::Value::Null;
+                } else {
+                    hide_money(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                hide_money(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn money_key(key: &str) -> bool {
+    matches!(
+        key,
+        "price"
+            | "amount"
+            | "cost"
+            | "total"
+            | "item_total"
+            | "delivery_total"
+            | "discount_total"
+            | "fee_total"
+            | "included_tax_total"
+            | "additional_tax_total"
+            | "gift_card_total"
+            | "store_credit_total"
+            | "amount_due"
+            | "refundable_amount"
+            | "refund_total"
+            | "refundable_total"
+            | "settlement_amount"
+            | "pre_tax_amount"
+    )
 }
 
 fn publishable_key(headers: &HeaderMap) -> Option<String> {

@@ -1,5 +1,7 @@
 pub mod auth;
+pub mod b2b;
 mod catalog;
+pub mod companies;
 pub mod customers;
 pub mod delivery;
 pub mod digital;

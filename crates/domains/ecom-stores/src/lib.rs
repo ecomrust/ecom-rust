@@ -1,8 +1,11 @@
+pub mod catalogs;
 pub mod channels;
+mod gating;
 mod ports;
 mod sql;
 
 pub use channels::{ChannelError, ChannelRef, resolve_channel};
+pub use gating::{ChannelGate, StorefrontAccess, load_gate, trade_access};
 pub use ports::Stores;
 
 use ecom_db::Dialect;

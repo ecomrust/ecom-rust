@@ -9,6 +9,8 @@ pub struct Model {
     pub id: Uuid,
     pub role_id: Uuid,
     pub user_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub company_id: Option<Uuid>,
     pub granted_by_type: String,
     pub granted_by_id: Option<Uuid>,
     pub created_at: String,

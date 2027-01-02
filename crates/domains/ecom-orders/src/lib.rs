@@ -29,6 +29,9 @@ pub struct OrderBody {
     pub payment_status: String,
     pub fulfillment_status: Option<String>,
     pub cart_id: Option<Uuid>,
+    pub channel_id: Uuid,
+    pub company_id: Option<Uuid>,
+    pub po_number: Option<String>,
     pub email: Option<String>,
     pub currency: String,
     pub total: String,
@@ -401,7 +404,7 @@ async fn select_orders(tx: &Tx, tail: &str, args: &[Uuid]) -> Result<Vec<OrderBo
     let dialect = tx.dialect();
     let stamp = |col: &str| format!("{} AS {col}", ecom_db::dialect::rfc3339_expr(dialect, col));
     let sql = format!(
-        "SELECT id, number, status, payment_status, fulfillment_status, cart_id, email, currency, total, total_quantity, \
+        "SELECT id, number, status, payment_status, fulfillment_status, cart_id, channel_id, company_id, po_number, email, currency, total, total_quantity, \
          item_total, delivery_total, discount_total, additional_tax_total, {}, {}, {} \
          FROM orders WHERE store_id = $1{tail}",
         stamp("completed_at"),
@@ -421,6 +424,9 @@ async fn select_orders(tx: &Tx, tail: &str, args: &[Uuid]) -> Result<Vec<OrderBo
                 payment_status: text("payment_status")?,
                 fulfillment_status: opt("fulfillment_status")?,
                 cart_id: opt_uuid(dialect, row, "cart_id").map_err(parse_err)?,
+                channel_id: parse_uuid(dialect, row, "channel_id").map_err(parse_err)?,
+                company_id: opt_uuid(dialect, row, "company_id").map_err(parse_err)?,
+                po_number: opt("po_number")?,
                 email: opt("email")?,
                 currency: text("currency")?,
                 total: money_text(dialect, row, "total")?,
@@ -439,7 +445,11 @@ async fn select_orders(tx: &Tx, tail: &str, args: &[Uuid]) -> Result<Vec<OrderBo
 
 fn ids_statement(dialect: Dialect, sql: &str, ids: &[Uuid]) -> Statement {
     let text = match dialect {
-        Dialect::Postgres => sql.replace("$1", "$1::uuid").replace("$2", "$2::uuid").replace("$3", "$3::uuid"),
+        Dialect::Postgres => sql
+            .replace("$1", "$1::uuid")
+            .replace("$2", "$2::uuid")
+            .replace("$3", "$3::uuid")
+            .replace("$4", "$4::uuid"),
         Dialect::Sqlite => sql.replace('$', "?"),
     };
     let values: Vec<sea_orm::Value> = ids.iter().map(|id| uuid_val(dialect, *id)).collect();
@@ -494,14 +504,15 @@ pub async fn admin_customer_orders(tx: &Tx, ports: &Ports, customer: Uuid) -> Re
 pub async fn customer_orders(
     tx: &Tx,
     customer: Uuid,
+    channel: Uuid,
     cursor: Option<Uuid>,
     limit: i32,
 ) -> Result<(Vec<OrderBody>, Option<Uuid>), WorkflowError> {
-    let mut args = vec![customer];
-    let mut tail = " AND customer_id = $2 AND status <> 'draft'".to_string();
+    let mut args = vec![customer, channel];
+    let mut tail = " AND customer_id = $2 AND channel_id = $3 AND status <> 'draft'".to_string();
     if let Some(cursor) = cursor {
         args.push(cursor);
-        tail.push_str(" AND id < $3");
+        tail.push_str(" AND id < $4");
     }
     tail.push_str(&format!(" ORDER BY id DESC LIMIT {}", limit + 1));
     let mut orders = select_orders(tx, &tail, &args).await?;

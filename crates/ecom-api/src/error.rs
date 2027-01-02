@@ -205,6 +205,76 @@ impl ApiError {
                 "not_orderable",
                 "Variant is not orderable",
             ),
+            "quantity_below_catalog_rule" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "quantity_below_catalog_rule",
+                "Quantity is below the catalog rule",
+            ),
+            "company_too_deep" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "company_too_deep",
+                "A company tree is at most 5 levels",
+            ),
+            "company_cycle" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "company_cycle",
+                "A company cannot move under its descendant",
+            ),
+            "company_not_purchasable" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "company_not_purchasable",
+                "Company is no longer purchasable",
+            ),
+            "root_must_be_company" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "root_must_be_company",
+                "A root company cannot be a division",
+            ),
+            "audience_required" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "audience_required",
+                "Activate a catalog after assigning it",
+            ),
+            "too_many_breaks" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "too_many_breaks",
+                "A price ladder holds at most 10 breaks",
+            ),
+            "rising_ladder" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "rising_ladder",
+                "A higher quantity cannot cost more",
+            ),
+            "already_member" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "already_member",
+                "Customer is already a member",
+            ),
+            "invalid_role" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_role",
+                "Role must be admin or buyer",
+            ),
+            "must_be_legal_entity" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "must_be_legal_entity",
+                "Tax records attach to a legal-entity company",
+            ),
+            "reason_not_offered" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "reason_not_offered",
+                "Exemption reason is not offered",
+            ),
+            "invitation_invalid" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invitation_invalid",
+                "Invitation is not valid",
+            ),
+            "customer_anonymized" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "customer_anonymized",
+                "Customer is anonymized",
+            ),
             "negative_stock" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "negative_stock",
@@ -589,6 +659,14 @@ impl ApiError {
             StatusCode::FORBIDDEN,
             "channel_inactive",
             "Channel is inactive",
+        )
+    }
+
+    pub fn trade_access_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "trade_access_required",
+            "Trade access is required",
         )
     }
 

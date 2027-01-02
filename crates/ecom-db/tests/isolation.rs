@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 91] = [
+const TENANT_TABLES: [&str; 105] = [
     "channels",
     "markets",
     "outbox_events",
@@ -95,6 +95,20 @@ const TENANT_TABLES: [&str; 91] = [
     "custom_field_choices",
     "custom_fields",
     "plugin_circuit_breakers",
+    "customer_groups",
+    "customer_group_members",
+    "companies",
+    "company_paths",
+    "invitations",
+    "tax_identifiers",
+    "tax_exemption_reasons",
+    "tax_exemption_certificates",
+    "catalogs",
+    "catalog_products",
+    "catalog_assignments",
+    "catalog_quantity_rules",
+    "price_lists",
+    "channel_customer_groups",
 ];
 
 fn require_postgres_isolation() {
@@ -604,6 +618,66 @@ async fn seed_commerce_rows(
             "INSERT INTO custom_fields (id, store_id, definition_id, resource_type, resource_id, value, created_at, updated_at) \
              VALUES ('{product_id}'::uuid, '{store}'::uuid, '{file_id}'::uuid, 'product', '{product_id}'::uuid, '\"soft\"'::jsonb, now(), now())"
         ),
+        format!(
+            "INSERT INTO customer_groups (id, store_id, name, created_at, updated_at) \
+             VALUES ('{customer_id}'::uuid, '{store}'::uuid, 'Wholesale {tag}', now(), now())"
+        ),
+        format!(
+            "INSERT INTO customer_group_members (id, store_id, customer_group_id, customer_id, created_at, updated_at) \
+             VALUES ('{address_id}'::uuid, '{store}'::uuid, '{customer_id}'::uuid, '{customer_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO channel_customer_groups (id, store_id, channel_id, customer_group_id, created_at, updated_at) \
+             VALUES ('{cart_id}'::uuid, '{store}'::uuid, '{channel_id}'::uuid, '{customer_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO companies (id, store_id, parent_id, root_id, depth, name, kind, po_number_required, created_at, updated_at) \
+             VALUES ('{location_id}'::uuid, '{store}'::uuid, NULL, '{location_id}'::uuid, 1, 'Acme {tag}', 'company', false, now(), now())"
+        ),
+        format!(
+            "INSERT INTO company_paths (id, store_id, ancestor_id, descendant_id, distance, created_at, updated_at) \
+             VALUES ('{location_id}'::uuid, '{store}'::uuid, '{location_id}'::uuid, '{location_id}'::uuid, 0, now(), now())"
+        ),
+        format!(
+            "INSERT INTO tax_exemption_reasons (id, store_id, name, code, active, metadata, created_at, updated_at) \
+             VALUES ('{file_id}'::uuid, '{store}'::uuid, 'Resale {tag}', 'RESALE{tag}', true, '{{}}'::jsonb, now(), now())"
+        ),
+        format!(
+            "INSERT INTO tax_identifiers (id, store_id, owner_type, company_id, kind, value, created_at, updated_at) \
+             VALUES ('{address_id}'::uuid, '{store}'::uuid, 'company', '{location_id}'::uuid, 'eu_vat', 'DE123', now(), now())"
+        ),
+        format!(
+            "INSERT INTO tax_exemption_certificates (id, store_id, company_id, tax_exemption_reason_id, certificate_number, status, metadata, created_at, updated_at) \
+             VALUES ('{cart_id}'::uuid, '{store}'::uuid, '{location_id}'::uuid, '{file_id}'::uuid, 'CERT-{tag}', 'pending', '{{}}'::jsonb, now(), now())"
+        ),
+        format!(
+            "INSERT INTO roles (id, store_id, audience, company_id, name, permissions, is_owner, mutable, created_at, updated_at) \
+             VALUES ('{order_id}'::uuid, '{store}'::uuid, 'company', '{location_id}'::uuid, 'buyer', '[]'::jsonb, false, false, now(), now())"
+        ),
+        format!(
+            "INSERT INTO invitations (id, store_id, audience, company_id, role_id, email, token_digest, status, expires_at, inviter_type, send_count, created_at, updated_at) \
+             VALUES ('{line_id}'::uuid, '{store}'::uuid, 'company', '{location_id}'::uuid, '{order_id}'::uuid, 'invite-{tag}@example.com', '\\x00', 'pending', now() + interval '30 days', 'system', 1, now(), now())"
+        ),
+        format!(
+            "INSERT INTO catalogs (id, store_id, name, created_at, updated_at) \
+             VALUES ('{method_id}'::uuid, '{store}'::uuid, 'Trade {tag}', now(), now())"
+        ),
+        format!(
+            "INSERT INTO catalog_products (id, store_id, catalog_id, product_id, created_at, updated_at) \
+             VALUES ('{media_id}'::uuid, '{store}'::uuid, '{method_id}'::uuid, '{product_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO catalog_assignments (id, store_id, catalog_id, audience_type, customer_group_id, company_id, created_at, updated_at) \
+             VALUES ('{level_id}'::uuid, '{store}'::uuid, '{method_id}'::uuid, 'customer_group', '{customer_id}'::uuid, NULL, now(), now())"
+        ),
+        format!(
+            "INSERT INTO catalog_quantity_rules (id, store_id, catalog_id, variant_id, minimum_order_quantity, created_at, updated_at) \
+             VALUES ('{option_value_id}'::uuid, '{store}'::uuid, '{method_id}'::uuid, '{variant_id}'::uuid, 2, now(), now())"
+        ),
+        format!(
+            "INSERT INTO price_lists (id, store_id, name, catalog_id, created_at, updated_at) \
+             VALUES ('{category_id}'::uuid, '{store}'::uuid, 'List {tag}', '{method_id}'::uuid, now(), now())"
+        ),
     ];
 
     for sql in inserts {
@@ -714,7 +788,7 @@ async fn cross_store_raw_sql_returns_zero() {
 async fn force_rls_on_products_and_payments() {
     require_postgres_isolation();
     let db = TestDb::new().await;
-    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports"] {
+    for table in ["products", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports", "customer_groups", "customer_group_members", "channel_customer_groups", "companies", "company_paths", "invitations", "tax_identifiers", "tax_exemption_reasons", "tax_exemption_certificates", "catalogs", "catalog_products", "catalog_assignments", "catalog_quantity_rules", "price_lists"] {
         let row = db
             .db()
             .conn()
@@ -797,7 +871,7 @@ async fn orders_and_payments_stay_in_store() {
     .await
     .expect("set store A");
 
-    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports"] {
+    for table in ["orders", "payments", "payment_captures", "refunds", "payment_sessions", "allowed_origins", "store_plugins", "store_plugin_secrets", "plugin_webhook_endpoints", "plugin_inbound_webhooks", "plugin_circuit_breakers", "email_deliveries", "webhook_endpoints", "webhook_deliveries", "customers", "addresses", "customer_refresh_tokens", "customer_password_reset_tokens", "gift_cards", "gift_card_holds", "store_credits", "store_credit_events", "digital_assets", "digital_links", "delivery_method_stock_locations", "return_reasons", "returns", "return_line_items", "imports", "import_rows", "exports", "customer_groups", "customer_group_members", "channel_customer_groups", "companies", "company_paths", "invitations", "tax_identifiers", "tax_exemption_reasons", "tax_exemption_certificates", "catalogs", "catalog_products", "catalog_assignments", "catalog_quantity_rules", "price_lists"] {
         let foreign = count_sql(
             &txn,
             &format!("SELECT count(*)::bigint AS n FROM {table} WHERE store_id = $1::uuid"),

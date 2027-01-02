@@ -236,8 +236,9 @@ pub async fn customer_me_orders_index(State(state): State<AppState>, req: Reques
             .ok_or_else(|| ApiError::validation().with_field("limit", "must be 1 to 100"))?,
         None => 20,
     };
+    let (_, locale, _) = cart_context(&req)?;
     let (tx, customer) = read(&state, req).await?;
-    let page = ecom_orders::customer_orders(&tx, customer, cursor, limit).await;
+    let page = ecom_orders::customer_orders(&tx, customer, locale.channel_id, cursor, limit).await;
     let (orders, next) = done(tx, page).await?;
     Ok(Json(json!({
         "data": orders.iter().map(summary).collect::<Result<Vec<_>, _>>()?,
@@ -248,9 +249,13 @@ pub async fn customer_me_orders_index(State(state): State<AppState>, req: Reques
 #[utoipa::path(get, path = "/api/v1/store/customers/me/orders/{id}", responses((status = 200, description = "The customer's order")), tag = "store")]
 pub async fn customer_me_orders_show(State(state): State<AppState>, Path(raw): Path<String>, req: Request) -> Reply {
     let order = id(&raw)?;
+    let (_, locale, _) = cart_context(&req)?;
     let (tx, customer) = read(&state, req).await?;
     ecom_orders::authorize_shopper(&tx, order, None, Some(customer)).await.map_err(ApiError::from_workflow)?;
     let found = ecom_orders::load_order(&tx, order).await.map_err(ApiError::from_workflow)?;
+    if found.channel_id != locale.channel_id {
+        return Err(ApiError::not_found());
+    }
     crate::purchase::store_order_detail(&state, tx, &found).await.map(Json)
 }
 

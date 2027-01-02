@@ -49,6 +49,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::category_show,
         )
+        .post(
+            "/company_invitations/accept",
+            Access::Customer,
+            surfaces::store::company_invitation_accept,
+        )
         .post("/auth/register", Access::Storefront, surfaces::store::auth::auth_register)
         .post("/auth/login", Access::Storefront, surfaces::store::auth::auth_login)
         .post("/auth/refresh", Access::Storefront, surfaces::store::auth::auth_refresh)
@@ -140,6 +145,7 @@ pub fn build_router(state: AppState) -> Router {
             surfaces::store::pickup_locations_index,
         )
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
+        .get("/carts", Access::Customer, surfaces::store::cart_index)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
         .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)
         .post(
@@ -546,6 +552,16 @@ pub fn build_router(state: AppState) -> Router {
             Access::Permission(PermissionKey::from_static("write_customers")),
             surfaces::admin::customers::customers_create,
         )
+        .post(
+            "/customers/bulk_add_to_groups",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::b2b::customers_bulk_add_to_groups,
+        )
+        .post(
+            "/customers/bulk_remove_from_groups",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::b2b::customers_bulk_remove_from_groups,
+        )
         .get(
             "/customers/{id}",
             Access::Permission(PermissionKey::from_static("read_customers")),
@@ -560,6 +576,246 @@ pub fn build_router(state: AppState) -> Router {
             "/customers/{id}",
             Access::Permission(PermissionKey::from_static("write_customers")),
             surfaces::admin::customers::customers_destroy,
+        )
+        .get(
+            "/companies",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::companies_index,
+        )
+        .post(
+            "/companies",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::companies_create,
+        )
+        .get(
+            "/companies/{id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::companies_show,
+        )
+        .patch(
+            "/companies/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::companies_update,
+        )
+        .delete(
+            "/companies/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::companies_destroy,
+        )
+        .get(
+            "/companies/{id}/members",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::members_index,
+        )
+        .post(
+            "/companies/{id}/members",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::members_create,
+        )
+        .patch(
+            "/companies/{id}/members/{member_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::members_update,
+        )
+        .delete(
+            "/companies/{id}/members/{member_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::members_destroy,
+        )
+        .get(
+            "/companies/{id}/invitations",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::invitations_index,
+        )
+        .post(
+            "/companies/{id}/invitations/{invitation_id}/resend",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::invitations_resend,
+        )
+        .delete(
+            "/companies/{id}/invitations/{invitation_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::invitations_destroy,
+        )
+        .get(
+            "/companies/{id}/tax_identifiers",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::tax_identifiers_index,
+        )
+        .post(
+            "/companies/{id}/tax_identifiers",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::tax_identifiers_create,
+        )
+        .delete(
+            "/companies/{id}/tax_identifiers/{identifier_id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::tax_identifiers_destroy,
+        )
+        .get(
+            "/tax_exemption_reasons",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::reasons_index,
+        )
+        .post(
+            "/tax_exemption_reasons",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::reasons_create,
+        )
+        .get(
+            "/companies/{id}/tax_exemption_certificates",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::companies::certificates_index,
+        )
+        .post(
+            "/companies/{id}/tax_exemption_certificates",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::companies::certificates_create,
+        )
+        .get(
+            "/customer_groups",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::b2b::customer_groups_index,
+        )
+        .post(
+            "/customer_groups",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::b2b::customer_groups_create,
+        )
+        .get(
+            "/customer_groups/{id}",
+            Access::Permission(PermissionKey::from_static("read_customers")),
+            surfaces::admin::b2b::customer_groups_show,
+        )
+        .patch(
+            "/customer_groups/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::b2b::customer_groups_update,
+        )
+        .delete(
+            "/customer_groups/{id}",
+            Access::Permission(PermissionKey::from_static("write_customers")),
+            surfaces::admin::b2b::customer_groups_destroy,
+        )
+        .get(
+            "/catalogs",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::catalogs_index,
+        )
+        .post(
+            "/catalogs",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalogs_create,
+        )
+        .get(
+            "/catalogs/{id}",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::catalogs_show,
+        )
+        .patch(
+            "/catalogs/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalogs_update,
+        )
+        .delete(
+            "/catalogs/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalogs_destroy,
+        )
+        .post(
+            "/catalogs/{id}/activate",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalogs_activate,
+        )
+        .post(
+            "/catalogs/{id}/deactivate",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalogs_deactivate,
+        )
+        .post(
+            "/catalogs/{id}/assign",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalogs_assign,
+        )
+        .delete(
+            "/catalog_assignments/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalog_assignments_destroy,
+        )
+        .get(
+            "/catalogs/{id}/products",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::catalog_products_index,
+        )
+        .post(
+            "/catalogs/{id}/products",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalog_products_create,
+        )
+        .delete(
+            "/catalogs/{id}/products",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalog_products_destroy,
+        )
+        .get(
+            "/catalogs/{id}/quantity_rules",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::catalog_quantity_rules_index,
+        )
+        .put(
+            "/catalogs/{id}/quantity_rules",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::catalog_quantity_rules_put,
+        )
+        .get(
+            "/price_lists",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::price_lists_index,
+        )
+        .post(
+            "/price_lists",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_lists_create,
+        )
+        .get(
+            "/price_lists/{id}",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::price_lists_show,
+        )
+        .patch(
+            "/price_lists/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_lists_update,
+        )
+        .delete(
+            "/price_lists/{id}",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_lists_destroy,
+        )
+        .post(
+            "/price_lists/{id}/activate",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_lists_activate,
+        )
+        .post(
+            "/price_lists/{id}/deactivate",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_lists_deactivate,
+        )
+        .get(
+            "/price_lists/{id}/products",
+            Access::Permission(PermissionKey::from_static("read_products")),
+            surfaces::admin::b2b::price_list_products_index,
+        )
+        .post(
+            "/price_lists/{id}/add_products",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_list_products_add,
+        )
+        .post(
+            "/price_lists/{id}/remove_products",
+            Access::Permission(PermissionKey::from_static("write_products")),
+            surfaces::admin::b2b::price_list_products_remove,
         )
         .get(
             "/customers/{id}/addresses",

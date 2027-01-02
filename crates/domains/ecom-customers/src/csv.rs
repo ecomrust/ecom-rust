@@ -66,7 +66,7 @@ pub(crate) async fn import(customers: &Customers, tx: &mut Tx, row: CsvRow) -> R
 }
 
 pub(crate) async fn export(tx: &Tx, search: &str, after: Option<Uuid>) -> Res<ExportPage> {
-    let (page, next) = list(tx, search, after, 200).await?;
+    let (page, next) = list(tx, search, after, 200, None).await?;
     let ids: Vec<Uuid> = page.iter().map(|c| c.id).collect();
     let mut defaults = addresses::default_values(tx, &ids).await?;
     let mut rows = Vec::with_capacity(page.len());
