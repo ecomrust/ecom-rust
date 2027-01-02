@@ -450,13 +450,9 @@ async fn resolve_tenant(
             }
             let store_id = store_header(headers).ok_or_else(ApiError::store_required)?;
             let user_id = auth.user_id.ok_or_else(ApiError::authentication_required)?;
-            let stores = ecom_db::system::list_user_stores(
-                state.db.pool().conn(),
-                state.db.pool().dialect(),
-                user_id,
-            )
-            .await
-            .map_err(|_| ApiError::internal())?;
+            let stores = ecom_identity::sellers::staff_stores(&state.db, user_id)
+                .await
+                .map_err(|_| ApiError::internal())?;
             if !stores.contains(&store_id) {
                 return Err(ApiError::access_denied());
             }
@@ -1646,24 +1642,7 @@ async fn load_seller_permissions(
             }
         };
         if is_owner {
-            for key in ecom_kernel::permissions::SELLER_KEYS {
-                set.insert(key);
-            }
-            for key in [
-                "read_dashboard",
-                "read_products",
-                "write_products",
-                "read_orders",
-                "write_orders",
-                "read_fulfillments",
-                "write_fulfillments",
-                "read_stock",
-                "write_stock",
-                "read_media",
-                "write_media",
-            ] {
-                set.insert(key);
-            }
+            set = seller_owner_permissions();
             continue;
         }
         let raw: String = row
@@ -1675,6 +1654,33 @@ async fn load_seller_permissions(
         }
     }
     Ok(set)
+}
+
+/// Seller owner receives every seller-audience key, the same way a store owner receives store keys.
+fn seller_owner_permissions() -> PermissionSet {
+    PermissionSet::from_keys([
+        "read_dashboard",
+        "read_orders",
+        "write_orders",
+        "read_fulfillments",
+        "write_fulfillments",
+        "read_products",
+        "write_products",
+        "read_product_types",
+        "read_media",
+        "write_media",
+        "read_stock",
+        "write_stock",
+        "read_delivery_methods",
+        "write_delivery_methods",
+        "read_package_types",
+        "write_package_types",
+        "read_seller_profile",
+        "write_seller_profile",
+        "read_seller_team",
+        "write_seller_team",
+        "read_seller_earnings",
+    ])
 }
 
 async fn session_is_live(

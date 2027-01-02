@@ -496,10 +496,12 @@ pub async fn seller_memberships(
     Ok(out)
 }
 
-pub async fn has_store_role(db: &Db, user_id: Uuid) -> Result<bool, IdentityError> {
+/// Stores where the user holds a store-audience role. Seller roles do not count.
+pub async fn staff_stores(db: &Db, user_id: Uuid) -> Result<Vec<Uuid>, IdentityError> {
     let stores = ecom_db::system::list_user_stores(db.pool().conn(), db.pool().dialect(), user_id)
         .await
         .map_err(internal)?;
+    let mut staff = Vec::new();
     for store_id in stores {
         let ctx = TenantContext::new(store_id, format!("user:{user_id}"));
         let tx = db.begin_read(&ctx).await.map_err(internal)?;
@@ -513,10 +515,15 @@ pub async fn has_store_role(db: &Db, user_id: Uuid) -> Result<bool, IdentityErro
         .await?;
         tx.rollback().await.map_err(internal)?;
         if row.is_some() {
-            return Ok(true);
+            staff.push(store_id);
         }
     }
-    Ok(false)
+    staff.sort();
+    Ok(staff)
+}
+
+pub async fn has_store_role(db: &Db, user_id: Uuid) -> Result<bool, IdentityError> {
+    Ok(!staff_stores(db, user_id).await?.is_empty())
 }
 
 pub async fn login_seller(

@@ -807,7 +807,7 @@ fn apply_marketplace_patch(
         next.seller_digital_assets_enabled = value;
     }
     if let Some(value) = patch.seller_digital_asset_content_types.clone() {
-        if value.iter().any(|item| item.trim().is_empty()) {
+        if value.iter().any(|item| !is_content_type(item)) {
             return Err(workflow(
                 "validation_error",
                 "seller_digital_asset_content_types is invalid",
@@ -951,4 +951,20 @@ pub async fn patch_market(
         }
     }
     ports::Stores.market(tx, id).await
+}
+
+/// `type/subtype` or `family/*`, with no blank side and a single slash.
+fn is_content_type(item: &str) -> bool {
+    let item = item.trim();
+    let Some((family, subtype)) = item.split_once('/') else {
+        return false;
+    };
+    if family.is_empty() || subtype.is_empty() || subtype.contains('/') {
+        return false;
+    }
+    let token = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-' | b'_'))
+    };
+    token(family) && (subtype == "*" || token(subtype))
 }

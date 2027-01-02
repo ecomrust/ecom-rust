@@ -45,7 +45,7 @@ pub struct Account {
     pub stores: Vec<Uuid>,
 }
 
-/// The staff profile and the stores where the user holds a role.
+/// The staff profile and the stores where the user holds a store-audience role.
 pub async fn account(db: &Db, user_id: Uuid) -> Result<Account, IdentityError> {
     let tx = db.begin_global().await.map_err(internal)?;
     let row = one(
@@ -56,11 +56,8 @@ pub async fn account(db: &Db, user_id: Uuid) -> Result<Account, IdentityError> {
     )
     .await?
     .ok_or_else(|| IdentityError::new("invalid_token", "account was not found"))?;
-    let mut stores = ecom_db::system::list_user_stores(tx.conn(), tx.dialect(), user_id)
-        .await
-        .map_err(internal)?;
-    stores.sort();
     tx.rollback().await.map_err(internal)?;
+    let stores = crate::sellers::staff_stores(db, user_id).await?;
     Ok(Account {
         id: user_id,
         email: get(&row, "email")?,
