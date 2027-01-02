@@ -86,6 +86,12 @@ impl AppState {
         Self::new(db, keys, kernel)
     }
 
+    /// Attach marketplace ports after commerce assembly. Tests that turn the flag on use this.
+    pub fn with_marketplace(mut self) -> Self {
+        crate::assembly::enable_marketplace(&mut self.kernel.ports);
+        self
+    }
+
     /// The shared commerce assembly without a live plugin host.
     pub fn commerce(db: Db, keys: AuthKeys, files_root: impl Into<std::path::PathBuf>) -> Self {
         let plugins = Arc::new(Plugins::new(Arc::new(EmptyPluginHost)));

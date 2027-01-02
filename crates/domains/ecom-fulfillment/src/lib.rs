@@ -71,15 +71,29 @@ impl FulfillmentPort for Fulfillment {
         quoting::is_stale(tx, cart).await
     }
 
-    async fn delivery_profiles(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashMap<Uuid, String>> {
+    async fn delivery_profiles(
+        &self,
+        tx: &Tx,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>> {
         digital::profile_kinds(tx, ids).await
     }
 
-    async fn auto_fulfill(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, order: Uuid) -> Result<()> {
+    async fn auto_fulfill(
+        &self,
+        tenant: &TenantContext,
+        ports: &ecom_kernel::Ports,
+        order: Uuid,
+    ) -> Result<()> {
         digital::auto_fulfill(self, tenant, ports, order).await
     }
 
-    async fn send_digital_links(&self, tenant: &TenantContext, ports: &ecom_kernel::Ports, fulfillment: Uuid) -> Result<()> {
+    async fn send_digital_links(
+        &self,
+        tenant: &TenantContext,
+        ports: &ecom_kernel::Ports,
+        fulfillment: Uuid,
+    ) -> Result<()> {
         digital::send_links(self, tenant, ports, fulfillment).await
     }
 
@@ -88,10 +102,17 @@ impl FulfillmentPort for Fulfillment {
     }
 
     async fn ships(&self, tx: &Tx, method: Uuid) -> Result<bool> {
-        Ok(config::storefront_methods(tx, Some("shipping")).await?.iter().any(|m| m.id == method))
+        Ok(config::storefront_methods(tx, Some("shipping"))
+            .await?
+            .iter()
+            .any(|m| m.id == method))
     }
 
-    async fn pickup_destination(&self, tx: &Tx, cart: Uuid) -> Result<Option<ecom_kernel::ports::dto::TaxDestination>> {
+    async fn pickup_destination(
+        &self,
+        tx: &Tx,
+        cart: Uuid,
+    ) -> Result<Option<ecom_kernel::ports::dto::TaxDestination>> {
         pickup::tax_destination(tx, cart).await
     }
 
@@ -129,11 +150,21 @@ impl FulfillmentPort for Fulfillment {
         fulfill::cancel_for_order(tx, order).await
     }
 
-    async fn write_totals(&self, tx: &mut Tx, order: Uuid, fulfillment: Uuid, totals: &ecom_kernel::ports::dto::TargetTotals) -> Result<()> {
+    async fn write_totals(
+        &self,
+        tx: &mut Tx,
+        order: Uuid,
+        fulfillment: Uuid,
+        totals: &ecom_kernel::ports::dto::TargetTotals,
+    ) -> Result<()> {
         fulfill::write_totals(tx, order, fulfillment, totals).await
     }
 
-    async fn email_data(&self, tx: &Tx, id: Uuid) -> Result<Option<ecom_kernel::ports::dto::FulfillmentEmail>> {
+    async fn email_data(
+        &self,
+        tx: &Tx,
+        id: Uuid,
+    ) -> Result<Option<ecom_kernel::ports::dto::FulfillmentEmail>> {
         fulfill::email_data(tx, id).await
     }
 
@@ -143,5 +174,23 @@ impl FulfillmentPort for Fulfillment {
 
     async fn refund_settled(&self, tx: &mut Tx, refund: Uuid) -> Result<()> {
         returns::refund_settled(tx, refund).await
+    }
+
+    async fn seller_has_delivery(&self, tx: &Tx, _seller: Uuid) -> Result<bool> {
+        let row = sql::one(
+            tx,
+            "SELECT id FROM delivery_methods WHERE store_id = $1 AND active = $2 AND storefront_visible = $3 AND deleted_at IS NULL LIMIT 1",
+            vec![true.into(), true.into()],
+        )
+        .await?;
+        Ok(row.is_some())
+    }
+
+    async fn default_package_type(
+        &self,
+        _tx: &Tx,
+        _seller: Option<Uuid>,
+    ) -> Result<Option<ecom_kernel::ports::dto::PackageTypeInfo>> {
+        Ok(None)
     }
 }

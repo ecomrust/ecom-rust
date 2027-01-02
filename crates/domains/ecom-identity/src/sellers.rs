@@ -661,3 +661,178 @@ async fn load_login_user(
 fn invalid_credentials() -> IdentityError {
     IdentityError::new("invalid_credentials", "Invalid credentials")
 }
+
+#[derive(Clone, Debug)]
+pub struct SellerTeamMember {
+    pub user_id: Uuid,
+    pub email: String,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub role_id: Uuid,
+    pub role_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SellerRole {
+    pub id: Uuid,
+    pub name: String,
+    pub is_owner: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SellerInvitationRow {
+    pub id: Uuid,
+    pub email: String,
+    pub role_id: Uuid,
+    pub status: String,
+    pub send_count: i32,
+}
+
+pub async fn list_seller_members(
+    tx: &Tx,
+    seller: Uuid,
+) -> Result<Vec<SellerTeamMember>, IdentityError> {
+    let rows = tenant_sql::all(
+        tx,
+        "SELECT u.id AS user_id, u.email, u.first_name, u.last_name, r.id AS role_id, r.name AS role_name \
+         FROM role_assignments a \
+         JOIN roles r ON r.store_id = a.store_id AND r.id = a.role_id \
+         JOIN users u ON u.id = a.user_id \
+         WHERE a.store_id = $1 AND r.audience = 'seller' AND r.seller_id = $2 AND u.deleted_at IS NULL \
+         ORDER BY u.email",
+        args![seller],
+    )
+    .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(SellerTeamMember {
+            user_id: tenant_sql::id(tx, &row, "user_id")?,
+            email: tenant_sql::get(&row, "email")?,
+            first_name: tenant_sql::get(&row, "first_name")?,
+            last_name: tenant_sql::get(&row, "last_name")?,
+            role_id: tenant_sql::id(tx, &row, "role_id")?,
+            role_name: tenant_sql::get(&row, "role_name")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn list_seller_roles(tx: &Tx, seller: Uuid) -> Result<Vec<SellerRole>, IdentityError> {
+    let rows = tenant_sql::all(
+        tx,
+        "SELECT id, name, is_owner FROM roles WHERE store_id = $1 AND audience = 'seller' AND seller_id = $2 ORDER BY name",
+        args![seller],
+    )
+    .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(SellerRole {
+            id: tenant_sql::id(tx, &row, "id")?,
+            name: tenant_sql::get(&row, "name")?,
+            is_owner: flag(tx.dialect(), &row, "is_owner")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn list_seller_invitations(
+    tx: &Tx,
+    seller: Uuid,
+) -> Result<Vec<SellerInvitationRow>, IdentityError> {
+    let rows = tenant_sql::all(
+        tx,
+        "SELECT id, email, role_id, status, send_count FROM invitations \
+         WHERE store_id = $1 AND audience = 'seller' AND seller_id = $2 ORDER BY created_at DESC",
+        args![seller],
+    )
+    .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(SellerInvitationRow {
+            id: tenant_sql::id(tx, &row, "id")?,
+            email: tenant_sql::get(&row, "email")?,
+            role_id: tenant_sql::id(tx, &row, "role_id")?,
+            status: tenant_sql::get(&row, "status")?,
+            send_count: tenant_sql::get(&row, "send_count")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn remove_seller_member(
+    tx: &mut Tx,
+    seller: Uuid,
+    user: Uuid,
+) -> Result<(), IdentityError> {
+    tenant_sql::begin_write(tx, "role_assignments").await?;
+    tenant_sql::exec(
+        tx,
+        "DELETE FROM role_assignments WHERE store_id = $1 AND user_id = $2 AND role_id IN (\
+           SELECT id FROM roles WHERE store_id = $1 AND audience = 'seller' AND seller_id = $3)",
+        args![user, seller],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn seller_invitation(tx: &Tx, seller: Uuid, invitation: Uuid) -> Result<(), IdentityError> {
+    let row = tenant_sql::one(
+        tx,
+        "SELECT id FROM invitations WHERE store_id = $1 AND id = $2 AND audience = 'seller' AND seller_id = $3",
+        args![invitation, seller],
+    )
+    .await?;
+    if row.is_none() {
+        return Err(IdentityError::new("not_found", "invitation was not found"));
+    }
+    Ok(())
+}
+
+pub async fn resend_seller_invitation(
+    tx: &mut Tx,
+    seller: Uuid,
+    invitation: Uuid,
+) -> Result<SellerInvitation, IdentityError> {
+    tenant_sql::begin_write(tx, "invitations").await?;
+    seller_invitation(tx, seller, invitation).await?;
+    let token = AuthKeys::random_token("si_");
+    let expires = tenant_sql::unix_now() + INVITE_TTL_SECS;
+    tenant_sql::exec(
+        tx,
+        "UPDATE invitations SET token_digest = $3, status = 'pending', expires_at = $4, send_count = send_count + 1, updated_at = now() \
+         WHERE store_id = $1 AND id = $2",
+        args![invitation, digest_token(&token), expires],
+    )
+    .await?;
+    let row = tenant_sql::one(
+        tx,
+        "SELECT email, role_id FROM invitations WHERE store_id = $1 AND id = $2",
+        args![invitation],
+    )
+    .await?
+    .ok_or_else(|| IdentityError::new("not_found", "invitation was not found"))?;
+    Ok(SellerInvitation {
+        id: invitation,
+        store_id: tx.store_id(),
+        seller_id: seller,
+        role_id: tenant_sql::id(tx, &row, "role_id")?,
+        email: tenant_sql::get(&row, "email")?,
+        token,
+    })
+}
+
+pub async fn revoke_seller_invitation(
+    tx: &mut Tx,
+    seller: Uuid,
+    invitation: Uuid,
+) -> Result<(), IdentityError> {
+    tenant_sql::begin_write(tx, "invitations").await?;
+    seller_invitation(tx, seller, invitation).await?;
+    tenant_sql::exec(
+        tx,
+        "UPDATE invitations SET status = 'revoked', updated_at = now() WHERE store_id = $1 AND id = $2 AND status = 'pending'",
+        args![invitation],
+    )
+    .await?;
+    Ok(())
+}

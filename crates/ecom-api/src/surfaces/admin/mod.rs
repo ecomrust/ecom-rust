@@ -9,9 +9,10 @@ pub mod fulfillments;
 pub mod imports;
 mod inventory;
 pub mod loyalty;
+pub mod marketplace;
 pub mod payments;
-pub mod returns;
 pub mod pricing;
+pub mod returns;
 mod settings;
 pub mod store_plugins;
 pub mod webhooks;
@@ -43,7 +44,9 @@ pub async fn admin_get() -> Json<AdminSkeleton> {
     Json(AdminSkeleton { ok: true })
 }
 
-pub(super) fn admin_tenant(req: &axum::extract::Request) -> Result<ecom_kernel::TenantContext, ApiError> {
+pub(super) fn admin_tenant(
+    req: &axum::extract::Request,
+) -> Result<ecom_kernel::TenantContext, ApiError> {
     let auth = req
         .extensions()
         .get::<crate::middleware::RequestAuth>()
@@ -63,9 +66,15 @@ pub async fn orders_index(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
     let customer = inventory::Params::of(&req).id("filter[customer_id][eq]")?;
-    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
     let orders = match customer {
-        Some(customer) => ecom_orders::admin_customer_orders(&tx, &state.kernel.ports, customer).await,
+        Some(customer) => {
+            ecom_orders::admin_customer_orders(&tx, &state.kernel.ports, customer).await
+        }
         None => ecom_orders::admin_list_orders(&tx, &state.kernel.ports).await,
     }
     .map_err(ApiError::from_workflow)?;
@@ -82,7 +91,11 @@ pub async fn orders_show(
     req: axum::extract::Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
-    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
     let order = ecom_orders::admin_order(&tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
@@ -97,7 +110,11 @@ pub async fn orders_cancel(
     req: axum::extract::Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
-    let mut tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let mut tx = state
+        .db
+        .begin(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
     if let Some(claim) = req
         .extensions()
         .get::<crate::idempotency::IdempotencyClaim>()
@@ -118,7 +135,11 @@ pub async fn orders_payments(
     req: axum::extract::Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
-    let tx = state.db.begin_read(&ctx).await.map_err(|_| ApiError::internal())?;
+    let tx = state
+        .db
+        .begin_read(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
     let order = ecom_orders::admin_order(&tx, &state.kernel.ports, id)
         .await
         .map_err(ApiError::from_workflow)?;
@@ -130,7 +151,10 @@ pub async fn orders_payments(
         .map_err(ApiError::from_workflow)?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     Ok(Json(purchase::list(
-        payments.iter().map(|p| purchase::admin_payment_json(p, &actions)).collect(),
+        payments
+            .iter()
+            .map(|p| purchase::admin_payment_json(p, &actions))
+            .collect(),
     )))
 }
 
@@ -141,6 +165,16 @@ pub async fn files_download(
     req: axum::extract::Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ctx = admin_tenant(&req)?;
-    state.kernel.ports.file.open_private(&ctx, id).await.map_err(ApiError::from_workflow)?;
-    Ok(Json(crate::files::private_download(&state, ctx.store_id(), id)))
+    state
+        .kernel
+        .ports
+        .file
+        .open_private(&ctx, id)
+        .await
+        .map_err(ApiError::from_workflow)?;
+    Ok(Json(crate::files::private_download(
+        &state,
+        ctx.store_id(),
+        id,
+    )))
 }

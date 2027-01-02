@@ -16,7 +16,7 @@ use crate::routing::{Access, Surface, SurfaceRouter};
 use axum::Router;
 use ecom_kernel::permissions::PermissionKey;
 
-pub use assembly::commerce_ports;
+pub use assembly::{commerce_ports, enable_marketplace};
 pub use error::ApiError;
 pub use middleware::{TrustedProxy, limit_webhook};
 pub use state::{AppState, ServerSettings};
@@ -33,7 +33,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Storefront,
             surfaces::store::products_filters,
         )
-        .get("/products", Access::Storefront, surfaces::store::products_index)
+        .get(
+            "/products",
+            Access::Storefront,
+            surfaces::store::products_index,
+        )
         .get(
             "/products/{id_or_slug}",
             Access::Storefront,
@@ -54,11 +58,31 @@ pub fn build_router(state: AppState) -> Router {
             Access::Customer,
             surfaces::store::company_invitation_accept,
         )
-        .post("/auth/register", Access::Storefront, surfaces::store::auth::auth_register)
-        .post("/auth/login", Access::Storefront, surfaces::store::auth::auth_login)
-        .post("/auth/refresh", Access::Storefront, surfaces::store::auth::auth_refresh)
-        .post("/auth/logout", Access::Storefront, surfaces::store::auth::auth_logout)
-        .post("/auth/password_resets", Access::Storefront, surfaces::store::auth::auth_password_reset)
+        .post(
+            "/auth/register",
+            Access::Storefront,
+            surfaces::store::auth::auth_register,
+        )
+        .post(
+            "/auth/login",
+            Access::Storefront,
+            surfaces::store::auth::auth_login,
+        )
+        .post(
+            "/auth/refresh",
+            Access::Storefront,
+            surfaces::store::auth::auth_refresh,
+        )
+        .post(
+            "/auth/logout",
+            Access::Storefront,
+            surfaces::store::auth::auth_logout,
+        )
+        .post(
+            "/auth/password_resets",
+            Access::Storefront,
+            surfaces::store::auth::auth_password_reset,
+        )
         .post(
             "/auth/password_resets/complete",
             Access::Storefront,
@@ -147,7 +171,11 @@ pub fn build_router(state: AppState) -> Router {
         .post("/carts", Access::Storefront, surfaces::store::cart_create)
         .get("/carts", Access::Customer, surfaces::store::cart_index)
         .get("/carts/{id}", Access::Purchase, surfaces::store::cart_show)
-        .patch("/carts/{id}", Access::Purchase, surfaces::store::cart_update)
+        .patch(
+            "/carts/{id}",
+            Access::Purchase,
+            surfaces::store::cart_update,
+        )
         .post(
             "/carts/{id}/items",
             Access::Purchase,
@@ -223,7 +251,11 @@ pub fn build_router(state: AppState) -> Router {
             Access::Purchase,
             surfaces::store::cart_complete,
         )
-        .get("/orders/{id}", Access::Purchase, surfaces::store::order_show)
+        .get(
+            "/orders/{id}",
+            Access::Purchase,
+            surfaces::store::order_show,
+        )
         .post(
             "/orders/{id}/cancel",
             Access::Purchase,
@@ -246,13 +278,25 @@ pub fn build_router(state: AppState) -> Router {
         )
         .plugin_routes(Access::Storefront)
         .finish();
-    let admin = SurfaceRouter::new(Surface::Admin, state.clone())
+    let mut admin = SurfaceRouter::new(Surface::Admin, state.clone())
         .layer_group(Group::Public)
         .get("/openapi.json", Access::Public, openapi::admin_openapi)
         .post("/auth/login", Access::Public, surfaces::admin::auth::login)
-        .post("/auth/refresh", Access::Public, surfaces::admin::auth::refresh)
-        .post("/auth/logout", Access::Public, surfaces::admin::auth::logout)
-        .get("/auth/setup", Access::Public, surfaces::admin::auth::setup_status)
+        .post(
+            "/auth/refresh",
+            Access::Public,
+            surfaces::admin::auth::refresh,
+        )
+        .post(
+            "/auth/logout",
+            Access::Public,
+            surfaces::admin::auth::logout,
+        )
+        .get(
+            "/auth/setup",
+            Access::Public,
+            surfaces::admin::auth::setup_status,
+        )
         .post("/auth/setup", Access::Public, surfaces::admin::auth::setup)
         .get(
             "/auth/setup/countries",
@@ -1362,8 +1406,156 @@ pub fn build_router(state: AppState) -> Router {
             Access::Authenticated,
             surfaces::admin::store_plugins::plugin_ui_data,
         )
-        .plugin_routes(Access::Authenticated)
-        .finish();
+        .plugin_routes(Access::Authenticated);
+    if state.settings.marketplace {
+        admin = admin
+            .get(
+                "/sellers",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::sellers_index,
+            )
+            .post(
+                "/sellers",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_create,
+            )
+            .get(
+                "/sellers/{id}",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::sellers_show,
+            )
+            .patch(
+                "/sellers/{id}",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_update,
+            )
+            .delete(
+                "/sellers/{id}",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_destroy,
+            )
+            .post(
+                "/sellers/{id}/invite",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_invite,
+            )
+            .post(
+                "/sellers/{id}/approve",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_approve,
+            )
+            .post(
+                "/sellers/{id}/reopen_onboarding",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_reopen,
+            )
+            .post(
+                "/sellers/{id}/reject",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_reject,
+            )
+            .post(
+                "/sellers/{id}/suspend",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::sellers_suspend,
+            )
+            .get(
+                "/sellers/{seller_id}/onboarding",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::sellers_onboarding,
+            )
+            .get(
+                "/sellers/{seller_id}/requirement_submissions",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::submissions_index,
+            )
+            .post(
+                "/sellers/{seller_id}/requirement_submissions",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::submissions_waive,
+            )
+            .get(
+                "/sellers/{seller_id}/requirement_submissions/{id}",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::submissions_show,
+            )
+            .post(
+                "/sellers/{seller_id}/requirement_submissions/{id}/accept",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::submissions_accept,
+            )
+            .post(
+                "/sellers/{seller_id}/requirement_submissions/{id}/reject",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::submissions_reject,
+            )
+            .get(
+                "/sellers/{seller_id}/requirement_submissions/{id}/download",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::submissions_download,
+            )
+            .get(
+                "/sellers/{seller_id}/team",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::team_index,
+            )
+            .delete(
+                "/sellers/{seller_id}/team/{id}",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::team_destroy,
+            )
+            .get(
+                "/sellers/{seller_id}/roles",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::roles_index,
+            )
+            .get(
+                "/sellers/{seller_id}/invitations",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::invitations_index,
+            )
+            .post(
+                "/sellers/{seller_id}/invitations/{id}/resend",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::invitations_resend,
+            )
+            .delete(
+                "/sellers/{seller_id}/invitations/{id}",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::invitations_destroy,
+            )
+            .get(
+                "/seller_requirements",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::requirements_index,
+            )
+            .get(
+                "/seller_requirements/types",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::requirements_types,
+            )
+            .get(
+                "/seller_requirements/{id}",
+                Access::Permission(PermissionKey::from_static("read_sellers")),
+                surfaces::admin::marketplace::requirements_show,
+            )
+            .post(
+                "/seller_requirements",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::requirements_create,
+            )
+            .patch(
+                "/seller_requirements/{id}",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::requirements_update,
+            )
+            .delete(
+                "/seller_requirements/{id}",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::requirements_destroy,
+            );
+    }
+    let admin = admin.finish();
     let mut app = Router::new()
         .nest("/api/v1/store", store)
         .nest("/api/v1/admin", admin);
@@ -1372,8 +1564,16 @@ pub fn build_router(state: AppState) -> Router {
             .layer_group(Group::Public)
             .get("/openapi.json", Access::Public, openapi::seller_openapi)
             .post("/auth/login", Access::Public, surfaces::seller::auth::login)
-            .post("/auth/refresh", Access::Public, surfaces::seller::auth::refresh)
-            .post("/auth/logout", Access::Public, surfaces::seller::auth::logout)
+            .post(
+                "/auth/refresh",
+                Access::Public,
+                surfaces::seller::auth::refresh,
+            )
+            .post(
+                "/auth/logout",
+                Access::Public,
+                surfaces::seller::auth::logout,
+            )
             .post(
                 "/auth/invitations/lookup",
                 Access::Public,
@@ -1386,6 +1586,37 @@ pub fn build_router(state: AppState) -> Router {
             )
             .layer_group(Group::Account)
             .get("/me", Access::Authenticated, surfaces::seller::auth::me)
+            .layer_group(Group::Tenant)
+            .get(
+                "/profile",
+                Access::Permission(PermissionKey::from_static("read_seller_profile")),
+                surfaces::seller::onboarding::profile_show,
+            )
+            .patch(
+                "/profile",
+                Access::Permission(PermissionKey::from_static("write_seller_profile")),
+                surfaces::seller::onboarding::profile_update,
+            )
+            .get(
+                "/onboarding",
+                Access::Permission(PermissionKey::from_static("read_seller_profile")),
+                surfaces::seller::onboarding::onboarding_show,
+            )
+            .post(
+                "/onboarding/submit_for_review",
+                Access::Permission(PermissionKey::from_static("write_seller_profile")),
+                surfaces::seller::onboarding::onboarding_submit,
+            )
+            .post(
+                "/requirements/{requirement_id}/submissions",
+                Access::Permission(PermissionKey::from_static("write_seller_profile")),
+                surfaces::seller::onboarding::submission_create,
+            )
+            .get(
+                "/requirement_submissions/{id}/download",
+                Access::Permission(PermissionKey::from_static("read_seller_profile")),
+                surfaces::seller::onboarding::submission_download,
+            )
             .finish();
         app = app.nest("/api/v1/seller", seller);
     }

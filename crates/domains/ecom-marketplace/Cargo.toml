@@ -1,0 +1,32 @@
+[package]
+name = "ecom-marketplace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+ecom-db = { path = "../../ecom-db" }
+ecom-identity = { path = "../ecom-identity" }
+ecom-kernel = { path = "../../ecom-kernel" }
+ecom-stores = { path = "../ecom-stores" }
+ecom-types = { path = "../../ecom-types" }
+rust_decimal = { workspace = true }
+sea-orm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ecom-catalog = { path = "../ecom-catalog" }
+ecom-customers = { path = "../ecom-customers" }
+ecom-fulfillment = { path = "../ecom-fulfillment" }
+ecom-inventory = { path = "../ecom-inventory" }
+ecom-stores = { path = "../ecom-stores" }
+ecom-test-support = { path = "../../ecom-test-support" }
+tokio = { workspace = true }

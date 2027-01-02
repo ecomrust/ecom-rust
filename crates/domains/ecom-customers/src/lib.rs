@@ -139,6 +139,15 @@ impl CustomerPort for Customers {
         addresses::snapshot(tx, customer, id).await
     }
 
+    async fn save_address(
+        &self,
+        tx: &mut Tx,
+        owner: ecom_kernel::ports::dto::AddressOwner,
+        input: ecom_kernel::ports::dto::AddressInput,
+    ) -> Res<Uuid> {
+        addresses::save_owner(tx, owner, input).await
+    }
+
     async fn refresh_metrics(&self, tx: &mut Tx, orders: &dyn OrderPort, order: Uuid) -> Res<()> {
         sql::begin_write(tx, TABLE).await?;
         let Some(id) = orders.customer_of(tx, order).await? else { return Ok(()) };

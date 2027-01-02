@@ -2239,6 +2239,60 @@ impl CatalogDomainPort for Catalog {
         Ok(())
     }
 
+    async fn seller_product_counts(
+        &self,
+        tx: &Tx,
+        sellers: &[Uuid],
+    ) -> Result<HashMap<Uuid, ecom_kernel::ports::dto::SellerProductCounts>, WorkflowError> {
+        let mut out = HashMap::new();
+        for seller in sellers {
+            let rows = all(
+                tx,
+                "SELECT status, COUNT(*) AS n FROM products WHERE store_id = $1 AND seller_id = $2 AND deleted_at IS NULL GROUP BY status",
+                args![*seller],
+            )
+            .await?;
+            let mut counts = ecom_kernel::ports::dto::SellerProductCounts::new();
+            for row in rows {
+                let status: String = row.try_get("", "status").map_err(db_err)?;
+                let n: i64 = row
+                    .try_get("", "n")
+                    .or_else(|_| row.try_get::<i32>("", "n").map(i64::from))
+                    .map_err(db_err)?;
+                counts.insert(status, n);
+            }
+            out.insert(*seller, counts);
+        }
+        Ok(out)
+    }
+
+    async fn release_seller(&self, tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
+        begin_write(tx, "products").await?;
+        let rows = all(
+            tx,
+            "SELECT id FROM products WHERE store_id = $1 AND seller_id = $2 AND deleted_at IS NULL ORDER BY id FOR UPDATE",
+            args![seller],
+        )
+        .await?;
+        exec(
+            tx,
+            "UPDATE variants SET seller_id = NULL, updated_at = now() WHERE store_id = $1 AND seller_id = $2",
+            args![seller],
+        )
+        .await?;
+        exec(
+            tx,
+            "UPDATE products SET seller_id = NULL, updated_at = now() WHERE store_id = $1 AND seller_id = $2",
+            args![seller],
+        )
+        .await?;
+        for row in rows {
+            let id = uid(tx, &row, "id")?;
+            emit(tx, "product.updated", serde_json::json!({ "product_id": id })).await?;
+        }
+        Ok(())
+    }
+
     async fn live_products(&self, tx: &Tx, ids: &[Uuid]) -> Result<std::collections::HashSet<Uuid>, WorkflowError> {
         let mut out = std::collections::HashSet::new();
         for chunk in ids.chunks(500) {

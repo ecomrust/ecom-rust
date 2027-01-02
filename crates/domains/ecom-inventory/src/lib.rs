@@ -7,9 +7,11 @@ mod sql;
 pub mod transfers;
 
 use ecom_db::Dialect;
-use ecom_kernel::ports::dto::{
-    LevelInfo, LevelUpsert, LocationInfo, StockAnswer, StockCount, StockLine, StockQuery, WorkflowError};
 use ecom_kernel::ports::InventoryPort;
+use ecom_kernel::ports::dto::{
+    LevelInfo, LevelUpsert, LocationInfo, StockAnswer, StockCount, StockLine, StockQuery,
+    WorkflowError,
+};
 use ecom_kernel::{Db, TenantContext, Tx};
 use sea_orm::{ConnectionTrait, Statement};
 use uuid::Uuid;
@@ -108,6 +110,83 @@ pub async fn ensure_default_location(tx: &mut Tx) -> Result<Uuid, WorkflowError>
     Ok(id)
 }
 
+async fn ensure_seller_location(
+    tx: &mut Tx,
+    seller: Uuid,
+    name: &str,
+) -> Result<Uuid, WorkflowError> {
+    sql::begin_write(tx).await?;
+    if let Some(row) = sql::one(
+        tx,
+        "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id = $2 AND is_default = $3 AND deleted_at IS NULL",
+        sql::args![seller, true],
+    )
+    .await?
+    {
+        return sql::uid(tx, &row, "id");
+    }
+    let id = Uuid::now_v7();
+    let label = if name.trim().is_empty() {
+        "Seller"
+    } else {
+        name.trim()
+    };
+    let sql = match tx.dialect() {
+        Dialect::Postgres => {
+            "INSERT INTO stock_locations (id, store_id, seller_id, name, kind, is_default, active, returns_enabled, created_at, updated_at) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'warehouse', TRUE, TRUE, TRUE, now(), now())"
+        }
+        Dialect::Sqlite => {
+            "INSERT INTO stock_locations (id, store_id, seller_id, name, kind, is_default, active, returns_enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'warehouse', 1, 1, 1, datetime('now'), datetime('now'))"
+        }
+    };
+    tx.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), id),
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), seller),
+                label.to_string().into(),
+            ],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(id)
+}
+
+async fn release_seller_locations(tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
+    sql::begin_write(tx).await?;
+    let rows = sql::all(
+        tx,
+        "SELECT id, name FROM stock_locations WHERE store_id = $1 AND seller_id = $2 AND deleted_at IS NULL ORDER BY id",
+        sql::args![seller],
+    )
+    .await?;
+    for row in rows {
+        let id = sql::uid(tx, &row, "id")?;
+        let mut name: String = sql::get(&row, "name")?;
+        let clash = sql::one(
+            tx,
+            "SELECT id FROM stock_locations WHERE store_id = $1 AND seller_id IS NULL AND deleted_at IS NULL AND lower(name) = lower($2)",
+            sql::args![name.as_str()],
+        )
+        .await?;
+        if clash.is_some() {
+            name = format!("{name} (released)");
+        }
+        sql::exec(
+            tx,
+            "UPDATE stock_locations SET seller_id = NULL, is_default = $3, name = $4, updated_at = now() WHERE store_id = $1 AND id = $2",
+            sql::args![id, false, name],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn store_name(tx: &Tx) -> Result<String, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => "SELECT name FROM stores WHERE id = $1::uuid",
@@ -135,14 +214,27 @@ pub async fn upsert_levels(tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, Wor
             "count_on_hand cannot be negative",
         ));
     }
-    let pairs: Vec<_> = rows.iter().map(|row| (row.variant_id, row.location_id)).collect();
+    let pairs: Vec<_> = rows
+        .iter()
+        .map(|row| (row.variant_id, row.location_id))
+        .collect();
     let locked = lock_or_create(tx, &pairs).await?;
     for row in rows {
         let level = relock(tx, &locked, row.variant_id, row.location_id).await?;
-        let delta = row.count_on_hand.checked_sub(level.count_on_hand).ok_or_else(|| {
-            WorkflowError::new("validation_error", "count_on_hand is out of range")
-        })?;
-        ledger::adjust(tx, level.id, level.count_on_hand, delta, "manual_adjustment").await?;
+        let delta = row
+            .count_on_hand
+            .checked_sub(level.count_on_hand)
+            .ok_or_else(|| {
+                WorkflowError::new("validation_error", "count_on_hand is out of range")
+            })?;
+        ledger::adjust(
+            tx,
+            level.id,
+            level.count_on_hand,
+            delta,
+            "manual_adjustment",
+        )
+        .await?;
     }
     Ok(rows.len() as u32)
 }
@@ -163,7 +255,14 @@ pub(crate) async fn lock_or_create(
             .ok_or_else(|| WorkflowError::new("concurrent_update", "stock level changed"))?;
         locked.insert((variant, location), id);
     }
-    lock_in_order(tx, locked.iter().map(|(&(variant, _), &id)| (variant, id)).collect()).await?;
+    lock_in_order(
+        tx,
+        locked
+            .iter()
+            .map(|(&(variant, _), &id)| (variant, id))
+            .collect(),
+    )
+    .await?;
     Ok(locked)
 }
 
@@ -219,7 +318,11 @@ async fn tracked(tx: &Tx, items: &[StockLine]) -> Result<Vec<StockLine>, Workflo
             untracked.insert(sql::uid(tx, &row, "id")?);
         }
     }
-    Ok(items.iter().filter(|item| !untracked.contains(&item.variant_id)).cloned().collect())
+    Ok(items
+        .iter()
+        .filter(|item| !untracked.contains(&item.variant_id))
+        .cloned()
+        .collect())
 }
 
 struct PluginStockRow {
@@ -230,7 +333,10 @@ struct PluginStockRow {
 
 fn plugin_stock_rows(answer: &serde_json::Value) -> Result<Vec<PluginStockRow>, WorkflowError> {
     let rows = answer.as_array().ok_or_else(|| {
-        WorkflowError::new("plugin_unavailable", "inventory provider returned no stock rows")
+        WorkflowError::new(
+            "plugin_unavailable",
+            "inventory provider returned no stock rows",
+        )
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -238,16 +344,25 @@ fn plugin_stock_rows(answer: &serde_json::Value) -> Result<Vec<PluginStockRow>, 
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
             .ok_or_else(|| {
-                WorkflowError::new("plugin_unavailable", "inventory provider returned a bad variant")
+                WorkflowError::new(
+                    "plugin_unavailable",
+                    "inventory provider returned a bad variant",
+                )
             })?;
         let stock_location_id = row["stock_location_id"]
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
             .ok_or_else(|| {
-                WorkflowError::new("plugin_unavailable", "inventory provider returned a bad location")
+                WorkflowError::new(
+                    "plugin_unavailable",
+                    "inventory provider returned a bad location",
+                )
             })?;
         let on_hand = row["on_hand"].as_i64().ok_or_else(|| {
-            WorkflowError::new("plugin_unavailable", "inventory provider returned no on_hand")
+            WorkflowError::new(
+                "plugin_unavailable",
+                "inventory provider returned no on_hand",
+            )
         })?;
         out.push(PluginStockRow {
             variant_id,
@@ -276,12 +391,17 @@ async fn default_location_id(tx: &Tx) -> Result<Option<Uuid>, WorkflowError> {
         ))
         .await
         .map_err(db_err)?;
-    row.map(|row| parse_uuid(tx.dialect(), &row, "id").map_err(|e| WorkflowError::new("internal_error", e)))
-        .transpose()
+    row.map(|row| {
+        parse_uuid(tx.dialect(), &row, "id").map_err(|e| WorkflowError::new("internal_error", e))
+    })
+    .transpose()
 }
 
 /// Counts at the default location, plus the best single location a shopper can buy from.
-async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockCount>, WorkflowError> {
+async fn stock_counts(
+    tx: &Tx,
+    variants: &[Uuid],
+) -> Result<HashMap<Uuid, StockCount>, WorkflowError> {
     let mut out = HashMap::new();
     let dialect = tx.dialect();
     let (now, cast) = match dialect {
@@ -293,7 +413,10 @@ async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockC
         Dialect::Sqlite => format!("?{n}"),
     };
     for chunk in variants.chunks(500) {
-        let list = (2..chunk.len() + 2).map(param).collect::<Vec<_>>().join(", ");
+        let list = (2..chunk.len() + 2)
+            .map(param)
+            .collect::<Vec<_>>()
+            .join(", ");
         // Expired cart holds stay counted in reserved_count until their level is next locked.
         let sql = format!(
             "SELECT l.variant_id, CASE WHEN s.is_default THEN 1 ELSE 0 END AS at_default, \
@@ -321,7 +444,11 @@ async fn stock_counts(tx: &Tx, variants: &[Uuid]) -> Result<HashMap<Uuid, StockC
             .collect();
         let rows = tx
             .conn()
-            .query_all_raw(Statement::from_sql_and_values(backend(dialect), sql, values))
+            .query_all_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                values,
+            ))
             .await
             .map_err(db_err)?;
         for row in rows {
@@ -424,7 +551,12 @@ async fn lock_levels(
                 wanted.insert((item.variant_id, at), id);
             }
             None if lenient => {}
-            None => return Err(WorkflowError::new("insufficient_stock", "stock level was not found")),
+            None => {
+                return Err(WorkflowError::new(
+                    "insufficient_stock",
+                    "stock level was not found",
+                ));
+            }
         }
     }
     let order = wanted
@@ -520,10 +652,22 @@ async fn allocate(tx: &mut Tx, order_id: Uuid, items: &[StockLine]) -> Result<()
     let wanted = lock_levels(tx, location, items, &cart_held, false).await?;
     // Every cart hold ends here, even one on a level this order no longer allocates from.
     if let Some(cart_id) = cart_id {
-        release_cart(tx, cart_id, &cart_held, Some(("order_allocation", Some(order_id)))).await?;
+        release_cart(
+            tx,
+            cart_id,
+            &cart_held,
+            Some(("order_allocation", Some(order_id))),
+        )
+        .await?;
     }
     for item in items {
-        let level = relock(tx, &wanted, item.variant_id, item.location_id.unwrap_or(location)).await?;
+        let level = relock(
+            tx,
+            &wanted,
+            item.variant_id,
+            item.location_id.unwrap_or(location),
+        )
+        .await?;
         // The order hold row records quantity already allocated, including pre-ledger orders.
         let already = order_allocated(tx, order_id, level.id).await?;
         let missing = item.quantity - already;
@@ -1046,8 +1190,10 @@ async fn hold_minutes(tx: &Tx) -> Result<i32, WorkflowError> {
     )
     .await?;
     let settings = match row {
-        Some(row) => serde_json::from_str::<serde_json::Value>(&sql::get::<String>(&row, "settings")?)
-            .unwrap_or_default(),
+        Some(row) => {
+            serde_json::from_str::<serde_json::Value>(&sql::get::<String>(&row, "settings")?)
+                .unwrap_or_default()
+        }
         None => serde_json::Value::Null,
     };
     Ok(settings
@@ -1166,7 +1312,8 @@ impl InventoryPort for Inventory {
                         .iter()
                         .find(|row| {
                             row.variant_id == item.variant_id
-                                && default_location.is_none_or(|location| row.stock_location_id == location)
+                                && default_location
+                                    .is_none_or(|location| row.stock_location_id == location)
                         })
                         .map(|row| row.on_hand)
                         .unwrap_or(0);
@@ -1199,9 +1346,14 @@ impl InventoryPort for Inventory {
             let mut rows = Vec::new();
             for variant in variants {
                 if let Some(found) = levels.get(variant) {
-                    rows.extend(found.iter().filter(|row| {
-                        location.is_none_or(|wanted| row.stock_location_id == wanted)
-                    }).cloned());
+                    rows.extend(
+                        found
+                            .iter()
+                            .filter(|row| {
+                                location.is_none_or(|wanted| row.stock_location_id == wanted)
+                            })
+                            .cloned(),
+                    );
                 }
             }
             rows
@@ -1296,11 +1448,14 @@ impl InventoryPort for Inventory {
         seller: Option<Uuid>,
         name: &str,
     ) -> Result<Uuid, WorkflowError> {
-        let _ = name;
-        if seller.is_some() {
-            return Err(WorkflowError::unimplemented("InventoryPort"));
+        if let Some(seller) = seller {
+            return ensure_seller_location(tx, seller, name).await;
         }
         ensure_default_location(tx).await
+    }
+
+    async fn release_seller(&self, tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
+        release_seller_locations(tx, seller).await
     }
 
     async fn upsert_levels(&self, tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, WorkflowError> {
@@ -1315,7 +1470,11 @@ impl InventoryPort for Inventory {
         admin::levels_of(tx, variants).await
     }
 
-    async fn store_location_named(&self, tx: &Tx, name: &str) -> Result<Option<LocationInfo>, WorkflowError> {
+    async fn store_location_named(
+        &self,
+        tx: &Tx,
+        name: &str,
+    ) -> Result<Option<LocationInfo>, WorkflowError> {
         admin::store_location_named(tx, name).await
     }
 

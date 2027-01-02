@@ -1594,6 +1594,7 @@ dependencies = [
  "ecom-identity",
  "ecom-inventory",
  "ecom-kernel",
+ "ecom-marketplace",
  "ecom-orders",
  "ecom-payments",
  "ecom-platform",
@@ -1631,6 +1632,7 @@ dependencies = [
  "ecom-inventory",
  "ecom-jobs",
  "ecom-kernel",
+ "ecom-marketplace",
  "ecom-orders",
  "ecom-payments",
  "ecom-platform",
@@ -1847,6 +1849,29 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "ecom-marketplace"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ecom-catalog",
+ "ecom-customers",
+ "ecom-db",
+ "ecom-fulfillment",
+ "ecom-identity",
+ "ecom-inventory",
+ "ecom-kernel",
+ "ecom-stores",
+ "ecom-test-support",
+ "ecom-types",
+ "rust_decimal",
+ "sea-orm",
+ "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]

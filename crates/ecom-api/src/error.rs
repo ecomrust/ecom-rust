@@ -39,7 +39,10 @@ impl ApiError {
     }
 
     pub fn with_field(mut self, field: &str, message: impl Into<String>) -> Self {
-        self.fields.entry(field.into()).or_default().push(message.into());
+        self.fields
+            .entry(field.into())
+            .or_default()
+            .push(message.into());
         self
     }
 
@@ -100,7 +103,11 @@ impl ApiError {
     }
 
     pub fn request_too_large() -> Self {
-        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "Request body is too large")
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            "Request body is too large",
+        )
     }
 
     pub fn validation() -> Self {
@@ -139,20 +146,38 @@ impl ApiError {
                 "This file is not a readable CSV. Save it as UTF-8 CSV with one header row.",
             )
             .with_field("file", err.message),
-            "import_in_progress" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "import_in_progress", "This import is still running"),
+            "import_in_progress" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "import_in_progress",
+                "This import is still running",
+            ),
             "missing_required_fields" => {
-                let mut out = Self::new(StatusCode::UNPROCESSABLE_ENTITY, "missing_required_fields", "Map every required field");
+                let mut out = Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "missing_required_fields",
+                    "Map every required field",
+                );
                 let fields: Vec<&str> = err.message.split(',').collect();
-                out.details.insert("fields".into(), serde_json::json!(fields));
-                fields.into_iter().fold(out, |out, field| out.with_field(field, "must be mapped"))
+                out.details
+                    .insert("fields".into(), serde_json::json!(fields));
+                fields
+                    .into_iter()
+                    .fold(out, |out, field| out.with_field(field, "must be mapped"))
             }
-            code @ ("duplicate_column" | "unknown_column") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The column mapping is invalid").with_field("mappings", err.message)
-            }
+            code @ ("duplicate_column" | "unknown_column") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The column mapping is invalid",
+            )
+            .with_field("mappings", err.message),
             code @ ("import_not_mapping" | "import_not_completed" | "no_failed_rows") => {
                 Self::new(StatusCode::CONFLICT, code, "This import cannot do that now")
             }
-            "upload_not_found" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "upload_not_found", "Uploaded file was not found"),
+            "upload_not_found" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "upload_not_found",
+                "Uploaded file was not found",
+            ),
             "attachment_must_be_private" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "attachment_must_be_private",
@@ -166,7 +191,11 @@ impl ApiError {
                 None => Self::validation(),
             },
             "unsupported_file_type" => Self::validation(),
-            "conflict" => Self::new(StatusCode::CONFLICT, "conflict", "Request conflicts with the current state"),
+            "conflict" => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Request conflicts with the current state",
+            ),
             "invalid_transition" => Self::new(
                 StatusCode::CONFLICT,
                 "invalid_transition",
@@ -178,19 +207,29 @@ impl ApiError {
                 "The record is being changed",
             ),
             "access_denied" => Self::access_denied(),
-            code @ ("invalid_webhook_url" | "blocked_address") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "Enter a public HTTPS address")
-                    .with_field("url", err.message)
-            }
+            code @ ("invalid_webhook_url" | "blocked_address") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Enter a public HTTPS address",
+            )
+            .with_field("url", err.message),
             "invalid_subscription" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_subscription",
                 "One of the events is not valid",
             )
             .with_field("subscriptions", "contains an invalid event"),
-            "url_taken" => Self::new(StatusCode::CONFLICT, "url_taken", "Another webhook uses this URL")
-                .with_field("url", "is already used"),
-            "endpoint_disabled" => Self::new(StatusCode::CONFLICT, "endpoint_disabled", "Turn this webhook on first"),
+            "url_taken" => Self::new(
+                StatusCode::CONFLICT,
+                "url_taken",
+                "Another webhook uses this URL",
+            )
+            .with_field("url", "is already used"),
+            "endpoint_disabled" => Self::new(
+                StatusCode::CONFLICT,
+                "endpoint_disabled",
+                "Turn this webhook on first",
+            ),
             "authentication_required" => Self::authentication_required(),
             "rate_limit_exceeded" => Self::rate_limit_exceeded(),
             "provider_refused" => Self::new(
@@ -330,9 +369,11 @@ impl ApiError {
             | "repeated_item"
             | "item_not_on_document"
             | "invalid_receipt_quantity"
-            | "rejection_reason_required") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The stock transfer request is invalid")
-            }
+            | "rejection_reason_required") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The stock transfer request is invalid",
+            ),
             "out_of_stock" | "insufficient_stock" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "out_of_stock",
@@ -431,15 +472,19 @@ impl ApiError {
             | "payment_not_refundable"
             | "capture_exceeds_payment_amount"
             | "capture_exceeds_amount_owed"
-            | "partial_capture_unsupported") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The payment action is not allowed")
-            }
+            | "partial_capture_unsupported") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The payment action is not allowed",
+            ),
             "not_cancellable" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "not_cancellable",
                 "Order cannot be canceled",
             ),
-            "cart_completed" => Self::new(StatusCode::CONFLICT, "cart_completed", "Cart is completed"),
+            "cart_completed" => {
+                Self::new(StatusCode::CONFLICT, "cart_completed", "Cart is completed")
+            }
             "completion_in_progress" => Self::new(
                 StatusCode::CONFLICT,
                 "completion_in_progress",
@@ -450,43 +495,65 @@ impl ApiError {
                 "cart_locked_by_payment",
                 "Cart is locked by its payment",
             ),
-            "cart_changed" => Self::new(
-                StatusCode::CONFLICT,
-                "cart_changed",
-                "Cart changed",
-            ),
+            "cart_changed" => Self::new(StatusCode::CONFLICT, "cart_changed", "Cart changed"),
             "invalid_return_url" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_return_url",
                 "Return URL is not on an allowed origin",
             )
             .with_field("return_url", "is not on an allowed origin"),
-            code @ ("sessions_unsupported" | "session_required") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The payment method cannot be used this way")
-            }
+            code @ ("sessions_unsupported" | "session_required") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The payment method cannot be used this way",
+            ),
             "payment_method_in_use" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "payment_method_in_use",
                 "Payments are still open on this method",
             ),
-            "unknown_provider" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "unknown_provider", "Payment provider is not installed")
-                .with_field("provider", "is not installed"),
-            "bad_signature" => Self::new(StatusCode::UNAUTHORIZED, "bad_signature", "Webhook signature is invalid"),
-            "invalid_webhook" => Self::new(StatusCode::BAD_REQUEST, "invalid_webhook", "Webhook was refused"),
-            "session_not_open" => Self::new(StatusCode::CONFLICT, "session_not_open", "Payment session is not open"),
-            "payment_method_unavailable" | "nothing_owed" | "no_payment_found" => Self::validation(),
-            "invalid_credentials" => Self::invalid_credentials(),
-            "stale_object" => {
-                Self::new(StatusCode::CONFLICT, "stale_object", "The record was changed")
+            "unknown_provider" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown_provider",
+                "Payment provider is not installed",
+            )
+            .with_field("provider", "is not installed"),
+            "bad_signature" => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "bad_signature",
+                "Webhook signature is invalid",
+            ),
+            "invalid_webhook" => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_webhook",
+                "Webhook was refused",
+            ),
+            "session_not_open" => Self::new(
+                StatusCode::CONFLICT,
+                "session_not_open",
+                "Payment session is not open",
+            ),
+            "payment_method_unavailable" | "nothing_owed" | "no_payment_found" => {
+                Self::validation()
             }
+            "invalid_credentials" => Self::invalid_credentials(),
+            "stale_object" => Self::new(
+                StatusCode::CONFLICT,
+                "stale_object",
+                "The record was changed",
+            ),
             "code_taken" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "code_taken",
                 "Code is already used",
             )
             .with_field("code", "is already used"),
-            "label_taken" => Self::new(StatusCode::UNPROCESSABLE_ENTITY, "label_taken", "Label is already used")
-                .with_field("label", "is already used"),
+            "label_taken" => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "label_taken",
+                "Label is already used",
+            )
+            .with_field("label", "is already used"),
             "customer_has_orders" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "customer_has_orders",
@@ -507,9 +574,11 @@ impl ApiError {
             | "coupon_code_already_applied"
             | "coupon_code_used"
             | "coupon_code_better_exists"
-            | "promotion_limit_reached") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The promotion request is invalid")
-            }
+            | "promotion_limit_reached") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The promotion request is invalid",
+            ),
             code @ ("cannot_change_once_used"
             | "cannot_destroy_used_gift_card"
             | "store_credit_in_use"
@@ -525,9 +594,11 @@ impl ApiError {
             | "gift_card_already_applied"
             | "store_credit_using_gift_card"
             | "no_store_credit"
-            | "insufficient_store_credit") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The gift card or store credit request is invalid")
-            }
+            | "insufficient_store_credit") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The gift card or store credit request is invalid",
+            ),
             "cannot_delete_default_tax_category" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cannot_delete_default_tax_category",
@@ -566,9 +637,11 @@ impl ApiError {
             | "refund_exceeds_paid"
             | "no_refundable_payments"
             | "customer_required"
-            | "order_canceled") => {
-                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, "The return request is invalid")
-            }
+            | "order_canceled") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The return request is invalid",
+            ),
             "plugin_fee_not_editable" => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "plugin_fee_not_editable",
@@ -582,6 +655,29 @@ impl ApiError {
                 "feature_disabled",
                 "Marketplace is not enabled",
             ),
+            code @ ("requirements_incomplete"
+            | "already_submitted"
+            | "already_approved"
+            | "not_submittable"
+            | "not_reopenable"
+            | "not_rejectable"
+            | "not_suspendable"
+            | "already_suspended"
+            | "cannot_reject_approved"
+            | "not_invitable"
+            | "payout_in_flight"
+            | "duplicate_requirement"
+            | "unknown_requirement_kind"
+            | "submissions_not_accepted"
+            | "requirement_inactive"
+            | "file_required"
+            | "already_accepted"
+            | "already_rejected"
+            | "already_waived") => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "The seller request is invalid",
+            ),
             _ => Self::internal(),
         }
     }
@@ -591,9 +687,17 @@ impl ApiError {
             "invalid_credentials" => Self::invalid_credentials(),
             "invalid_token" => Self::invalid_token(),
             "validation_error" => {
-                let field = ["email", "password", "first_name", "last_name", "phone", "store_name", "country_code"]
-                    .into_iter()
-                    .find(|field| err.message.contains(field));
+                let field = [
+                    "email",
+                    "password",
+                    "first_name",
+                    "last_name",
+                    "phone",
+                    "store_name",
+                    "country_code",
+                ]
+                .into_iter()
+                .find(|field| err.message.contains(field));
                 match field {
                     Some(field) => Self::validation().with_field(field, err.message),
                     None => Self::validation(),
@@ -615,7 +719,11 @@ impl ApiError {
                 "refresh_in_progress",
                 "Refresh is already in progress",
             ),
-            "not_found" => Self::new(StatusCode::NOT_FOUND, "record_not_found", "Record was not found"),
+            "not_found" => Self::new(
+                StatusCode::NOT_FOUND,
+                "record_not_found",
+                "Record was not found",
+            ),
             "invitation_invalid" => Self::new(
                 StatusCode::CONFLICT,
                 "invitation_invalid",
@@ -759,7 +867,10 @@ impl IntoResponse for ApiError {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        if matches!(self.code, "idempotency_key_in_progress" | "concurrent_update") {
+        if matches!(
+            self.code,
+            "idempotency_key_in_progress" | "concurrent_update"
+        ) {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));

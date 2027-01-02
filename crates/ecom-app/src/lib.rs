@@ -342,7 +342,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let db = ecom_kernel::Db::new(pool.clone());
         let plugins = std::sync::Arc::new(host.plugins());
-        let ports = commerce_ports(db.clone(), plugins.clone());
+        let mut ports = commerce_ports(db.clone(), plugins.clone());
+        if config.features.marketplace {
+            ecom_api::enable_marketplace(&mut ports);
+        }
         let kernel = ecom_kernel::Kernel::with_ports(db.clone(), plugins, ports);
         kernel
             .ports
@@ -675,6 +678,20 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
         retry::prune_logs(&ctx.db, ctx.tenant()?)
             .await
             .map_err(|err| ecom_jobs::JobError::retry(err.message))
+    });
+    jobs.handle(ecom_marketplace::ENSURE_DEFAULTS, |ctx| async move {
+        let mut tx = ctx
+            .db
+            .begin(ctx.tenant()?)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.to_string()))?;
+        ecom_marketplace::ensure_defaults(&mut tx)
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.message))?;
+        tx.commit()
+            .await
+            .map_err(|err| ecom_jobs::JobError::retry(err.to_string()))?;
+        Ok(())
     });
     jobs
 }
