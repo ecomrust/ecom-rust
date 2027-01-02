@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 105] = [
+const TENANT_TABLES: [&str; 120] = [
     "channels",
     "markets",
     "outbox_events",
@@ -109,6 +109,21 @@ const TENANT_TABLES: [&str; 105] = [
     "catalog_quantity_rules",
     "price_lists",
     "channel_customer_groups",
+    "sellers",
+    "seller_translations",
+    "seller_requirements",
+    "seller_requirement_custom_fields",
+    "seller_requirement_submissions",
+    "commission_rates",
+    "commission_rate_values",
+    "commission_rules",
+    "commission_rule_products",
+    "commission_lines",
+    "seller_payouts",
+    "seller_transfers",
+    "order_groups",
+    "payment_splits",
+    "product_submissions",
 ];
 
 fn require_postgres_isolation() {
@@ -256,6 +271,15 @@ async fn seed_commerce_rows(
     let order_id = Uuid::now_v7();
     let line_id = Uuid::now_v7();
     let payment_method_id = Uuid::now_v7();
+    let payment_id = Uuid::now_v7();
+    let seller_id = Uuid::now_v7();
+    let seller_requirement_id = Uuid::now_v7();
+    let seller_requirement_submission_id = Uuid::now_v7();
+    let seller_custom_field_id = Uuid::now_v7();
+    let commission_rate_id = Uuid::now_v7();
+    let commission_rule_id = Uuid::now_v7();
+    let seller_payout_id = Uuid::now_v7();
+    let order_group_id = Uuid::now_v7();
     let store = store_id.to_string();
 
     let inserts = [
@@ -479,8 +503,7 @@ async fn seed_commerce_rows(
         ),
         format!(
             "INSERT INTO payments (id, store_id, cart_id, payment_method_id, amount, currency, created_at, updated_at) \
-             VALUES ('{}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{payment_method_id}'::uuid, 10.0000, 'USD', now(), now())",
-            Uuid::now_v7()
+             VALUES ('{payment_id}'::uuid, '{store}'::uuid, '{cart_id}'::uuid, '{payment_method_id}'::uuid, 10.0000, 'USD', now(), now())"
         ),
         format!(
             "INSERT INTO payment_captures (id, store_id, payment_id, amount, currency, status, created_at, updated_at) \
@@ -677,6 +700,78 @@ async fn seed_commerce_rows(
         format!(
             "INSERT INTO price_lists (id, store_id, name, catalog_id, created_at, updated_at) \
              VALUES ('{category_id}'::uuid, '{store}'::uuid, 'List {tag}', '{method_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO sellers (id, store_id, name, slug, created_at, updated_at) \
+             VALUES ('{seller_id}'::uuid, '{store}'::uuid, 'Seller {tag}', 'seller-{tag}', now(), now())"
+        ),
+        format!(
+            "INSERT INTO seller_translations (id, store_id, seller_id, locale, name, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{seller_id}'::uuid, 'fr', 'Vendeur {tag}', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO seller_requirements (id, store_id, kind, created_at, updated_at) \
+             VALUES ('{seller_requirement_id}'::uuid, '{store}'::uuid, 'required_custom_fields', now(), now())"
+        ),
+        format!(
+            "INSERT INTO custom_field_definitions (id, store_id, resource_type, namespace, key, label, field_type, created_at, updated_at) \
+             VALUES ('{seller_custom_field_id}'::uuid, '{store}'::uuid, 'seller', 'custom', 'vat_{tag}', 'VAT', 'short_text', now(), now())"
+        ),
+        format!(
+            "INSERT INTO seller_requirement_custom_fields (id, store_id, seller_requirement_id, custom_field_definition_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{seller_requirement_id}'::uuid, '{seller_custom_field_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO seller_requirement_submissions (id, store_id, seller_id, seller_requirement_id, created_at, updated_at) \
+             VALUES ('{seller_requirement_submission_id}'::uuid, '{store}'::uuid, '{seller_id}'::uuid, '{seller_requirement_id}'::uuid, now(), now())"
+        ),
+        format!(
+            "INSERT INTO commission_rates (id, store_id, name, kind, created_at, updated_at) \
+             VALUES ('{commission_rate_id}'::uuid, '{store}'::uuid, 'Default {tag}', 'percentage', now(), now())"
+        ),
+        format!(
+            "INSERT INTO commission_rate_values (id, store_id, commission_rate_id, currency, min_amount, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{commission_rate_id}'::uuid, 'USD', 0, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO commission_rules (id, store_id, commission_rate_id, kind, created_at, updated_at) \
+             VALUES ('{commission_rule_id}'::uuid, '{store}'::uuid, '{commission_rate_id}'::uuid, 'product', now(), now())"
+        ),
+        format!(
+            "INSERT INTO commission_rule_products (id, store_id, commission_rule_id, product_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{commission_rule_id}'::uuid, '{product_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO order_groups (id, store_id, number, currency, token_nonce, token_hash, created_at, updated_at) \
+             VALUES ('{order_group_id}'::uuid, '{store}'::uuid, 'G{tag}', 'USD', decode('aa', 'hex'), decode('{tag}{tag}77', 'hex'), now(), now())"
+        ),
+        format!(
+            "INSERT INTO payment_splits (id, store_id, payment_id, order_id, currency, authorized_amount, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{payment_id}'::uuid, '{order_id}'::uuid, 'USD', 10.0000, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO product_submissions (id, store_id, product_id, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{product_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO commission_lines (id, store_id, order_id, seller_id, target_type, line_item_id, kind, rate, basis, amount, total, currency, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{order_id}'::uuid, '{seller_id}'::uuid, 'line_item', '{line_id}'::uuid, 'percentage', 0, 10.0000, 1.0000, 1.0000, 'USD', now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO seller_payouts (id, store_id, seller_id, amount, currency, period_start, period_end, provider, transfers_count, created_at, updated_at) \
+             VALUES ('{seller_payout_id}'::uuid, '{store}'::uuid, '{seller_id}'::uuid, 5.0000, 'USD', now(), now(), 'ecom.payouts:system', 1, now(), now())"
+        ),
+        format!(
+            "INSERT INTO seller_transfers (id, store_id, seller_id, order_id, kind, amount, currency, settled_amount, settled_currency, provider, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, '{seller_id}'::uuid, '{order_id}'::uuid, 'earning', 5.0000, 'USD', 5.0000, 'USD', 'ecom.payouts:system', now(), now())",
+            Uuid::now_v7()
         ),
     ];
 

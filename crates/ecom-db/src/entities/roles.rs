@@ -8,6 +8,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub audience: String,
+    pub seller_id: Option<Uuid>,
     pub company_id: Option<Uuid>,
     pub name: String,
     pub permissions: Json,
