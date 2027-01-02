@@ -3,7 +3,7 @@ use ecom_test_support::{TestDb, seed_two_stores, test_dialect};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
-const TENANT_TABLES: [&str; 120] = [
+const TENANT_TABLES: [&str; 121] = [
     "channels",
     "markets",
     "outbox_events",
@@ -124,6 +124,7 @@ const TENANT_TABLES: [&str; 120] = [
     "order_groups",
     "payment_splits",
     "product_submissions",
+    "package_types",
 ];
 
 fn require_postgres_isolation() {
@@ -757,6 +758,11 @@ async fn seed_commerce_rows(
         format!(
             "INSERT INTO product_submissions (id, store_id, product_id, created_at, updated_at) \
              VALUES ('{}'::uuid, '{store}'::uuid, '{product_id}'::uuid, now(), now())",
+            Uuid::now_v7()
+        ),
+        format!(
+            "INSERT INTO package_types (id, store_id, name, kind, length, width, height, weight, is_default, created_at, updated_at) \
+             VALUES ('{}'::uuid, '{store}'::uuid, 'Box {tag}', 'box', 10, 10, 10, 1, false, now(), now())",
             Uuid::now_v7()
         ),
         format!(

@@ -376,10 +376,10 @@ fn plugin_stock_rows(answer: &serde_json::Value) -> Result<Vec<PluginStockRow>, 
 async fn default_location_id(tx: &Tx) -> Result<Option<Uuid>, WorkflowError> {
     let sql = match tx.dialect() {
         Dialect::Postgres => {
-            "SELECT id FROM stock_locations WHERE store_id = $1::uuid AND is_default AND deleted_at IS NULL"
+            "SELECT id FROM stock_locations WHERE store_id = $1::uuid AND is_default AND seller_id IS NULL AND deleted_at IS NULL"
         }
         Dialect::Sqlite => {
-            "SELECT id FROM stock_locations WHERE store_id = ? AND is_default AND deleted_at IS NULL"
+            "SELECT id FROM stock_locations WHERE store_id = ? AND is_default AND seller_id IS NULL AND deleted_at IS NULL"
         }
     };
     let row = tx
@@ -1456,6 +1456,33 @@ impl InventoryPort for Inventory {
 
     async fn release_seller(&self, tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
         release_seller_locations(tx, seller).await
+    }
+
+    async fn set_location_address(
+        &self,
+        tx: &mut Tx,
+        location: Uuid,
+        address: &ecom_kernel::ports::dto::LocationAddress,
+    ) -> Result<(), WorkflowError> {
+        sql::begin_write(tx).await?;
+        sql::exec(
+            tx,
+            "UPDATE stock_locations SET company = $3, address1 = $4, address2 = $5, city = $6, state_code = $7, state_name = $8, postal_code = $9, country_code = $10, phone = $11, updated_at = now() WHERE store_id = $1 AND id = $2 AND deleted_at IS NULL",
+            sql::args![
+                location,
+                address.company.clone(),
+                address.address1.clone(),
+                address.address2.clone(),
+                address.city.clone(),
+                address.state_code.clone(),
+                address.state_name.clone(),
+                address.postal_code.clone(),
+                address.country_code.clone(),
+                address.phone.clone(),
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn upsert_levels(&self, tx: &mut Tx, rows: &[LevelUpsert]) -> Result<u32, WorkflowError> {

@@ -135,6 +135,9 @@ async fn openapi_reports_3_1() {
         "/api/v1/admin/stock_levels/{id}",
         "/api/v1/admin/stock_movements",
         "/api/v1/admin/stock_reservations",
+        "/api/v1/admin/sellers",
+        "/api/v1/admin/sellers/{seller_id}/invitations/{id}/acceptance_link",
+        "/api/v1/admin/seller_requirements",
     ] {
         assert!(json["paths"][path].is_object(), "missing {path} in {json}");
     }
@@ -184,6 +187,11 @@ async fn openapi_reports_3_1() {
         "/api/v1/seller/auth/invitations/lookup",
         "/api/v1/seller/auth/invitations/accept",
         "/api/v1/seller/me",
+        "/api/v1/seller/profile",
+        "/api/v1/seller/onboarding",
+        "/api/v1/seller/onboarding/submit_for_review",
+        "/api/v1/seller/requirements/{requirement_id}/submissions",
+        "/api/v1/seller/requirement_submissions/{id}/download",
     ] {
         assert!(json["paths"][path].is_object(), "missing {path}");
     }

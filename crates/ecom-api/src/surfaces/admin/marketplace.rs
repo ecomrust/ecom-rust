@@ -29,6 +29,7 @@ pub struct SellerBody {
     pub cover_photo_file_id: Option<Uuid>,
     pub tax_remittance: Option<String>,
     pub billing_address: Option<AddressBody>,
+    pub returns_address: Option<AddressBody>,
     pub lock_version: Option<i32>,
 }
 
@@ -106,6 +107,7 @@ fn input(body: SellerBody) -> ecom_marketplace::SellerInput {
         cover_photo_file_id: body.cover_photo_file_id,
         tax_remittance: body.tax_remittance,
         billing_address: body.billing_address.map(address),
+        returns_address: body.returns_address.map(address),
         lock_version: body.lock_version,
     }
 }
@@ -118,6 +120,7 @@ fn fail(err: ecom_kernel::ports::dto::WorkflowError) -> ApiError {
     ApiError::from_workflow(err)
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_index(State(state): State<AppState>, req: Request) -> Reply {
     let tx = read(&state, req).await?;
     let data = ecom_marketplace::list(&tx).await.map_err(fail)?;
@@ -125,6 +128,7 @@ pub async fn sellers_index(State(state): State<AppState>, req: Request) -> Reply
     Ok(Json(json!({ "data": data })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_show(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -136,6 +140,7 @@ pub async fn sellers_show(
     Ok(Json(json!(seller)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_create(
     State(state): State<AppState>,
     req: Request,
@@ -148,6 +153,7 @@ pub async fn sellers_create(
     Ok((StatusCode::CREATED, Json(json!(seller))))
 }
 
+#[utoipa::path(patch, path = "/api/v1/admin/sellers/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_update(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -161,6 +167,7 @@ pub async fn sellers_update(
     Ok(Json(json!(seller)))
 }
 
+#[utoipa::path(delete, path = "/api/v1/admin/sellers/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_destroy(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -174,39 +181,71 @@ pub async fn sellers_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{id}/invite", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_invite(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     req: Request,
 ) -> Reply {
     let (mut tx, body): (Tx, InviteBody) = write_with(&state, req).await?;
-    let (seller, token) = ecom_marketplace::invite(&mut tx, id, &body.email, body.role_id)
+    let (seller, token, invitation) =
+        ecom_marketplace::invite(&mut tx, id, &body.email, body.role_id)
+            .await
+            .map_err(fail)?;
+    let sealed = state
+        .settings
+        .secrets
+        .seal(
+            tx.store_id(),
+            "invitations",
+            "token_ciphertext",
+            invitation,
+            token.as_bytes(),
+        )
+        .map_err(|_| ApiError::internal())?;
+    ecom_identity::sellers::save_invitation_ciphertext(&mut tx, invitation, sealed)
         .await
-        .map_err(fail)?;
+        .map_err(ApiError::from_identity)?;
     commit(tx).await?;
     let mut body = json!(seller);
     body["invitation_token"] = json!(token);
     Ok(Json(body))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{id}/approve", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_approve(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     req: Request,
 ) -> Reply {
     let (mut tx, body): (Tx, NoteBody) = write_optional(&state, req).await?;
-    let seller = ecom_marketplace::approve(
+    match ecom_marketplace::approve(
         &mut tx,
         &state.kernel.ports,
         id,
         body.override_requirements.unwrap_or(false),
     )
     .await
-    .map_err(fail)?;
-    commit(tx).await?;
-    Ok(Json(json!(seller)))
+    {
+        Ok(seller) => {
+            commit(tx).await?;
+            Ok(Json(json!(seller)))
+        }
+        Err(err) if err.code == "requirements_incomplete" => {
+            let checklist = ecom_marketplace::evaluate(&tx, &state.kernel.ports, id)
+                .await
+                .map_err(fail)?;
+            let _ = tx.rollback().await;
+            let mut api = fail(err);
+            api.details
+                .insert("requirements".into(), json!(checklist.requirements));
+            Err(api)
+        }
+        Err(err) => Err(fail(err)),
+    }
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{id}/reopen_onboarding", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_reopen(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -220,6 +259,7 @@ pub async fn sellers_reopen(
     Ok(Json(json!(seller)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{id}/reject", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_reject(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -234,6 +274,7 @@ pub async fn sellers_reject(
     Ok(Json(json!(seller)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{id}/suspend", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_suspend(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -248,6 +289,7 @@ pub async fn sellers_suspend(
     Ok(Json(json!(seller)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/onboarding", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn sellers_onboarding(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -261,6 +303,7 @@ pub async fn sellers_onboarding(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/requirement_submissions", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn submissions_index(
     State(state): State<AppState>,
     Path(seller): Path<Uuid>,
@@ -274,6 +317,7 @@ pub async fn submissions_index(
     Ok(Json(json!({ "data": data })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/requirement_submissions/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn submissions_show(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -287,6 +331,7 @@ pub async fn submissions_show(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{seller_id}/requirement_submissions", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn submissions_waive(
     State(state): State<AppState>,
     Path(seller): Path<Uuid>,
@@ -303,6 +348,7 @@ pub async fn submissions_waive(
     Ok((StatusCode::CREATED, Json(json!(data))))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{seller_id}/requirement_submissions/{id}/accept", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn submissions_accept(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -316,6 +362,7 @@ pub async fn submissions_accept(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{seller_id}/requirement_submissions/{id}/reject", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn submissions_reject(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -329,6 +376,7 @@ pub async fn submissions_reject(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/requirement_submissions/{id}/download", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn submissions_download(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -351,6 +399,7 @@ pub async fn submissions_download(
         .into_response())
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/team", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn team_index(
     State(state): State<AppState>,
     Path(seller): Path<Uuid>,
@@ -371,6 +420,7 @@ pub async fn team_index(
     })).collect::<Vec<_>>() })))
 }
 
+#[utoipa::path(delete, path = "/api/v1/admin/sellers/{seller_id}/team/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn team_destroy(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -384,6 +434,7 @@ pub async fn team_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/roles", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn roles_index(
     State(state): State<AppState>,
     Path(seller): Path<Uuid>,
@@ -399,6 +450,7 @@ pub async fn roles_index(
     })).collect::<Vec<_>>() })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/invitations", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn invitations_index(
     State(state): State<AppState>,
     Path(seller): Path<Uuid>,
@@ -414,6 +466,7 @@ pub async fn invitations_index(
     })).collect::<Vec<_>>() })))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/sellers/{seller_id}/invitations/{id}/resend", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn invitations_resend(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -421,6 +474,20 @@ pub async fn invitations_resend(
 ) -> Reply {
     let mut tx = write(&state, req).await?;
     let invitation = ecom_identity::sellers::resend_seller_invitation(&mut tx, seller, id)
+        .await
+        .map_err(ApiError::from_identity)?;
+    let sealed = state
+        .settings
+        .secrets
+        .seal(
+            tx.store_id(),
+            "invitations",
+            "token_ciphertext",
+            invitation.id,
+            invitation.token.as_bytes(),
+        )
+        .map_err(|_| ApiError::internal())?;
+    ecom_identity::sellers::save_invitation_ciphertext(&mut tx, invitation.id, sealed)
         .await
         .map_err(ApiError::from_identity)?;
     commit(tx).await?;
@@ -432,6 +499,34 @@ pub async fn invitations_resend(
     })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/sellers/{seller_id}/invitations/{id}/acceptance_link", responses((status = 200, description = "OK")), tag = "admin")]
+pub async fn invitations_acceptance_link(
+    State(state): State<AppState>,
+    Path((seller, id)): Path<(Uuid, Uuid)>,
+    req: Request,
+) -> Reply {
+    let tx = read(&state, req).await?;
+    let store = tx.store_id();
+    let sealed = ecom_identity::sellers::invitation_ciphertext(&tx, seller, id)
+        .await
+        .map_err(ApiError::from_identity)?;
+    commit(tx).await?;
+    let token = state
+        .settings
+        .secrets
+        .open(store, "invitations", "token_ciphertext", id, &sealed)
+        .map_err(|_| ApiError::internal())?;
+    let token = String::from_utf8(token).map_err(|_| ApiError::internal())?;
+    let base = state.settings.public_url.trim_end_matches('/');
+    let acceptance_url = if base.is_empty() {
+        format!("/seller/invitations/accept?token={token}")
+    } else {
+        format!("{base}/seller/invitations/accept?token={token}")
+    };
+    Ok(Json(json!({ "acceptance_url": acceptance_url })))
+}
+
+#[utoipa::path(delete, path = "/api/v1/admin/sellers/{seller_id}/invitations/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn invitations_destroy(
     State(state): State<AppState>,
     Path((seller, id)): Path<(Uuid, Uuid)>,
@@ -445,6 +540,7 @@ pub async fn invitations_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/seller_requirements", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn requirements_index(State(state): State<AppState>, req: Request) -> Reply {
     let tx = read(&state, req).await?;
     let data = ecom_marketplace::list_requirements(&tx)
@@ -454,6 +550,7 @@ pub async fn requirements_index(State(state): State<AppState>, req: Request) -> 
     Ok(Json(json!({ "data": data })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/seller_requirements/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn requirements_show(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -465,6 +562,7 @@ pub async fn requirements_show(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/seller_requirements/types", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn requirements_types(State(state): State<AppState>, req: Request) -> Reply {
     let tx = read(&state, req).await?;
     commit(tx).await?;
@@ -485,6 +583,7 @@ pub async fn requirements_types(State(state): State<AppState>, req: Request) -> 
     ]})))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/seller_requirements", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn requirements_create(
     State(state): State<AppState>,
     req: Request,
@@ -508,6 +607,7 @@ pub async fn requirements_create(
     Ok((StatusCode::CREATED, Json(json!(data))))
 }
 
+#[utoipa::path(patch, path = "/api/v1/admin/seller_requirements/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn requirements_update(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -533,6 +633,7 @@ pub async fn requirements_update(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(delete, path = "/api/v1/admin/seller_requirements/{id}", responses((status = 200, description = "OK")), tag = "admin")]
 pub async fn requirements_destroy(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,

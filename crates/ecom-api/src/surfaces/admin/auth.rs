@@ -234,6 +234,18 @@ pub async fn setup(
     let result = ecom_identity::consume_setup(&state.db, &state.keys, input)
         .await
         .map_err(ApiError::from_identity)?;
+    if state.settings.marketplace {
+        let ctx = TenantContext::new(result.store_id, format!("user:{}", result.user_id));
+        let mut tx = state
+            .db
+            .begin(&ctx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        ecom_marketplace::ensure_defaults(&mut tx)
+            .await
+            .map_err(ApiError::from_workflow)?;
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+    }
     let login = LoginResult {
         access_token: result.access_token,
         refresh_token: result.refresh_token,

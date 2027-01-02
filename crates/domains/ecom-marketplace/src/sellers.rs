@@ -6,6 +6,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::onboarding::{blocking, evaluate};
+use crate::requirements::ensure_defaults;
 use crate::sql::{self, Res, args, exec, one};
 
 #[derive(Clone, Debug, Serialize)]
@@ -44,6 +45,7 @@ pub struct SellerInput {
     pub cover_photo_file_id: Option<Uuid>,
     pub tax_remittance: Option<String>,
     pub billing_address: Option<AddressInput>,
+    pub returns_address: Option<AddressInput>,
     pub lock_version: Option<i32>,
 }
 
@@ -59,6 +61,7 @@ pub struct ProfileUpdate {
     pub square_logo_file_id: Option<Uuid>,
     pub cover_photo_file_id: Option<Uuid>,
     pub billing_address: Option<AddressInput>,
+    pub returns_address: Option<AddressInput>,
     pub accept_terms: Option<bool>,
     pub lock_version: Option<i32>,
 }
@@ -241,9 +244,14 @@ pub async fn create(tx: &mut Tx, ports: &Ports, input: SellerInput) -> Res<Selle
     ecom_identity::sellers::seed_seller_roles(tx, id)
         .await
         .map_err(|err| WorkflowError::new(err.code, err.message))?;
+    ensure_defaults(tx).await?;
     let location = ports
         .inventory
         .ensure_default_location(tx, Some(id), &name)
+        .await?;
+    ports
+        .fulfillment
+        .ensure_default_package(tx, Some(id))
         .await?;
     if let Some(address) = input.billing_address {
         let address_id = ports
@@ -256,7 +264,9 @@ pub async fn create(tx: &mut Tx, ports: &Ports, input: SellerInput) -> Res<Selle
             args![id, address_id],
         )
         .await?;
-        let _ = location;
+    }
+    if let Some(address) = input.returns_address {
+        write_returns_address(tx, ports, location, &address).await?;
     }
     claim_image(tx, ports, input.logo_file_id).await?;
     claim_image(tx, ports, input.square_logo_file_id).await?;
@@ -311,6 +321,7 @@ pub async fn update_profile(
         square_logo_file_id: input.square_logo_file_id,
         cover_photo_file_id: input.cover_photo_file_id,
         billing_address: input.billing_address,
+        returns_address: input.returns_address,
         ..SellerInput::default()
     };
     apply_fields(
@@ -381,8 +392,41 @@ async fn apply_fields(
         )
         .await?;
     }
+    if let Some(address) = input.returns_address.clone() {
+        let location = ports
+            .inventory
+            .ensure_default_location(tx, Some(id), &current.name)
+            .await?;
+        write_returns_address(tx, ports, location, &address).await?;
+    }
     claim_image(tx, ports, input.logo_file_id).await?;
     Ok(())
+}
+
+async fn write_returns_address(
+    tx: &mut Tx,
+    ports: &Ports,
+    location: Uuid,
+    address: &AddressInput,
+) -> Res<()> {
+    ports
+        .inventory
+        .set_location_address(
+            tx,
+            location,
+            &ecom_kernel::ports::dto::LocationAddress {
+                company: address.company.clone(),
+                address1: address.address1.clone(),
+                address2: address.address2.clone(),
+                city: Some(address.city.clone()),
+                state_code: address.state_code.clone(),
+                state_name: address.state_name.clone(),
+                postal_code: address.postal_code.clone(),
+                country_code: Some(address.country_code.clone()),
+                phone: address.phone.clone(),
+            },
+        )
+        .await
 }
 
 pub async fn invite(
@@ -390,7 +434,7 @@ pub async fn invite(
     id: Uuid,
     email: &str,
     role_id: Option<Uuid>,
-) -> Res<(Seller, String)> {
+) -> Res<(Seller, String, Uuid)> {
     let current = lock(tx, id).await?;
     if current.status != "pending" && current.status != "invited" {
         return Err(WorkflowError::new(
@@ -414,7 +458,7 @@ pub async fn invite(
     )
     .await?;
     emit(tx, "invited", id).await?;
-    Ok((get(tx, id, false).await?, invitation.token))
+    Ok((get(tx, id, false).await?, invitation.token, invitation.id))
 }
 
 pub async fn start_onboarding(tx: &mut Tx, id: Uuid) -> Res<()> {
@@ -459,7 +503,7 @@ pub async fn submit_for_review(tx: &mut Tx, ports: &Ports, id: Uuid) -> Res<crat
         }
     }
     let checklist = evaluate(tx, ports, id).await?;
-    if blocking(&checklist) {
+    if checklist.total == 0 || blocking(&checklist) {
         return Err(WorkflowError::new(
             "requirements_incomplete",
             "onboarding requirements are incomplete",
@@ -506,7 +550,7 @@ pub async fn approve(
     }
     if !reinstating {
         let checklist = evaluate(tx, ports, id).await?;
-        if blocking(&checklist) && !override_requirements {
+        if (checklist.total == 0 || blocking(&checklist)) && !override_requirements {
             return Err(WorkflowError::new(
                 "requirements_incomplete",
                 "onboarding requirements are incomplete",
@@ -626,9 +670,10 @@ pub async fn delete(tx: &mut Tx, ports: &Ports, id: Uuid) -> Res<()> {
         args![id],
     )
     .await?;
+    let mut paths = Vec::new();
     for row in files {
         if let Some(file) = sql::opt_id(tx, &row, "file_id")? {
-            let _ = ports.file.claim(tx, file).await;
+            paths.push(ports.file.remove(tx, file).await?);
         }
     }
     exec(
@@ -643,5 +688,9 @@ pub async fn delete(tx: &mut Tx, ports: &Ports, id: Uuid) -> Res<()> {
         args![id],
     )
     .await?;
-    emit(tx, "deleted", id).await
+    emit(tx, "deleted", id).await?;
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
 }

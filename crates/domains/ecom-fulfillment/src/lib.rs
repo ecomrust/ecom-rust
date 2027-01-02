@@ -4,6 +4,7 @@ mod calculator;
 mod config;
 mod digital;
 mod fulfill;
+mod packages;
 mod pickup;
 mod quoting;
 mod returns;
@@ -188,9 +189,13 @@ impl FulfillmentPort for Fulfillment {
 
     async fn default_package_type(
         &self,
-        _tx: &Tx,
-        _seller: Option<Uuid>,
+        tx: &Tx,
+        seller: Option<Uuid>,
     ) -> Result<Option<ecom_kernel::ports::dto::PackageTypeInfo>> {
-        Ok(None)
+        packages::default_package_type(tx, seller).await
+    }
+
+    async fn ensure_default_package(&self, tx: &mut Tx, seller: Option<Uuid>) -> Result<()> {
+        packages::ensure_default_package(tx, seller).await
     }
 }

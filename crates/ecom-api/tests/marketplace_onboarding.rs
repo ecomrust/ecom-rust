@@ -2,8 +2,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use ecom_api::{AppState, ServerSettings, build_router};
-use ecom_identity::{AuthKeys, SetupInput, consume_setup, issue_setup_token};
-use ecom_kernel::{Db, TenantContext};
+use ecom_identity::{AuthKeys, issue_setup_token};
+use ecom_kernel::Db;
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -49,35 +49,53 @@ async fn shop(email: &str) -> Shop {
     let db = Db::new(test_db.db().clone());
     let keys = AuthKeys::generate().unwrap();
     let token = issue_setup_token(&db, &keys).await.unwrap();
-    let setup = consume_setup(
-        &db,
-        &keys,
-        SetupInput {
-            setup_token: token,
-            email: email.into(),
-            password: "correct-horse".into(),
-            first_name: "Ada".into(),
-            last_name: "Lovelace".into(),
-            store_name: "Northwind".into(),
-            country_code: "US".into(),
-        },
-    )
-    .await
-    .unwrap();
-    let files = std::env::temp_dir().join(format!("ecom-marketplace-{}", setup.store_id));
+    let files = std::env::temp_dir().join(format!("ecom-marketplace-{email}"));
     let state = AppState::commerce(db.clone(), keys, files).with_marketplace();
     let settings = ServerSettings {
         marketplace: true,
         ..(*state.settings).clone()
     };
-    let ctx = TenantContext::new(setup.store_id, "test");
-    let mut tx = db.begin(&ctx).await.unwrap();
-    ecom_marketplace::ensure_defaults(&mut tx).await.unwrap();
-    tx.commit().await.unwrap();
+    let app = build_router(state.with_settings(settings));
+    let (status, setup) = call(
+        &app,
+        "POST",
+        "/api/v1/admin/auth/setup",
+        &[],
+        Some(json!({
+            "setup_token": token,
+            "email": email,
+            "password": "correct-horse",
+            "first_name": "Ada",
+            "last_name": "Lovelace",
+            "store_name": "Northwind",
+            "country_code": "US"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{setup}");
+    let admin = setup["access_token"].as_str().unwrap().to_string();
+    let store_id = Uuid::parse_str(setup["stores"][0]["id"].as_str().unwrap()).unwrap();
+    let (status, requirements) = call(
+        &app,
+        "GET",
+        "/api/v1/admin/seller_requirements",
+        &[
+            ("authorization", bearer(&admin)),
+            ("x-ecom-store-id", store_id.to_string()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{requirements}");
+    assert_eq!(
+        requirements["data"].as_array().map(Vec::len),
+        Some(7),
+        "{requirements}"
+    );
     Shop {
         _db: test_db,
-        app: build_router(state.with_settings(settings)),
-        store_id: setup.store_id,
+        app,
+        store_id,
     }
 }
 
@@ -108,7 +126,14 @@ async fn seller_submits_staff_approves_and_cross_seller_read_is_refused() {
             ("authorization", bearer(&admin)),
             ("x-ecom-store-id", store.clone()),
         ],
-        Some(json!({"name": "Ada"})),
+        Some(json!({
+            "name": "Ada",
+            "returns_address": {
+                "address1": "1 Market St",
+                "city": "Austin",
+                "country_code": "US"
+            }
+        })),
     )
     .await;
     assert_eq!(status, 201, "{created}");
@@ -127,6 +152,37 @@ async fn seller_submits_staff_approves_and_cross_seller_read_is_refused() {
     .await;
     assert_eq!(status, 200, "{invited}");
     let token = invited["invitation_token"].as_str().unwrap().to_string();
+    let (status, invitations) = call(
+        &shop.app,
+        "GET",
+        &format!("/api/v1/admin/sellers/{seller_id}/invitations"),
+        &[
+            ("authorization", bearer(&admin)),
+            ("x-ecom-store-id", store.clone()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{invitations}");
+    let invitation_id = invitations["data"][0]["id"].as_str().unwrap();
+    let (status, link) = call(
+        &shop.app,
+        "GET",
+        &format!("/api/v1/admin/sellers/{seller_id}/invitations/{invitation_id}/acceptance_link"),
+        &[
+            ("authorization", bearer(&admin)),
+            ("x-ecom-store-id", store.clone()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{link}");
+    assert!(
+        link["acceptance_url"]
+            .as_str()
+            .is_some_and(|url| url.contains(&token)),
+        "{link}"
+    );
 
     let (status, accepted) = call(
         &shop.app,
@@ -156,6 +212,41 @@ async fn seller_submits_staff_approves_and_cross_seller_read_is_refused() {
     )
     .await;
     assert_eq!(status, 200, "{checklist}");
+    let package = checklist["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["kind"] == "package_type")
+        .unwrap();
+    assert_eq!(package["status"], "complete", "{checklist}");
+    let returns = checklist["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["kind"] == "returns_address")
+        .unwrap();
+    assert_eq!(returns["status"], "complete", "{checklist}");
+
+    let (status, refused) = call(
+        &shop.app,
+        "POST",
+        "/api/v1/seller/onboarding/submit_for_review",
+        &[
+            ("authorization", bearer(&seller_token)),
+            ("x-ecom-seller-id", seller_id.clone()),
+        ],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "requirements_incomplete");
+    assert!(
+        refused["error"]["details"]["requirements"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{refused}"
+    );
+
     for line in checklist["requirements"]
         .as_array()
         .cloned()

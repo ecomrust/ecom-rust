@@ -80,7 +80,9 @@ fn statement(tx: &Tx, sql: &str, args: Vec<Arg>) -> Result<Statement> {
         Dialect::Postgres => sql.to_string(),
         Dialect::Sqlite => sql
             .replace("now()", "datetime('now')")
-            .replace("::text", ""),
+            .replace("::text", "")
+            .replace("CAST($5 AS numeric)", "$5")
+            .replace("CAST($6 AS numeric)", "$6"),
     };
     let params: Vec<Arg> = std::iter::once(tx.store_id().into()).chain(args).collect();
     let mut parts = source.split('$');

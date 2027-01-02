@@ -47,6 +47,7 @@ mod m20270101_000106_channel_customer_groups;
 mod m20270102_000107_list_price_unique;
 mod m20270102_000108_marketplace;
 mod m20270102_000109_marketplace_links;
+mod m20270102_000110_package_types;
 
 use sea_orm_migration::prelude::*;
 use sha2::{Digest, Sha256};
@@ -106,6 +107,7 @@ const MIGRATION_SOURCES: &[&str] = &[
     include_str!("m20270102_000107_list_price_unique.rs"),
     include_str!("m20270102_000108_marketplace.rs"),
     include_str!("m20270102_000109_marketplace_links.rs"),
+    include_str!("m20270102_000110_package_types.rs"),
 ];
 
 /// Identifies the migration set a template database was built from.
@@ -183,6 +185,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270102_000107_list_price_unique::Migration),
             Box::new(m20270102_000108_marketplace::Migration),
             Box::new(m20270102_000109_marketplace_links::Migration),
+            Box::new(m20270102_000110_package_types::Migration),
         ]
     }
 }

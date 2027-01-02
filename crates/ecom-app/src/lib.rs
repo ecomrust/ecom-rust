@@ -679,7 +679,11 @@ pub fn job_handlers(kernel: &ecom_kernel::Kernel, config: &JobsConfig) -> ecom_j
             .await
             .map_err(|err| ecom_jobs::JobError::retry(err.message))
     });
-    jobs.handle(ecom_marketplace::ENSURE_DEFAULTS, |ctx| async move {
+    let marketplace = kernel.ports.seller.is_some();
+    jobs.handle(ecom_marketplace::ENSURE_DEFAULTS, move |ctx| async move {
+        if !marketplace {
+            return Ok(());
+        }
         let mut tx = ctx
             .db
             .begin(ctx.tenant()?)

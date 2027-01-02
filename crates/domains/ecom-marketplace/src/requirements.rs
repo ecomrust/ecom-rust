@@ -260,6 +260,23 @@ pub async fn ensure_defaults(tx: &mut Tx) -> Res<()> {
         args!["marketplace-default"],
     )
     .await?;
+    // Package types live in fulfillment; the seeder writes the store default directly
+    // so a store created before this job still has a completable package_type step.
+    let package = one(
+        tx,
+        "SELECT id FROM package_types WHERE store_id = $1 AND seller_id IS NULL AND is_default = $2",
+        args![true],
+    )
+    .await?;
+    if package.is_none() {
+        exec(
+            tx,
+            "INSERT INTO package_types (id, store_id, name, kind, length, width, height, dimensions_unit, weight, weight_unit, is_default, metadata, created_at, updated_at) \
+             VALUES ($2, $1, 'Default', 'box', 10, 10, 10, 'cm', 1, 'kg', $3, '{}', now(), now())",
+            args![Uuid::now_v7(), true],
+        )
+        .await?;
+    }
     if rate.is_none() {
         let position = one(
             tx,

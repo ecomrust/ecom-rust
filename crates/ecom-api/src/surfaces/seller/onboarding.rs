@@ -25,6 +25,7 @@ pub struct ProfileBody {
     pub square_logo_file_id: Option<Uuid>,
     pub cover_photo_file_id: Option<Uuid>,
     pub billing_address: Option<AddressBody>,
+    pub returns_address: Option<AddressBody>,
     pub accept_terms: Option<bool>,
     pub lock_version: Option<i32>,
 }
@@ -75,6 +76,7 @@ fn address(body: AddressBody) -> AddressInput {
     }
 }
 
+#[utoipa::path(get, path = "/api/v1/seller/profile", responses((status = 200, description = "OK")), tag = "seller")]
 pub async fn profile_show(
     State(state): State<AppState>,
     req: Request,
@@ -93,6 +95,7 @@ pub async fn profile_show(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(patch, path = "/api/v1/seller/profile", responses((status = 200, description = "OK")), tag = "seller")]
 pub async fn profile_update(
     State(state): State<AppState>,
     req: Request,
@@ -123,6 +126,7 @@ pub async fn profile_update(
             square_logo_file_id: body.square_logo_file_id,
             cover_photo_file_id: body.cover_photo_file_id,
             billing_address: body.billing_address.map(address),
+            returns_address: body.returns_address.map(address),
             accept_terms: body.accept_terms,
             lock_version: body.lock_version,
         },
@@ -133,6 +137,7 @@ pub async fn profile_update(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(get, path = "/api/v1/seller/onboarding", responses((status = 200, description = "OK")), tag = "seller")]
 pub async fn onboarding_show(
     State(state): State<AppState>,
     req: Request,
@@ -151,6 +156,7 @@ pub async fn onboarding_show(
     Ok(Json(json!(data)))
 }
 
+#[utoipa::path(post, path = "/api/v1/seller/onboarding/submit_for_review", responses((status = 200, description = "OK")), tag = "seller")]
 pub async fn onboarding_submit(
     State(state): State<AppState>,
     req: Request,
@@ -163,13 +169,26 @@ pub async fn onboarding_submit(
         .begin(&ctx)
         .await
         .map_err(|_| ApiError::internal())?;
-    let data = ecom_marketplace::submit_for_review(&mut tx, &state.kernel.ports, seller)
-        .await
-        .map_err(ApiError::from_workflow)?;
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(json!(data)))
+    match ecom_marketplace::submit_for_review(&mut tx, &state.kernel.ports, seller).await {
+        Ok(data) => {
+            tx.commit().await.map_err(|_| ApiError::internal())?;
+            Ok(Json(json!(data)))
+        }
+        Err(err) if err.code == "requirements_incomplete" => {
+            let checklist = ecom_marketplace::evaluate(&tx, &state.kernel.ports, seller)
+                .await
+                .map_err(ApiError::from_workflow)?;
+            let _ = tx.rollback().await;
+            let mut api = ApiError::from_workflow(err);
+            api.details
+                .insert("requirements".into(), json!(checklist.requirements));
+            Err(api)
+        }
+        Err(err) => Err(ApiError::from_workflow(err)),
+    }
 }
 
+#[utoipa::path(post, path = "/api/v1/seller/requirements/{requirement_id}/submissions", responses((status = 200, description = "OK")), tag = "seller")]
 pub async fn submission_create(
     State(state): State<AppState>,
     Path(requirement): Path<Uuid>,
@@ -212,6 +231,7 @@ pub async fn submission_create(
     Ok((StatusCode::CREATED, Json(json!(data))))
 }
 
+#[utoipa::path(get, path = "/api/v1/seller/requirement_submissions/{id}/download", responses((status = 200, description = "OK")), tag = "seller")]
 pub async fn submission_download(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,

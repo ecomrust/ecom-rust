@@ -11,9 +11,11 @@ use crate::ports::FilePort;
 use crate::tx::{Db, Tx};
 use crate::TenantContext;
 
-const MAX_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// The largest private file an upload accepts.
-pub const PRIVATE_MAX_BYTES: u64 = 6 * 1024 * 1024;
+pub const PRIVATE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// Digital assets stay at the previous private cap.
+pub const DIGITAL_MAX_BYTES: u64 = 6 * 1024 * 1024;
 /// Seconds a signed private file URL stays valid.
 pub const PRIVATE_URL_TTL: i64 = 300;
 /// The largest CSV an import upload accepts.
@@ -535,6 +537,28 @@ impl FilePort for LocalFiles {
         let (info, _) = self.csv_file(tx, id).await?;
         attach(tx, id).await?;
         Ok(info)
+    }
+
+    async fn remove(&self, tx: &mut Tx, id: Uuid) -> Result<PathBuf, WorkflowError> {
+        let (_, storage_key, _) = load_file(tx, id).await?;
+        let dialect = tx.dialect();
+        let sql = match dialect {
+            ecom_db::Dialect::Postgres => {
+                "UPDATE files SET deleted_at = now(), updated_at = now() WHERE store_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL"
+            }
+            ecom_db::Dialect::Sqlite => {
+                "UPDATE files SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE store_id = ? AND id = ? AND deleted_at IS NULL"
+            }
+        };
+        tx.conn()
+            .execute_raw(Statement::from_sql_and_values(
+                backend(dialect),
+                sql,
+                [uuid_val(dialect, tx.store_id()), uuid_val(dialect, id)],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(self.path_for(&storage_key))
     }
 
     async fn remove_csv(&self, tx: &mut Tx, id: Uuid) -> Result<PathBuf, WorkflowError> {

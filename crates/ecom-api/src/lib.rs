@@ -1519,6 +1519,11 @@ pub fn build_router(state: AppState) -> Router {
                 Access::Permission(PermissionKey::from_static("write_sellers")),
                 surfaces::admin::marketplace::invitations_resend,
             )
+            .get(
+                "/sellers/{seller_id}/invitations/{id}/acceptance_link",
+                Access::Permission(PermissionKey::from_static("write_sellers")),
+                surfaces::admin::marketplace::invitations_acceptance_link,
+            )
             .delete(
                 "/sellers/{seller_id}/invitations/{id}",
                 Access::Permission(PermissionKey::from_static("write_sellers")),

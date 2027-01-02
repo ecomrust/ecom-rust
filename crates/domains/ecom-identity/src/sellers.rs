@@ -362,7 +362,7 @@ pub async fn accept_seller_invitation(
     .await?;
     tenant_sql::exec(
         &tx,
-        "UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now() \
+        "UPDATE invitations SET status = 'accepted', accepted_at = now(), token_ciphertext = NULL, updated_at = now() \
          WHERE store_id = $1 AND id = $2",
         args![found.id],
     )
@@ -821,6 +821,41 @@ pub async fn resend_seller_invitation(
     })
 }
 
+pub async fn save_invitation_ciphertext(
+    tx: &mut Tx,
+    invitation: Uuid,
+    ciphertext: Vec<u8>,
+) -> Result<(), IdentityError> {
+    tenant_sql::begin_write(tx, "invitations").await?;
+    tenant_sql::exec(
+        tx,
+        "UPDATE invitations SET token_ciphertext = $3, updated_at = now() WHERE store_id = $1 AND id = $2",
+        args![invitation, ciphertext],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn invitation_ciphertext(
+    tx: &Tx,
+    seller: Uuid,
+    invitation: Uuid,
+) -> Result<Vec<u8>, IdentityError> {
+    let row = tenant_sql::one(
+        tx,
+        "SELECT token_ciphertext, status FROM invitations WHERE store_id = $1 AND id = $2 AND audience = 'seller' AND seller_id = $3",
+        args![invitation, seller],
+    )
+    .await?
+    .ok_or_else(|| IdentityError::new("not_found", "invitation was not found"))?;
+    let status: String = tenant_sql::get(&row, "status")?;
+    if status != "pending" {
+        return Err(IdentityError::new("not_found", "invitation was not found"));
+    }
+    tenant_sql::get::<Option<Vec<u8>>>(&row, "token_ciphertext")?
+        .ok_or_else(|| IdentityError::new("not_found", "invitation token is unavailable"))
+}
+
 pub async fn revoke_seller_invitation(
     tx: &mut Tx,
     seller: Uuid,
@@ -830,7 +865,7 @@ pub async fn revoke_seller_invitation(
     seller_invitation(tx, seller, invitation).await?;
     tenant_sql::exec(
         tx,
-        "UPDATE invitations SET status = 'revoked', updated_at = now() WHERE store_id = $1 AND id = $2 AND status = 'pending'",
+        "UPDATE invitations SET status = 'revoked', token_ciphertext = NULL, updated_at = now() WHERE store_id = $1 AND id = $2 AND status = 'pending'",
         args![invitation],
     )
     .await?;

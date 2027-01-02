@@ -215,7 +215,7 @@ async fn csv_upload_over_limit() {
     assert_eq!(status, 413, "{out}");
     assert!(shop.stored().is_empty());
     assert_eq!(shop.count("files", "id IS NOT NULL").await, 0);
-    let (status, _) = shop.post_body("/files", sized(6 * 1024 * 1024 + 1)).await;
+    let (status, _) = shop.post_body("/files", sized(10 * 1024 * 1024 + 64 * 1024 + 1)).await;
     assert_eq!(status, 413);
 }
 

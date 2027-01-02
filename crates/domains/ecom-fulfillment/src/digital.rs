@@ -144,7 +144,7 @@ pub async fn create_digital_asset(
     .await?
     .ok_or_else(|| WorkflowError::invalid("variant_id", "is not a variant of this product"))?;
     let file = ports.file.claim_private(tx, input.file_id).await?;
-    if file.byte_size > ecom_kernel::files::PRIVATE_MAX_BYTES {
+    if file.byte_size > ecom_kernel::files::DIGITAL_MAX_BYTES {
         return Err(WorkflowError::new("file_too_large", "file is too large"));
     }
     let id = Uuid::now_v7();

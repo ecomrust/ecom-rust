@@ -107,11 +107,11 @@ fn png(len: usize) -> Vec<u8> {
 #[tokio::test]
 async fn private_digital_upload_limit() {
     let shop = Shop::new().await;
-    let full = vec![b'a'; 6 * MIB];
+    let full = vec![b'a'; 20 * MIB];
     let (status, file) = shop.upload("/files?visibility=private", "guide.pdf", "Application/PDF; x=1", &full).await;
     assert_eq!(status, 201, "{file}");
     assert_eq!(file["content_type"], "application/pdf");
-    assert_eq!(file["byte_size"], 6 * MIB);
+    assert_eq!(file["byte_size"], 20 * MIB);
     let id = file["id"].as_str().unwrap();
 
     let (status, link) = shop.download(id).await;
@@ -126,7 +126,7 @@ async fn private_digital_upload_limit() {
     assert_eq!(headers["content-disposition"], "attachment; filename=\"guide.pdf\"");
     assert_eq!(headers["x-content-type-options"], "nosniff");
 
-    let over = vec![b'a'; 6 * MIB + 1];
+    let over = vec![b'a'; 20 * MIB + 1];
     assert_eq!(shop.upload("/files?visibility=private", "big.pdf", "application/pdf", &over).await.0, 413);
     assert_eq!(shop.upload("/files?visibility=secret", "a.pdf", "application/pdf", b"x").await.0, 422);
     assert_eq!(shop.upload("/files?visibility=private", "a", "not a type", b"x").await.0, 422);
@@ -150,11 +150,11 @@ async fn private_digital_upload_limit() {
 #[tokio::test]
 async fn image_limit_unchanged() {
     let shop = Shop::new().await;
-    let (status, image) = shop.upload("/files", "a.png", "image/png", &png(5 * MIB)).await;
+    let (status, image) = shop.upload("/files", "a.png", "image/png", &png(10 * MIB)).await;
     assert_eq!(status, 201, "{image}");
     assert_eq!(shop.download(image["id"].as_str().unwrap()).await.0, 404);
-    assert_eq!(shop.upload("/files", "b.png", "image/png", &png(5 * MIB + 1)).await.0, 413);
-    assert_eq!(shop.upload("/files", "c.png", "image/png", &png(6 * MIB)).await.0, 413);
+    assert_eq!(shop.upload("/files", "b.png", "image/png", &png(10 * MIB + 1)).await.0, 413);
+    assert_eq!(shop.upload("/files", "c.png", "image/png", &png(11 * MIB)).await.0, 413);
     assert_eq!(shop.upload("/files", "d.pdf", "application/pdf", b"%PDF").await.0, 422);
 }
 

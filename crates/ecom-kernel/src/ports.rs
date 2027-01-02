@@ -1150,6 +1150,16 @@ pub trait InventoryPort: Send + Sync {
         let _ = (tx, seller);
         Err(missing("InventoryPort"))
     }
+    /// Write the address stored on a stock location.
+    async fn set_location_address(
+        &self,
+        tx: &mut Tx,
+        location: Uuid,
+        address: &dto::LocationAddress,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, location, address);
+        Err(missing("InventoryPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1883,6 +1893,15 @@ pub trait FulfillmentPort: Send + Sync {
         let _ = (tx, seller);
         Err(missing("FulfillmentPort"))
     }
+    /// Create the default package type for the store, or for `seller` when set.
+    async fn ensure_default_package(
+        &self,
+        tx: &mut Tx,
+        seller: Option<Uuid>,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, seller);
+        Err(missing("FulfillmentPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -2019,6 +2038,11 @@ pub trait FilePort: Send + Sync {
     }
     /// Delete a CSV file. The caller unlinks the returned path after commit.
     async fn remove_csv(&self, tx: &mut Tx, id: Uuid) -> Result<std::path::PathBuf, WorkflowError> {
+        let _ = (tx, id);
+        Err(missing("FilePort"))
+    }
+    /// Soft-delete a file and return its path so the caller can unlink it after commit.
+    async fn remove(&self, tx: &mut Tx, id: Uuid) -> Result<std::path::PathBuf, WorkflowError> {
         let _ = (tx, id);
         Err(missing("FilePort"))
     }

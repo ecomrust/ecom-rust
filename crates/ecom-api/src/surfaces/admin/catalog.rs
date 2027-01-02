@@ -636,7 +636,7 @@ pub async fn categories_create(
     ))
 }
 
-#[utoipa::path(post, path = "/api/v1/admin/files", params(("visibility" = Option<String>, Query, description = "public for images, or private for a downloadable file of up to 6 MiB")), responses((status = 201, description = "File uploaded")), tag = "admin")]
+#[utoipa::path(post, path = "/api/v1/admin/files", params(("visibility" = Option<String>, Query, description = "public for images up to 10 MiB, or private for a downloadable file of up to 20 MiB")), responses((status = 201, description = "File uploaded")), tag = "admin")]
 pub async fn files_upload(
     State(state): State<AppState>,
     req: axum::extract::Request,

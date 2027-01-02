@@ -2268,9 +2268,23 @@ impl CatalogDomainPort for Catalog {
 
     async fn release_seller(&self, tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
         begin_write(tx, "products").await?;
+        let lock = match tx.dialect() {
+            Dialect::Postgres => " FOR UPDATE",
+            Dialect::Sqlite => "",
+        };
         let rows = all(
             tx,
-            "SELECT id FROM products WHERE store_id = $1 AND seller_id = $2 AND deleted_at IS NULL ORDER BY id FOR UPDATE",
+            &format!(
+                "SELECT id FROM products WHERE store_id = $1 AND seller_id = $2 AND deleted_at IS NULL ORDER BY id{lock}"
+            ),
+            args![seller],
+        )
+        .await?;
+        let _variants = all(
+            tx,
+            &format!(
+                "SELECT id FROM variants WHERE store_id = $1 AND seller_id = $2 AND deleted_at IS NULL ORDER BY id{lock}"
+            ),
             args![seller],
         )
         .await?;

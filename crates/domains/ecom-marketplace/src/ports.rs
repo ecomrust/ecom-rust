@@ -15,12 +15,18 @@ use crate::sql::{self, args};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Marketplace;
 
-fn info(seller: crate::Seller) -> SellerInfo {
-    let sellable = seller.status == "approved"
-        && seller
-            .holiday_mode_until
-            .as_deref()
-            .is_none_or(|until| until < "9999");
+async fn holiday_active(tx: &Tx, id: Uuid) -> Result<bool, WorkflowError> {
+    let row = sql::one(
+        tx,
+        "SELECT id FROM sellers WHERE store_id = $1 AND id = $2 AND holiday_mode_until IS NOT NULL AND holiday_mode_until > now()",
+        args![id],
+    )
+    .await?;
+    Ok(row.is_some())
+}
+
+fn info(seller: crate::Seller, holiday: bool) -> SellerInfo {
+    let sellable = seller.status == "approved" && !holiday;
     SellerInfo {
         id: seller.id,
         name: seller.name,
@@ -39,7 +45,8 @@ fn info(seller: crate::Seller) -> SellerInfo {
 #[async_trait::async_trait]
 impl SellerPort for Marketplace {
     async fn seller(&self, tx: &Tx, id: Uuid) -> Result<SellerInfo, WorkflowError> {
-        Ok(info(get(tx, id, true).await?))
+        let seller = get(tx, id, true).await?;
+        Ok(info(seller, holiday_active(tx, id).await?))
     }
 
     async fn sellers(
@@ -50,7 +57,7 @@ impl SellerPort for Marketplace {
         let mut out = HashMap::new();
         for id in ids {
             if let Ok(seller) = get(tx, *id, true).await {
-                out.insert(*id, info(seller));
+                out.insert(*id, info(seller, holiday_active(tx, *id).await?));
             }
         }
         Ok(out)
@@ -61,6 +68,7 @@ impl SellerPort for Marketplace {
         for id in ids {
             if let Ok(seller) = get(tx, *id, false).await
                 && seller.status == "approved"
+                && !holiday_active(tx, *id).await?
             {
                 out.insert(*id);
             }

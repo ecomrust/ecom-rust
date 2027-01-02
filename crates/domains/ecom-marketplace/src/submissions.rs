@@ -118,9 +118,29 @@ pub async fn create_submission(
     let _ = get(tx, seller, false).await?;
     sql::begin_write(tx, "sellers").await?;
     if let Some(file) = input.file_id {
-        let info = ports.file.verify(&tx.ctx().clone(), file).await?;
+        let info = ports
+            .file
+            .get_many(tx, &[file])
+            .await?
+            .remove(&file)
+            .ok_or_else(|| WorkflowError::new("upload_not_found", "file was not found"))?;
         if info.byte_size > 20 * 1024 * 1024 {
             return Err(WorkflowError::new("file_too_large", "file is too large"));
+        }
+        const TYPES: &[&str] = &[
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "image/heic",
+            "image/webp",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ];
+        if !TYPES.contains(&info.content_type.as_str()) {
+            return Err(WorkflowError::new(
+                "unsupported_file_type",
+                "file type is not accepted for this submission",
+            ));
         }
         ports.file.claim_private(tx, file).await?;
     }

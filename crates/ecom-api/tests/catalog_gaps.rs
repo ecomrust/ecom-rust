@@ -664,9 +664,9 @@ async fn uploads_respect_limits_and_public_images_are_served() {
     assert_eq!(status, 201);
     assert_ne!(id(&file), id(&again), "uploads skip idempotency");
 
-    let (status, body) = upload(&shop, "image/png", &png(6 * 1024 * 1024)).await;
+    let (status, body) = upload(&shop, "image/png", &png(11 * 1024 * 1024)).await;
     assert_eq!((status, body["error"]["code"].as_str()), (413, Some("request_too_large")));
-    let (status, body) = upload(&shop, "image/png", &png(5 * 1024 * 1024 + 1)).await;
+    let (status, body) = upload(&shop, "image/png", &png(10 * 1024 * 1024 + 1)).await;
     assert_eq!((status, body["error"]["code"].as_str()), (413, Some("request_too_large")));
     let (status, body) = shop.call("POST", "/products", json!({"name": "x", "description": "y".repeat(300 * 1024)})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (413, Some("request_too_large")));
