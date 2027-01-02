@@ -82,7 +82,14 @@ impl PermissionSet {
     }
 }
 
-/// Store-audience keys needed by foundation skeleton routes. Seller and company keys stay later.
+/// Seller-audience keys. Store admin roles do not receive these.
+pub const SELLER_KEYS: &[&str] = &[
+    "read_seller_profile",
+    "write_seller_profile",
+    "read_seller_earnings",
+];
+
+/// Store-audience keys needed by foundation skeleton routes. Company keys stay later.
 pub const FOUNDATION_ADMIN_KEYS: &[&str] = &[
     "read_dashboard",
     "read_settings",
@@ -121,6 +128,12 @@ pub const FOUNDATION_ADMIN_KEYS: &[&str] = &[
     "write_webhooks",
     "read_plugins",
     "write_plugins",
+    "read_sellers",
+    "write_sellers",
+    "read_commissions",
+    "write_commissions",
+    "read_payouts",
+    "write_payouts",
 ];
 
 pub fn admin_role_permissions() -> PermissionSet {
@@ -142,10 +155,13 @@ pub fn plugin_permission_key(key: &str) -> bool {
         })
 }
 
-pub fn catalog_contains(key: &str) -> bool {
-    FOUNDATION_ADMIN_KEYS.contains(&key)
+fn listed(keys: &[&str], key: &str) -> bool {
+    keys.contains(&key)
         || key
             .strip_prefix("read_")
-            .is_some_and(|scope| FOUNDATION_ADMIN_KEYS.contains(&format!("write_{scope}").as_str()))
-        || plugin_permission_key(key)
+            .is_some_and(|scope| keys.contains(&format!("write_{scope}").as_str()))
+}
+
+pub fn catalog_contains(key: &str) -> bool {
+    listed(FOUNDATION_ADMIN_KEYS, key) || listed(SELLER_KEYS, key) || plugin_permission_key(key)
 }

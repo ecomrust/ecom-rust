@@ -1290,7 +1290,16 @@ impl InventoryPort for Inventory {
         ship::restock(tx, order, items, reason).await
     }
 
-    async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError> {
+    async fn ensure_default_location(
+        &self,
+        tx: &mut Tx,
+        seller: Option<Uuid>,
+        name: &str,
+    ) -> Result<Uuid, WorkflowError> {
+        let _ = name;
+        if seller.is_some() {
+            return Err(WorkflowError::unimplemented("InventoryPort"));
+        }
         ensure_default_location(tx).await
     }
 

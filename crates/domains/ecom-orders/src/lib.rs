@@ -236,7 +236,7 @@ pub async fn create_from_cart(tx: &mut Tx, cart_id: Uuid) -> Result<PlacedOrders
         ))
         .await
         .map_err(db_err)?;
-    Ok(PlacedOrders { order_id })
+    Ok(PlacedOrders::one(order_id))
 }
 
 fn opt_uuid_val(
@@ -332,9 +332,9 @@ pub async fn for_cart(tx: &Tx, cart_id: Uuid) -> Result<Option<PlacedOrders>, Wo
         .await
         .map_err(db_err)?;
     Ok(match row {
-        Some(row) => Some(PlacedOrders {
-            order_id: parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?,
-        }),
+        Some(row) => Some(PlacedOrders::one(
+            parse_uuid(tx.dialect(), &row, "id").map_err(parse_err)?,
+        )),
         None => None,
     })
 }
@@ -552,6 +552,7 @@ pub async fn order_lines(tx: &Tx, order_id: Uuid) -> Result<Vec<LineBody>, Workf
                 name: row.try_get("", "name").map_err(db_err)?,
                 sku: opt("sku")?,
                 options_text: opt("options_text")?.unwrap_or_default(),
+                seller_id: None,
             })
         })
         .collect()
@@ -1104,7 +1105,7 @@ impl OrderPort for Orders {
     async fn complete(&self, tx: &mut Tx, id: Uuid) -> Result<PlacedOrders, WorkflowError> {
         let status = status_of(tx, id).await?;
         if status == "placed" {
-            return Ok(PlacedOrders { order_id: id });
+            return Ok(PlacedOrders::one(id));
         }
         if status != "draft" {
             return Err(WorkflowError::new("not_cancellable", "order cannot be placed"));
@@ -1133,7 +1134,7 @@ impl OrderPort for Orders {
         write_payment_status(tx, id).await?;
         let body = load_order(tx, id).await?;
         emit_order(tx, ecom_kernel::ports::ORDER_PLACED, &body).await?;
-        Ok(PlacedOrders { order_id: id })
+        Ok(PlacedOrders::one(id))
     }
 
     async fn customer_of(&self, tx: &Tx, id: Uuid) -> Result<Option<Uuid>, WorkflowError> {
@@ -1237,6 +1238,7 @@ impl OrderPort for Orders {
             currency: body.currency,
             email: body.email,
             company_id: None,
+            lines: Vec::new(),
         })
     }
 }

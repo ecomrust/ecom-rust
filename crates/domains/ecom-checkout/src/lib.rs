@@ -1697,6 +1697,7 @@ fn line_body(dialect: Dialect, row: &sea_orm::QueryResult) -> Result<LineBody, W
         name: row.try_get("", "name").map_err(db_err)?,
         sku: text(row, "sku")?,
         options_text: text(row, "options_text")?.unwrap_or_default(),
+        seller_id: None,
     })
 }
 
@@ -2194,6 +2195,7 @@ impl CartPort for Checkout {
             currency: cart.currency,
             email: cart.email,
             company_id: cart.company_id,
+            lines: Vec::new(),
         })
     }
 

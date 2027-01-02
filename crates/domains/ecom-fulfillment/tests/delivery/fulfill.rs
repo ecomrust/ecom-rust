@@ -24,7 +24,7 @@ async fn orders() -> Orders {
     let mut tx = f.db.begin(&f.a).await.unwrap();
     let location = ports
         .inventory
-        .ensure_default_location(&mut tx)
+        .ensure_default_location(&mut tx, None, "")
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -159,6 +159,7 @@ async fn fulfillment_created_once() {
         currency: "USD".into(),
         email: None,
         company_id: None,
+        lines: Vec::new(),
     };
     let plan = o.ports.fulfillment.quote(&o.f.a, &view).await.unwrap();
     let mut tx = o.tx().await;

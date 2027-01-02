@@ -217,6 +217,8 @@ pub mod dto {
         pub currency: String,
         pub email: Option<String>,
         pub company_id: Option<Uuid>,
+        /// Lines of this purchase. Empty until a later load fills them.
+        pub lines: Vec<LineBody>,
     }
 
     #[derive(Clone, Debug)]
@@ -230,6 +232,8 @@ pub mod dto {
         pub name: String,
         pub sku: Option<String>,
         pub options_text: String,
+        /// Seller of the line. `None` is first-party.
+        pub seller_id: Option<Uuid>,
     }
 
     #[derive(Clone, Debug)]
@@ -240,6 +244,20 @@ pub mod dto {
     #[derive(Clone, Debug)]
     pub struct PlacedOrders {
         pub order_id: Uuid,
+        pub order_group_id: Option<Uuid>,
+        /// The placed order and any sibling orders. One id for a single-order placement.
+        pub order_ids: Vec<Uuid>,
+    }
+
+    impl PlacedOrders {
+        /// A placement that created one order and no group.
+        pub fn one(order_id: Uuid) -> Self {
+            Self {
+                order_id,
+                order_group_id: None,
+                order_ids: vec![order_id],
+            }
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -713,11 +731,168 @@ pub mod dto {
         pub legal_entity_id: Uuid,
     }
 
-    /// Marketplace seller surface. Left unset until that phase.
-    pub trait SellerPort: Send + Sync {}
+    /// Seller facts other domains read. Status and remittance stay the stored strings.
+    #[derive(Clone, Debug)]
+    pub struct SellerInfo {
+        pub id: Uuid,
+        pub name: String,
+        pub slug: String,
+        pub status: String,
+        pub sellable: bool,
+        pub tax_remittance: String,
+        pub contact_email: Option<String>,
+        pub billing_email: Option<String>,
+        pub legal_name: Option<String>,
+        pub billing_address_id: Option<Uuid>,
+        pub logo_file_id: Option<Uuid>,
+    }
+
+    /// Lines that belong to one seller, or to the store when `seller_id` is `None`.
+    #[derive(Clone, Debug)]
+    pub struct SellerPartition {
+        pub seller_id: Option<Uuid>,
+        pub lines: Vec<Uuid>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct CommissionTotals {
+        pub amount: MoneyAmount,
+        pub tax: MoneyAmount,
+        pub total: MoneyAmount,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PayoutInfo {
+        pub id: Uuid,
+        pub seller_id: Uuid,
+        pub amount: MoneyAmount,
+        pub status: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct InboundPayoutWebhook {
+        pub provider: ProviderRef,
+        pub events: Vec<PayoutEvent>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum PayoutEvent {
+        AccountUpdated {
+            external_id: String,
+            state: String,
+            message: Option<String>,
+        },
+        PayoutPaid {
+            reference: String,
+        },
+        PayoutFailed {
+            reference: String,
+            message: String,
+        },
+    }
+
+    /// Lines and fulfillments moved onto a sibling order.
+    #[derive(Clone, Debug, Default)]
+    pub struct SplitLines {
+        pub lines: Vec<Uuid>,
+        pub fulfillments: Vec<Uuid>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct RefundInfo {
+        pub id: Uuid,
+        pub payment_id: Uuid,
+        pub order_id: Option<Uuid>,
+        pub amount: MoneyAmount,
+        pub tax_amount: MoneyAmount,
+        pub status: String,
+        pub originator_type: Option<String>,
+        pub originator_id: Option<Uuid>,
+    }
+
+    /// Who owns a saved address.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AddressOwner {
+        None,
+        Customer(Uuid),
+        Company(Uuid),
+        Seller(Uuid),
+    }
+
+    /// Address fields a port caller can save. Optional clears use `None`.
+    #[derive(Clone, Debug, Default)]
+    pub struct AddressInput {
+        pub label: Option<String>,
+        pub first_name: Option<String>,
+        pub last_name: Option<String>,
+        pub company: Option<String>,
+        pub address1: Option<String>,
+        pub address2: Option<String>,
+        pub city: String,
+        pub postal_code: Option<String>,
+        pub country_code: String,
+        pub state_code: Option<String>,
+        pub state_name: Option<String>,
+        pub phone: Option<String>,
+        pub is_default_billing: Option<bool>,
+        pub is_default_shipping: Option<bool>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PackageTypeInfo {
+        pub id: Uuid,
+        pub seller_id: Option<Uuid>,
+        pub name: String,
+        pub is_default: bool,
+    }
+
+    /// Live product counts keyed by stored status.
+    pub type SellerProductCounts = std::collections::BTreeMap<String, i64>;
 }
 
 use dto::*;
+
+/// Marketplace sellers, commission, and payouts. Left unset until that phase.
+#[async_trait::async_trait]
+pub trait SellerPort: Send + Sync {
+    async fn seller(&self, tx: &Tx, id: Uuid) -> Result<SellerInfo, WorkflowError>;
+    async fn sellers(
+        &self,
+        tx: &Tx,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, SellerInfo>, WorkflowError>;
+    async fn selling_sellers(&self, tx: &Tx, ids: &[Uuid]) -> Result<HashSet<Uuid>, WorkflowError>;
+    async fn split_by_seller(
+        &self,
+        tx: &Tx,
+        purchase: &PurchaseView,
+    ) -> Result<Vec<SellerPartition>, WorkflowError>;
+    async fn record_commission(
+        &self,
+        tx: &mut Tx,
+        order: &PurchaseView,
+    ) -> Result<CommissionTotals, WorkflowError>;
+    async fn commission_totals(
+        &self,
+        tx: &Tx,
+        order: Uuid,
+    ) -> Result<CommissionTotals, WorkflowError>;
+    async fn start_onboarding(&self, tx: &mut Tx, id: Uuid) -> Result<(), WorkflowError>;
+    async fn lock_payout(&self, tx: &mut Tx, id: Uuid) -> Result<PayoutInfo, WorkflowError>;
+    async fn payouts(
+        &self,
+        tx: &Tx,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, PayoutInfo>, WorkflowError>;
+    /// Applies one parsed payout webhook. The kernel has no workflow context, so this
+    /// follows the payment webhook shape: tenant, ports, and the delivery.
+    async fn handle_webhook(
+        &self,
+        ctx: &TenantContext,
+        ports: &Ports,
+        delivery: InboundPayoutWebhook,
+    ) -> Result<(), WorkflowError>;
+}
 
 /// Company tree, standing, and purchase checks.
 #[async_trait::async_trait]
@@ -820,6 +995,40 @@ pub trait CatalogDomainPort: Send + Sync {
         let _ = (tx, ports, search, after);
         Err(missing("CatalogDomainPort"))
     }
+    /// Live products of each seller, counted by stored status.
+    async fn seller_product_counts(
+        &self,
+        tx: &Tx,
+        sellers: &[Uuid],
+    ) -> Result<HashMap<Uuid, SellerProductCounts>, WorkflowError> {
+        let _ = (tx, sellers);
+        Err(missing("CatalogDomainPort"))
+    }
+    /// Clear a deleted seller from that seller's products and variants.
+    async fn release_seller(&self, tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, seller);
+        Err(missing("CatalogDomainPort"))
+    }
+    /// Move a seller product into review.
+    async fn propose_product(
+        &self,
+        tx: &mut Tx,
+        id: Uuid,
+        reason: &str,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, id, reason);
+        Err(missing("CatalogDomainPort"))
+    }
+    /// Approve a product that is waiting for review.
+    async fn approve_product(
+        &self,
+        tx: &mut Tx,
+        id: Uuid,
+        note: Option<&str>,
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, id, note);
+        Err(missing("CatalogDomainPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -856,7 +1065,14 @@ pub trait InventoryPort: Send + Sync {
         order: Uuid,
         items: &[StockLine],
     ) -> Result<(), WorkflowError>;
-    async fn ensure_default_location(&self, tx: &mut Tx) -> Result<Uuid, WorkflowError>;
+    /// Default location for the store when `seller` is `None`, or for that seller.
+    /// `name` is used when the location has to be created.
+    async fn ensure_default_location(
+        &self,
+        tx: &mut Tx,
+        seller: Option<Uuid>,
+        name: &str,
+    ) -> Result<Uuid, WorkflowError>;
     async fn upsert_levels(
         &self,
         tx: &mut Tx,
@@ -927,6 +1143,11 @@ pub trait InventoryPort: Send + Sync {
         reason: &str,
     ) -> Result<(), WorkflowError> {
         let _ = (tx, order, items, reason);
+        Err(missing("InventoryPort"))
+    }
+    /// Make a deleted seller's locations store-owned.
+    async fn release_seller(&self, tx: &mut Tx, seller: Uuid) -> Result<(), WorkflowError> {
+        let _ = (tx, seller);
         Err(missing("InventoryPort"))
     }
 }
@@ -1194,6 +1415,35 @@ pub trait PricingPort: Send + Sync {
         let _ = (tx, customer);
         Ok(())
     }
+    /// Service tax rate for a destination. `None` means the store default applies.
+    async fn service_tax_rate(
+        &self,
+        tenant: &TenantContext,
+        market: Option<Uuid>,
+        dest: &TaxDestination,
+    ) -> Result<Option<String>, WorkflowError> {
+        let _ = (tenant, market, dest);
+        Err(missing("PricingPort"))
+    }
+    /// `service_tax_rate` inside the caller's transaction.
+    async fn service_tax_rate_in(
+        &self,
+        tx: &mut Tx,
+        market: Option<Uuid>,
+        dest: &TaxDestination,
+    ) -> Result<Option<String>, WorkflowError> {
+        let _ = (tx, market, dest);
+        Err(missing("PricingPort"))
+    }
+    /// Move a sibling order's adjustments and its share of order-level fees.
+    async fn move_adjustments(
+        &self,
+        tx: &mut Tx,
+        from: Uuid,
+        to: Uuid,
+        lines: &SplitLines,
+        share: &str,
+    ) -> Result<(), WorkflowError>;
 }
 
 #[async_trait::async_trait]
@@ -1444,6 +1694,25 @@ pub trait PaymentPort: Send + Sync {
         let _ = (ctx, ports, order);
         Err(missing("PaymentPort"))
     }
+    /// Move group payments onto each sibling order and record that order's share.
+    async fn allocate_splits(
+        &self,
+        tx: &mut Tx,
+        group: Uuid,
+        orders: &[(Uuid, MoneyAmount)],
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, group, orders);
+        Err(missing("PaymentPort"))
+    }
+    /// Provider reference of the order's largest completed payment.
+    async fn source_reference(&self, tx: &Tx, order: Uuid) -> Result<Option<String>, WorkflowError> {
+        let _ = (tx, order);
+        Err(missing("PaymentPort"))
+    }
+    async fn refund_info(&self, tx: &Tx, refund: Uuid) -> Result<RefundInfo, WorkflowError> {
+        let _ = (tx, refund);
+        Err(missing("PaymentPort"))
+    }
 }
 
 /// Job enqueued by order cancellation with `{"order_id": ...}`.
@@ -1591,6 +1860,29 @@ pub trait FulfillmentPort: Send + Sync {
         let _ = (tx, refund);
         Ok(())
     }
+    /// Move fulfillments with the lines that left the original order.
+    async fn split_for_orders(
+        &self,
+        tx: &mut Tx,
+        moves: &[(Uuid, Uuid)],
+    ) -> Result<(), WorkflowError> {
+        let _ = (tx, moves);
+        Err(missing("FulfillmentPort"))
+    }
+    /// True when the seller has a storefront-visible delivery method.
+    async fn seller_has_delivery(&self, tx: &Tx, seller: Uuid) -> Result<bool, WorkflowError> {
+        let _ = (tx, seller);
+        Err(missing("FulfillmentPort"))
+    }
+    /// Default package type for the store, or for `seller` when set.
+    async fn default_package_type(
+        &self,
+        tx: &Tx,
+        seller: Option<Uuid>,
+    ) -> Result<Option<PackageTypeInfo>, WorkflowError> {
+        let _ = (tx, seller);
+        Err(missing("FulfillmentPort"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1625,6 +1917,16 @@ pub trait CustomerPort: Send + Sync {
     /// One export row per customer matching `search`.
     async fn export_customers(&self, tx: &Tx, search: &str, after: Option<Uuid>) -> Result<ExportPage, WorkflowError> {
         let _ = (tx, search, after);
+        Err(missing("CustomerPort"))
+    }
+    /// Save an address for a customer, company, or seller owner.
+    async fn save_address(
+        &self,
+        tx: &mut Tx,
+        owner: AddressOwner,
+        input: AddressInput,
+    ) -> Result<Uuid, WorkflowError> {
+        let _ = (tx, owner, input);
         Err(missing("CustomerPort"))
     }
 }
@@ -1974,7 +2276,12 @@ impl InventoryPort for Unimplemented {
     ) -> Result<(), WorkflowError> {
         Err(missing("InventoryPort"))
     }
-    async fn ensure_default_location(&self, _tx: &mut Tx) -> Result<Uuid, WorkflowError> {
+    async fn ensure_default_location(
+        &self,
+        _tx: &mut Tx,
+        _seller: Option<Uuid>,
+        _name: &str,
+    ) -> Result<Uuid, WorkflowError> {
         Err(missing("InventoryPort"))
     }
     async fn upsert_levels(
@@ -2007,6 +2314,16 @@ impl PricingPort for Unimplemented {
         _tx: &mut Tx,
         _variant: Uuid,
         _prices: &[BasePrice],
+    ) -> Result<(), WorkflowError> {
+        Err(missing("PricingPort"))
+    }
+    async fn move_adjustments(
+        &self,
+        _tx: &mut Tx,
+        _from: Uuid,
+        _to: Uuid,
+        _lines: &SplitLines,
+        _share: &str,
     ) -> Result<(), WorkflowError> {
         Err(missing("PricingPort"))
     }

@@ -2162,9 +2162,9 @@ impl ecom_kernel::ports::OrderPort for InterferingOrders {
             match self.interfere {
                 Interference::None => {}
                 Interference::MissingDraft => {
-                    return Ok(Some(ecom_kernel::ports::dto::PlacedOrders {
-                        order_id: Uuid::now_v7(),
-                    }));
+                    return Ok(Some(ecom_kernel::ports::dto::PlacedOrders::one(
+                        Uuid::now_v7(),
+                    )));
                 }
                 Interference::DropPromotions => {
                     tx.conn()
@@ -2441,7 +2441,12 @@ async fn checkout_counts_only_default_location_stock() {
     let (cart_id, token) = fill_cart(&shop, variant, 1).await;
     pay(&shop, &cart_id, &token, false).await;
     let mut tx = begin(&shop).await;
-    let location = shop.ports.inventory.ensure_default_location(&mut tx).await.unwrap();
+    let location = shop
+        .ports
+        .inventory
+        .ensure_default_location(&mut tx, None, "")
+        .await
+        .unwrap();
     shop.ports
         .inventory
         .upsert_levels(

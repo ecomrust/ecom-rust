@@ -1,5 +1,6 @@
 use ecom_kernel::permissions::{
-    FOUNDATION_ADMIN_KEYS, PermissionKey, PermissionSet, admin_role_permissions,
+    FOUNDATION_ADMIN_KEYS, PermissionKey, PermissionSet, SELLER_KEYS, admin_role_permissions,
+    catalog_contains,
 };
 
 #[test]
@@ -74,7 +75,31 @@ fn foundation_admin_keys_include_plugins() {
 
 #[test]
 fn catalog_contains_plugin_keys() {
-    use ecom_kernel::permissions::catalog_contains;
     assert!(catalog_contains("read_plugins"));
     assert!(catalog_contains("write_plugins"));
+}
+
+#[test]
+fn catalog_accepts_marketplace_and_seller_keys() {
+    let admin = admin_role_permissions();
+    for key in [
+        "read_sellers",
+        "write_sellers",
+        "read_commissions",
+        "write_commissions",
+        "read_payouts",
+        "write_payouts",
+    ] {
+        assert!(catalog_contains(key), "{key}");
+        admin
+            .require(&PermissionKey::from_static(key))
+            .unwrap_or_else(|_| panic!("admin missing {key}"));
+    }
+    for key in SELLER_KEYS {
+        assert!(catalog_contains(key), "{key}");
+        assert!(
+            admin.require(&PermissionKey::from_static(key)).is_err(),
+            "store admin must not receive {key}"
+        );
+    }
 }

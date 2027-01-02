@@ -23,7 +23,11 @@ async fn ready() -> Ready {
     ports.inventory = Arc::new(ecom_inventory::Inventory::new(f.db.clone()));
     ports.pricing = Arc::new(ecom_pricing::Pricing::default());
     let mut tx = f.db.begin(&f.a).await.unwrap();
-    let location = ports.inventory.ensure_default_location(&mut tx).await.unwrap();
+    let location = ports
+        .inventory
+        .ensure_default_location(&mut tx, None, "")
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     Ready { f, ports, location }
 }

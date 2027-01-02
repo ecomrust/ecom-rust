@@ -206,7 +206,12 @@ pub(crate) async fn import(tx: &mut Tx, ports: &Ports, row: CsvRow) -> Res<Uuid>
     if let Some(count) = count {
         let location_id = match location_id {
             Some(id) => id,
-            None => ports.inventory.ensure_default_location(tx).await?,
+            None => {
+                ports
+                    .inventory
+                    .ensure_default_location(tx, None, "")
+                    .await?
+            }
         };
         ports
             .inventory

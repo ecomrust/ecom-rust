@@ -884,4 +884,16 @@ impl PricingPort for Pricing {
     async fn remove_customer_records(&self, tx: &mut Tx, customer: Uuid) -> Result<()> {
         stored_value::remove_customer(tx, customer).await
     }
+
+    async fn move_adjustments(
+        &self,
+        tx: &mut Tx,
+        from: Uuid,
+        to: Uuid,
+        lines: &ecom_kernel::ports::dto::SplitLines,
+        share: &str,
+    ) -> Result<()> {
+        let _ = (tx, from, to, lines, share);
+        Err(WorkflowError::unimplemented("PricingPort"))
+    }
 }

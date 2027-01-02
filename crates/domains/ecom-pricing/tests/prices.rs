@@ -157,6 +157,7 @@ fn line(product_id: Uuid, amount: &str) -> LineBody {
         name: "Tee".into(),
         sku: None,
         options_text: String::new(),
+        seller_id: None,
     }
 }
 

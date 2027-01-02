@@ -540,7 +540,10 @@ async fn apply_price_and_stock(
             .map_err(field_code("invalid_price"))?;
     }
     if let Some(count) = stock {
-        let location = ports.inventory.ensure_default_location(tx).await?;
+        let location = ports
+            .inventory
+            .ensure_default_location(tx, None, "")
+            .await?;
         ports
             .inventory
             .upsert_levels(

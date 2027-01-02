@@ -104,6 +104,7 @@ async fn cart(f: &Fixture, ctx: &TenantContext, country: &str, quantity: i32) ->
         currency: "USD".into(),
         email: None,
         company_id: None,
+        lines: Vec::new(),
     }
 }
 

@@ -679,6 +679,7 @@ mod tests {
                 name: "<b>Mug</b>".into(),
                 sku: None,
                 options_text: String::new(),
+                seller_id: None,
             }],
         };
         let ctx = json!({

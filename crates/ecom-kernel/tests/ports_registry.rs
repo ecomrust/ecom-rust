@@ -62,6 +62,22 @@ async fn kernel_holds_unimplemented_ports_and_marketplace_ports_stay_none() {
         .await
         .expect_err("file port starts unimplemented");
     assert_eq!(err.code, "port_unimplemented");
+
+    let mut tx = kernel.db.begin(&ctx).await.expect("tenant tx");
+    let err = kernel
+        .ports
+        .pricing
+        .move_adjustments(
+            &mut tx,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ecom_kernel::ports::dto::SplitLines::default(),
+            "1",
+        )
+        .await
+        .expect_err("adjustment move starts unimplemented");
+    assert_eq!(err.code, "port_unimplemented");
+    tx.commit().await.expect("commit");
 }
 
 #[test]
