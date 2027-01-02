@@ -72,20 +72,7 @@ pub async fn login(
         return Err(invalid_credentials());
     }
 
-    let stores = {
-        let tx = db
-            .begin_global()
-            .await
-            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
-        let stores = ecom_db::system::list_user_stores(tx.conn(), tx.dialect(), user.id)
-            .await
-            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
-        tx.rollback()
-            .await
-            .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
-        stores
-    };
-    if stores.is_empty() {
+    if !crate::sellers::has_store_role(db, user.id).await? {
         return Err(invalid_credentials());
     }
 
@@ -95,12 +82,15 @@ pub async fn login(
         .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
     lock_and_reset_user(&tx, user.id, user.credential_version).await?;
     let session_id = uuid::Uuid::now_v7();
-    insert_login_session(&tx, session_id, user.id, user.credential_version).await?;
+    insert_session_for(&tx, session_id, user.id, user.credential_version, "admin").await?;
     let refresh_token = crate::tokens::AuthKeys::random_token("rt_");
-    insert_login_refresh(&tx, keys, session_id, &refresh_token).await?;
+    insert_refresh_for(&tx, keys, session_id, &refresh_token).await?;
     tx.emit(
         "session.created",
-        &format!("{{\"user_id\":\"{}\",\"session_id\":\"{session_id}\"}}", user.id),
+        &format!(
+            "{{\"user_id\":\"{}\",\"session_id\":\"{session_id}\"}}",
+            user.id
+        ),
     )
     .await
     .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
@@ -193,6 +183,13 @@ fn tx_locked(row: &sea_orm::QueryResult) -> Result<bool, String> {
     Ok(n != 0)
 }
 
+pub(crate) async fn record_failure_for(
+    db: &ecom_kernel::Db,
+    user_id: uuid::Uuid,
+) -> Result<(), crate::setup::IdentityError> {
+    record_failure(db, user_id).await
+}
+
 async fn record_failure(
     db: &ecom_kernel::Db,
     user_id: uuid::Uuid,
@@ -235,6 +232,14 @@ async fn record_failure(
         .await
         .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
     Ok(())
+}
+
+pub(crate) async fn lock_and_reset_user_for(
+    tx: &ecom_kernel::GlobalTx,
+    user_id: uuid::Uuid,
+    credential_version: i32,
+) -> Result<(), crate::setup::IdentityError> {
+    lock_and_reset_user(tx, user_id, credential_version).await
 }
 
 async fn lock_and_reset_user(
@@ -283,35 +288,55 @@ async fn lock_and_reset_user(
     Ok(())
 }
 
-async fn insert_login_session(
+pub(crate) async fn insert_session_for(
     tx: &ecom_kernel::GlobalTx,
     session_id: uuid::Uuid,
     user_id: uuid::Uuid,
     credential_version: i32,
+    audience: &str,
 ) -> Result<(), crate::setup::IdentityError> {
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
             "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
-             VALUES ($1::uuid, $2::uuid, 'admin', 'password', $3, 'cookie', now(), now() + interval '30 days', now(), now())"
+             VALUES ($1::uuid, $2::uuid, $4, 'password', $3, 'cookie', now(), now() + interval '30 days', now(), now())"
         }
         ecom_db::Dialect::Sqlite => {
             "INSERT INTO sessions (id, user_id, audience, provider, credential_version, transport, last_used_at, expires_at, created_at, updated_at) \
-             VALUES (?, ?, 'admin', 'password', ?, 'cookie', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
+             VALUES (?, ?, ?, 'password', ?, 'cookie', datetime('now'), datetime('now', '+30 days'), datetime('now'), datetime('now'))"
         }
+    };
+    let values = match tx.dialect() {
+        ecom_db::Dialect::Postgres => vec![
+            crate::sql::uuid_val(tx.dialect(), session_id),
+            crate::sql::uuid_val(tx.dialect(), user_id),
+            credential_version.into(),
+            audience.to_string().into(),
+        ],
+        ecom_db::Dialect::Sqlite => vec![
+            crate::sql::uuid_val(tx.dialect(), session_id),
+            crate::sql::uuid_val(tx.dialect(), user_id),
+            audience.to_string().into(),
+            credential_version.into(),
+        ],
     };
     tx.conn()
         .execute_raw(sea_orm::Statement::from_sql_and_values(
             crate::sql::backend(tx.dialect()),
             sql,
-            [
-                crate::sql::uuid_val(tx.dialect(), session_id),
-                crate::sql::uuid_val(tx.dialect(), user_id),
-                credential_version.into(),
-            ],
+            values,
         ))
         .await
         .map_err(|e| crate::setup::IdentityError::new("internal_error", e.to_string()))?;
     Ok(())
+}
+
+pub(crate) async fn insert_refresh_for(
+    tx: &ecom_kernel::GlobalTx,
+    keys: &crate::tokens::AuthKeys,
+    session_id: uuid::Uuid,
+    refresh: &str,
+) -> Result<(), crate::setup::IdentityError> {
+    insert_login_refresh(tx, keys, session_id, refresh).await
 }
 
 async fn insert_login_refresh(

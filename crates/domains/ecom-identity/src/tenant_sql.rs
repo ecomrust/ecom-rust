@@ -121,6 +121,10 @@ pub fn id(tx: &Tx, row: &QueryResult, col: &str) -> Res<Uuid> {
     opt_id(tx, row, col)?.ok_or_else(|| internal(format!("{col} is null")))
 }
 
+pub fn id_for(dialect: ecom_db::Dialect, row: &QueryResult, col: &str) -> Res<Uuid> {
+    crate::sql::parse_uuid(dialect, row, col).map_err(internal)
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

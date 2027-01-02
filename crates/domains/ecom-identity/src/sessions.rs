@@ -114,6 +114,30 @@ async fn lock_session(tx: &GlobalTx, session_id: Uuid) -> Result<(), IdentityErr
     Ok(())
 }
 
+async fn peek_refresh_user(
+    db: &Db,
+    keys: &AuthKeys,
+    token: &str,
+    audience: &str,
+) -> Result<Uuid, IdentityError> {
+    let tx = db.begin_global().await.map_err(internal)?;
+    let row = one(
+        &tx,
+        "SELECT s.user_id::text AS user_id FROM refresh_tokens r \
+         JOIN sessions s ON s.id = r.session_id \
+         WHERE r.token_digest = $1 AND s.audience = $2",
+        "SELECT s.user_id FROM refresh_tokens r \
+         JOIN sessions s ON s.id = r.session_id \
+         WHERE r.token_digest = ? AND s.audience = ?",
+        vec![keys.digest(token).into(), audience.to_string().into()],
+    )
+    .await?
+    .ok_or_else(invalid_refresh)?;
+    let user_id = uuid(&tx, &row, "user_id")?;
+    tx.rollback().await.map_err(internal)?;
+    Ok(user_id)
+}
+
 async fn token_session(
     tx: &GlobalTx,
     digest: &[u8],
@@ -129,14 +153,22 @@ async fn token_session(
         .transpose()
 }
 
-async fn revoke(tx: &mut GlobalTx, session_id: Uuid, reason: &str) -> Result<(), IdentityError> {
+async fn revoke(
+    tx: &mut GlobalTx,
+    session_id: Uuid,
+    reason: &str,
+    audience: &str,
+) -> Result<(), IdentityError> {
     let revoked = exec(
         tx,
         "UPDATE sessions SET revoked_at = clock_timestamp(), updated_at = clock_timestamp() \
-         WHERE id = $1::uuid AND revoked_at IS NULL AND audience = 'admin'",
+         WHERE id = $1::uuid AND revoked_at IS NULL AND audience = $2",
         "UPDATE sessions SET revoked_at = datetime('now'), updated_at = datetime('now') \
-         WHERE id = ? AND revoked_at IS NULL AND audience = 'admin'",
-        vec![uuid_val(tx.dialect(), session_id)],
+         WHERE id = ? AND revoked_at IS NULL AND audience = ?",
+        vec![
+            uuid_val(tx.dialect(), session_id),
+            audience.to_string().into(),
+        ],
     )
     .await?;
     if revoked > 0 {
@@ -152,14 +184,42 @@ async fn revoke_and_fail<T>(
     mut tx: GlobalTx,
     session_id: Uuid,
     reason: &str,
+    audience: &str,
 ) -> Result<T, IdentityError> {
-    revoke(&mut tx, session_id, reason).await?;
+    revoke(&mut tx, session_id, reason, audience).await?;
     tx.commit().await.map_err(internal)?;
     Err(invalid_refresh())
 }
 
 /// Rotates a cookie refresh token. Reuse of a consumed token revokes the session.
 pub async fn refresh(db: &Db, keys: &AuthKeys, token: &str) -> Result<LoginResult, IdentityError> {
+    refresh_for(db, keys, token, "admin").await
+}
+
+pub async fn refresh_seller(
+    db: &Db,
+    keys: &AuthKeys,
+    token: &str,
+) -> Result<LoginResult, IdentityError> {
+    refresh_for(db, keys, token, "seller").await
+}
+
+async fn refresh_for(
+    db: &Db,
+    keys: &AuthKeys,
+    token: &str,
+    audience: &str,
+) -> Result<LoginResult, IdentityError> {
+    // Membership reads open tenant transactions. Do that before the SQLite write lock.
+    let peeked = peek_refresh_user(db, keys, token, audience).await?;
+    let eligible = if audience == "seller" {
+        !crate::sellers::seller_memberships(db, peeked)
+            .await?
+            .is_empty()
+    } else {
+        crate::sellers::has_store_role(db, peeked).await?
+    };
+
     let tx = begin_write(db).await?;
     let d = tx.dialect();
     let (token_id, session_id) = token_session(&tx, &keys.digest(token))
@@ -178,7 +238,7 @@ pub async fn refresh(db: &Db, keys: &AuthKeys, token: &str) -> Result<LoginResul
               ELSE 2 END AS consumed \
          FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
          JOIN users u ON u.id = s.user_id \
-         WHERE r.id = $1::uuid AND s.audience = 'admin' AND s.transport = 'cookie' \
+         WHERE r.id = $1::uuid AND s.audience = $2 AND s.transport = 'cookie' \
          AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp() \
          AND r.expires_at > clock_timestamp()",
         "SELECT s.user_id, s.credential_version AS session_cv, \
@@ -189,10 +249,10 @@ pub async fn refresh(db: &Db, keys: &AuthKeys, token: &str) -> Result<LoginResul
               ELSE 2 END AS consumed \
          FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
          JOIN users u ON u.id = s.user_id \
-         WHERE r.id = ? AND s.audience = 'admin' AND s.transport = 'cookie' \
+         WHERE r.id = ? AND s.audience = ? AND s.transport = 'cookie' \
          AND s.revoked_at IS NULL AND s.expires_at > datetime('now') \
          AND r.expires_at > datetime('now')",
-        vec![uuid_val(d, token_id)],
+        vec![uuid_val(d, token_id), audience.to_string().into()],
     )
     .await?
     .ok_or_else(invalid_refresh)?;
@@ -205,22 +265,19 @@ pub async fn refresh(db: &Db, keys: &AuthKeys, token: &str) -> Result<LoginResul
                 "refresh is already in progress",
             ));
         }
-        _ => return revoke_and_fail(tx, session_id, "reuse_detected").await,
+        _ => return revoke_and_fail(tx, session_id, "reuse_detected", audience).await,
     }
 
     let user_id = uuid(&tx, &row, "user_id")?;
     let credential_version: i32 = get(&row, "session_cv")?;
     if get::<i32>(&row, "active")? == 0 {
-        return revoke_and_fail(tx, session_id, "deactivated").await;
+        return revoke_and_fail(tx, session_id, "deactivated", audience).await;
     }
     if get::<i32>(&row, "user_cv")? != credential_version {
-        return revoke_and_fail(tx, session_id, "password_changed").await;
+        return revoke_and_fail(tx, session_id, "password_changed", audience).await;
     }
-    let stores = ecom_db::system::list_user_stores(tx.conn(), d, user_id)
-        .await
-        .map_err(internal)?;
-    if stores.is_empty() {
-        return revoke_and_fail(tx, session_id, "membership_lost").await;
+    if user_id != peeked || !eligible {
+        return revoke_and_fail(tx, session_id, "membership_lost", audience).await;
     }
 
     let next_id = Uuid::now_v7();
@@ -265,8 +322,13 @@ pub async fn refresh(db: &Db, keys: &AuthKeys, token: &str) -> Result<LoginResul
         vec![uuid_val(d, session_id)],
     )
     .await?;
+    let token_audience = if audience == "seller" {
+        "seller_api"
+    } else {
+        "admin_api"
+    };
     let access_token = keys
-        .issue_access("admin_api", user_id, session_id, credential_version, 300)
+        .issue_access(token_audience, user_id, session_id, credential_version, 300)
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(LoginResult {
@@ -285,13 +347,37 @@ pub async fn logout(
     refresh_token: Option<&str>,
     bearer_token: Option<&str>,
 ) -> Result<(), IdentityError> {
+    logout_for(db, keys, refresh_token, bearer_token, "admin").await
+}
+
+pub async fn logout_seller(
+    db: &Db,
+    keys: &AuthKeys,
+    refresh_token: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Result<(), IdentityError> {
+    logout_for(db, keys, refresh_token, bearer_token, "seller").await
+}
+
+async fn logout_for(
+    db: &Db,
+    keys: &AuthKeys,
+    refresh_token: Option<&str>,
+    bearer_token: Option<&str>,
+    audience: &str,
+) -> Result<(), IdentityError> {
     let mut tx = begin_write(db).await?;
+    let token_audience = if audience == "seller" {
+        "seller_api"
+    } else {
+        "admin_api"
+    };
     let session_id = match (refresh_token, bearer_token) {
         (Some(token), _) => token_session(&tx, &keys.digest(token))
             .await?
             .map(|(_, session_id)| session_id),
         (None, Some(token)) => keys
-            .verify_access(token, "admin_api")
+            .verify_access(token, token_audience)
             .ok()
             .map(|claims| claims.sid),
         (None, None) => None,
@@ -300,6 +386,6 @@ pub async fn logout(
         return Ok(());
     };
     lock_session(&tx, session_id).await?;
-    revoke(&mut tx, session_id, "logout").await?;
+    revoke(&mut tx, session_id, "logout", audience).await?;
     tx.commit().await.map_err(internal)
 }
