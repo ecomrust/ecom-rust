@@ -23,6 +23,7 @@ pub enum Group {
 #[derive(Clone, Debug)]
 pub struct RequestAuth {
     pub store_id: Option<Uuid>,
+    pub seller_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
     pub customer_id: Option<Uuid>,
     pub cart_token: Option<String>,
@@ -68,7 +69,7 @@ async fn run(state: AppState, mut req: Request, next: Next) -> Result<Response, 
         .cloned()
         .ok_or_else(ApiError::internal)?;
 
-    if spec.surface == Surface::Admin
+    if matches!(spec.surface, Surface::Admin | Surface::Seller)
         && spec.method == "POST"
         && spec.path.starts_with("/auth/")
         && !trusted_origin(&state.settings, req.headers(), req.uri())
@@ -114,7 +115,8 @@ async fn dispatch(
     authorize(&spec, &auth, locale.as_ref())?;
 
     let mutating = matches!(spec.method, "POST" | "PUT" | "PATCH" | "DELETE")
-        && !(spec.surface == Surface::Store && spec.path.starts_with("/auth/"));
+        && !((spec.surface == Surface::Store || spec.surface == Surface::Seller)
+            && spec.path.starts_with("/auth/"));
     let idem_key = req
         .headers()
         .get("idempotency-key")
@@ -125,15 +127,29 @@ async fn dispatch(
         // CSV uploads go straight to disk; idempotency fingerprints their digest.
         let store = auth.store_id.ok_or_else(ApiError::store_required)?;
         let (mut parts, body) = req.into_parts();
-        let (staged, digest) = crate::surfaces::admin::imports::stage(&state, store, &parts.headers, body, spec.body_limit).await?;
+        let (staged, digest) = crate::surfaces::admin::imports::stage(
+            &state,
+            store,
+            &parts.headers,
+            body,
+            spec.body_limit,
+        )
+        .await?;
         body_bytes = digest;
         parts.extensions.insert(staged);
         req = Request::from_parts(parts, axum::body::Body::empty());
     } else if !matches!(spec.method, "GET" | "HEAD") {
         let (parts, body) = req.into_parts();
         let private = spec.body_limit == crate::routing::UPLOAD_BODY_LIMIT
-            && parts.uri.query().is_some_and(|q| q.split('&').any(|pair| pair == "visibility=private"));
-        let limit = if private { crate::routing::PRIVATE_UPLOAD_BODY_LIMIT } else { spec.body_limit };
+            && parts
+                .uri
+                .query()
+                .is_some_and(|q| q.split('&').any(|pair| pair == "visibility=private"));
+        let limit = if private {
+            crate::routing::PRIVATE_UPLOAD_BODY_LIMIT
+        } else {
+            spec.body_limit
+        };
         body_bytes = axum::body::to_bytes(body, limit)
             .await
             .map_err(|_| ApiError::request_too_large())?
@@ -241,6 +257,7 @@ async fn authenticate(
     if spec.group == Group::Public {
         return Ok(RequestAuth {
             store_id: None,
+            seller_id: None,
             user_id: None,
             customer_id: None,
             cart_token: None,
@@ -251,8 +268,16 @@ async fn authenticate(
     }
     match spec.surface {
         // Refresh and logout are how a client replaces or ends an expired session.
-        Surface::Store => authenticate_store(state, headers, matches!(spec.path, "/auth/refresh" | "/auth/logout")).await,
+        Surface::Store => {
+            authenticate_store(
+                state,
+                headers,
+                matches!(spec.path, "/auth/refresh" | "/auth/logout"),
+            )
+            .await
+        }
         Surface::Admin => authenticate_admin(state, headers).await,
+        Surface::Seller => authenticate_seller(state, headers).await,
     }
 }
 
@@ -297,6 +322,7 @@ async fn authenticate_store(
     }
     Ok(RequestAuth {
         store_id: Some(store_id),
+        seller_id: None,
         user_id: None,
         customer_id,
         cart_token: crate::idempotency::cart_token(headers),
@@ -318,9 +344,32 @@ async fn authenticate_admin(
         .keys
         .verify_access(&token, "admin_api")
         .map_err(|_| ApiError::invalid_token())?;
-    session_is_live(&state.db, claims.sid, claims.sub, claims.cv).await?;
+    session_is_live(&state.db, claims.sid, claims.sub, claims.cv, "admin").await?;
     Ok(RequestAuth {
         store_id: None,
+        seller_id: None,
+        user_id: Some(claims.sub),
+        customer_id: None,
+        cart_token: None,
+        api_key_id: None,
+        server_side_key: false,
+        permissions: PermissionSet::new(),
+    })
+}
+
+async fn authenticate_seller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<RequestAuth, ApiError> {
+    let token = bearer(headers).ok_or_else(ApiError::authentication_required)?;
+    let claims = state
+        .keys
+        .verify_access(&token, "seller_api")
+        .map_err(|_| ApiError::invalid_token())?;
+    session_is_live(&state.db, claims.sid, claims.sub, claims.cv, "seller").await?;
+    Ok(RequestAuth {
+        store_id: None,
+        seller_id: None,
         user_id: Some(claims.sub),
         customer_id: None,
         cart_token: None,
@@ -355,6 +404,7 @@ async fn authenticate_admin_secret(state: &AppState, token: &str) -> Result<Requ
     }
     Ok(RequestAuth {
         store_id: Some(store_id),
+        seller_id: None,
         user_id: None,
         customer_id: None,
         cart_token: None,
@@ -411,6 +461,22 @@ async fn resolve_tenant(
                 return Err(ApiError::access_denied());
             }
             auth.store_id = Some(store_id);
+            Ok(())
+        }
+        Surface::Seller => {
+            if spec.group == Group::Account && !headers.contains_key("x-ecom-seller-id") {
+                return Ok(());
+            }
+            let seller_id = seller_header(headers).ok_or_else(ApiError::seller_required)?;
+            let user_id = auth.user_id.ok_or_else(ApiError::authentication_required)?;
+            let memberships = ecom_identity::sellers::seller_memberships(&state.db, user_id)
+                .await
+                .map_err(|_| ApiError::internal())?;
+            let Some(member) = memberships.into_iter().find(|m| m.seller_id == seller_id) else {
+                return Err(ApiError::access_denied());
+            };
+            auth.store_id = Some(member.store_id);
+            auth.seller_id = Some(member.seller_id);
             Ok(())
         }
     }
@@ -645,7 +711,11 @@ pub fn limit_unknown_webhook(state: &AppState, req: &Request) -> Result<(), Resp
         client: Client::Address(client_address(req, &state.settings.trusted_proxies)),
     };
     let (decision, _) = state.limiter.check(&[bucket], Instant::now());
-    if decision.allowed { Ok(()) } else { Err(refusal(&decision)) }
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(refusal(&decision))
+    }
 }
 
 /// The per-email limit of a login or reset request. Handlers charge it with the email they parsed,
@@ -687,8 +757,11 @@ impl Ticket {
     fn settle(mut self, limiter: &RateLimiter, mut response: Response) -> Response {
         let mut decision = self.decision;
         if let Some(email) = self.email
-            && let Some((charged, charges)) =
-                email.charged.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Some((charged, charges)) = email
+                .charged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
         {
             if !charged.allowed {
                 limit_headers(&charged, response.headers_mut());
@@ -812,7 +885,10 @@ fn client_address(req: &Request, proxies: &[TrustedProxy]) -> IpAddr {
 }
 
 /// The shopper address a server-side Store key forwards.
-fn buyer_address(auth: &RequestAuth, headers: &HeaderMap) -> Result<Option<(Uuid, IpAddr)>, ApiError> {
+fn buyer_address(
+    auth: &RequestAuth,
+    headers: &HeaderMap,
+) -> Result<Option<(Uuid, IpAddr)>, ApiError> {
     let Some(key_id) = auth.api_key_id.filter(|_| auth.server_side_key) else {
         return Ok(None);
     };
@@ -886,10 +962,25 @@ async fn load_permissions(
     spec: &RouteSpec,
     auth: &mut RequestAuth,
 ) -> Result<(), ApiError> {
-    if spec.group == Group::Public || spec.surface != Surface::Admin {
+    if spec.group == Group::Public || !matches!(spec.surface, Surface::Admin | Surface::Seller) {
         return Ok(());
     }
     if spec.group == Group::Account && auth.store_id.is_none() {
+        return Ok(());
+    }
+    if spec.surface == Surface::Seller {
+        let store_id = auth.store_id.ok_or_else(ApiError::seller_required)?;
+        let seller_id = auth.seller_id.ok_or_else(ApiError::seller_required)?;
+        let user_id = auth.user_id.ok_or_else(ApiError::authentication_required)?;
+        let ctx = TenantContext::new(store_id, format!("user:{user_id}"));
+        let tx = state
+            .db
+            .begin_read(&ctx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let set = load_seller_permissions(&tx, user_id, seller_id).await?;
+        tx.rollback().await.map_err(|_| ApiError::internal())?;
+        auth.permissions = set;
         return Ok(());
     }
     let store_id = auth.store_id.ok_or_else(ApiError::store_required)?;
@@ -1079,12 +1170,8 @@ async fn locale_context(
     let signed_in = auth.customer_id.is_some();
     let sees_prices = match gate.access {
         ecom_stores::StorefrontAccess::Public => true,
-        ecom_stores::StorefrontAccess::LoginRequired => {
-            signed_in && (!trade_channel || trade)
-        }
-        ecom_stores::StorefrontAccess::PricesHidden => {
-            signed_in && (!trade_channel || trade)
-        }
+        ecom_stores::StorefrontAccess::LoginRequired => signed_in && (!trade_channel || trade),
+        ecom_stores::StorefrontAccess::PricesHidden => signed_in && (!trade_channel || trade),
     };
     Ok(Some(LocaleContext {
         channel_id,
@@ -1244,7 +1331,8 @@ fn authorize(
     match &spec.access {
         Access::Public => Ok(()),
         Access::Authenticated => {
-            if auth.user_id.is_some() || (spec.surface == Surface::Admin && auth.api_key_id.is_some())
+            if auth.user_id.is_some()
+                || (spec.surface == Surface::Admin && auth.api_key_id.is_some())
             {
                 Ok(())
             } else {
@@ -1277,10 +1365,15 @@ fn authorize(
             .require(key)
             .map_err(|_| ApiError::access_denied()),
         Access::AnyPermission(keys) => {
-            let held = keys
-                .iter()
-                .any(|key| auth.permissions.contains(&ecom_kernel::permissions::PermissionKey::from_static(key)));
-            if held { Ok(()) } else { Err(ApiError::access_denied()) }
+            let held = keys.iter().any(|key| {
+                auth.permissions
+                    .contains(&ecom_kernel::permissions::PermissionKey::from_static(key))
+            });
+            if held {
+                Ok(())
+            } else {
+                Err(ApiError::access_denied())
+            }
         }
     }?;
     gate_storefront(spec, auth, locale)
@@ -1434,8 +1527,16 @@ fn store_header(headers: &HeaderMap) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
+fn seller_header(headers: &HeaderMap) -> Option<Uuid> {
+    let raw = headers.get("x-ecom-seller-id")?.to_str().ok()?;
+    Uuid::parse_str(raw).ok()
+}
+
 /// `Some(server_side)` for an active publishable key.
-async fn key_is_publishable(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<Option<bool>, ApiError> {
+async fn key_is_publishable(
+    tx: &ecom_kernel::Tx,
+    api_key_id: Uuid,
+) -> Result<Option<bool>, ApiError> {
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
             "SELECT kind, status, server_side FROM api_keys WHERE store_id = $1::uuid AND id = $2::uuid"
@@ -1501,11 +1602,87 @@ async fn key_is_secret(tx: &ecom_kernel::Tx, api_key_id: Uuid) -> Result<bool, A
     Ok(kind == "secret" && status == "active")
 }
 
+async fn load_seller_permissions(
+    tx: &ecom_kernel::Tx,
+    user_id: Uuid,
+    seller_id: Uuid,
+) -> Result<PermissionSet, ApiError> {
+    let sql = match tx.dialect() {
+        ecom_db::Dialect::Postgres => {
+            "SELECT r.permissions::text AS permissions, r.is_owner FROM roles r \
+             JOIN role_assignments a ON a.store_id = r.store_id AND a.role_id = r.id \
+             WHERE a.store_id = $1::uuid AND a.user_id = $2::uuid AND r.audience = 'seller' AND r.seller_id = $3::uuid"
+        }
+        ecom_db::Dialect::Sqlite => {
+            "SELECT r.permissions, r.is_owner FROM roles r \
+             JOIN role_assignments a ON a.store_id = r.store_id AND a.role_id = r.id \
+             WHERE a.store_id = ? AND a.user_id = ? AND r.audience = 'seller' AND r.seller_id = ?"
+        }
+    };
+    let rows = tx
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            backend(tx.dialect()),
+            sql,
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), user_id),
+                uuid_val(tx.dialect(), seller_id),
+            ],
+        ))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let mut set = PermissionSet::new();
+    for row in rows {
+        let is_owner = match tx.dialect() {
+            ecom_db::Dialect::Postgres => row
+                .try_get::<bool>("", "is_owner")
+                .map_err(|_| ApiError::internal())?,
+            ecom_db::Dialect::Sqlite => {
+                let n: i32 = row
+                    .try_get("", "is_owner")
+                    .map_err(|_| ApiError::internal())?;
+                n != 0
+            }
+        };
+        if is_owner {
+            for key in ecom_kernel::permissions::SELLER_KEYS {
+                set.insert(key);
+            }
+            for key in [
+                "read_dashboard",
+                "read_products",
+                "write_products",
+                "read_orders",
+                "write_orders",
+                "read_fulfillments",
+                "write_fulfillments",
+                "read_stock",
+                "write_stock",
+                "read_media",
+                "write_media",
+            ] {
+                set.insert(key);
+            }
+            continue;
+        }
+        let raw: String = row
+            .try_get("", "permissions")
+            .map_err(|_| ApiError::internal())?;
+        let keys: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        for key in keys {
+            set.insert(&key);
+        }
+    }
+    Ok(set)
+}
+
 async fn session_is_live(
     db: &Db,
     session_id: Uuid,
     user_id: Uuid,
     credential_version: i32,
+    audience: &str,
 ) -> Result<(), ApiError> {
     let tx = db.begin_global().await.map_err(|_| ApiError::internal())?;
     let sql = match tx.dialect() {
@@ -1513,13 +1690,13 @@ async fn session_is_live(
             "SELECT s.revoked_at IS NOT NULL AS revoked, s.credential_version AS session_cv, \
              u.status, u.credential_version AS user_cv \
              FROM sessions s JOIN users u ON u.id = s.user_id \
-             WHERE s.id = $1::uuid AND s.user_id = $2::uuid AND s.audience = 'admin'"
+             WHERE s.id = $1::uuid AND s.user_id = $2::uuid AND s.audience = $3"
         }
         ecom_db::Dialect::Sqlite => {
             "SELECT CASE WHEN s.revoked_at IS NOT NULL THEN 1 ELSE 0 END AS revoked, \
              s.credential_version AS session_cv, u.status, u.credential_version AS user_cv \
              FROM sessions s JOIN users u ON u.id = s.user_id \
-             WHERE s.id = ? AND s.user_id = ? AND s.audience = 'admin'"
+             WHERE s.id = ? AND s.user_id = ? AND s.audience = ?"
         }
     };
     let row = tx
@@ -1530,6 +1707,7 @@ async fn session_is_live(
             [
                 uuid_val(tx.dialect(), session_id),
                 uuid_val(tx.dialect(), user_id),
+                audience.to_string().into(),
             ],
         ))
         .await
@@ -1627,11 +1805,17 @@ mod tests {
         let later = now + Duration::from_secs(3);
         limiter.check(&key, later);
         limiter.refund(&slow);
-        assert_eq!(limiter.lock().buckets[&key[0]].tat, later + key[0].interval());
+        assert_eq!(
+            limiter.lock().buckets[&key[0]].tat,
+            later + key[0].interval()
+        );
 
         let (_, quick) = limiter.check(&key, later);
         limiter.refund(&quick);
-        assert_eq!(limiter.lock().buckets[&key[0]].tat, later + key[0].interval());
+        assert_eq!(
+            limiter.lock().buckets[&key[0]].tat,
+            later + key[0].interval()
+        );
     }
 
     #[test]
@@ -1664,15 +1848,24 @@ mod tests {
         ] {
             assert_eq!(class(Surface::Store, "POST", path), Some(expected));
         }
-        assert_eq!(class(Surface::Store, "DELETE", "/carts/{id}/discount_codes/{code}"), None);
+        assert_eq!(
+            class(
+                Surface::Store,
+                "DELETE",
+                "/carts/{id}/discount_codes/{code}"
+            ),
+            None
+        );
         assert_eq!(class(Surface::Admin, "POST", "/auth/logout"), None);
     }
 
     fn address(ip: &str, forwarded: &str, proxies: &[&str]) -> IpAddr {
         let mut req = Request::new(axum::body::Body::empty());
         let socket = std::net::SocketAddr::new(ip.parse().unwrap(), 1);
-        req.extensions_mut().insert(axum::extract::ConnectInfo(socket));
-        req.headers_mut().insert("x-forwarded-for", forwarded.parse().unwrap());
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(socket));
+        req.headers_mut()
+            .insert("x-forwarded-for", forwarded.parse().unwrap());
         let proxies: Vec<TrustedProxy> = proxies.iter().map(|p| p.parse().unwrap()).collect();
         client_address(&req, &proxies)
     }
@@ -1690,12 +1883,19 @@ mod tests {
         let ip = |raw: &str| raw.parse::<IpAddr>().unwrap();
         let chain = "203.0.113.9, 198.51.100.7, 10.0.0.2";
         assert_eq!(address("10.0.0.1", chain, &[]), ip("10.0.0.1"));
-        assert_eq!(address("10.0.0.1", chain, &["10.0.0.0/8"]), ip("198.51.100.7"));
+        assert_eq!(
+            address("10.0.0.1", chain, &["10.0.0.0/8"]),
+            ip("198.51.100.7")
+        );
         assert_eq!(address("10.0.0.1", "junk", &["10.0.0.1"]), ip("10.0.0.1"));
-        assert_eq!(address("fd00::1", "198.51.100.7", &["fd00::/8"]), ip("198.51.100.7"));
+        assert_eq!(
+            address("fd00::1", "198.51.100.7", &["fd00::/8"]),
+            ip("198.51.100.7")
+        );
         let mut req = Request::new(axum::body::Body::empty());
         let socket = std::net::SocketAddr::new(ip("10.0.0.1"), 1);
-        req.extensions_mut().insert(axum::extract::ConnectInfo(socket));
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(socket));
         let raw = axum::http::HeaderValue::from_bytes(b"\xff, 198.51.100.7").unwrap();
         req.headers_mut().insert("x-forwarded-for", raw);
         let proxies = ["10.0.0.1".parse().unwrap()];

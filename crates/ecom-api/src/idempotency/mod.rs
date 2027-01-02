@@ -104,6 +104,7 @@ pub async fn claim(
     let surface = match spec.surface {
         Surface::Store => "store",
         Surface::Admin => "admin",
+        Surface::Seller => "seller",
     };
     let hash = caller_hash(identity);
     for _ in 0..3 {
@@ -286,7 +287,11 @@ pub async fn mark_committed(tx: &ecom_kernel::Tx, claim_id: Uuid) -> Result<(), 
 /// Only for work that is safe to repeat.
 pub async fn release(state: &AppState, claim: &IdempotencyClaim) -> Result<(), ApiError> {
     let ctx = TenantContext::new(claim.store_id, "idempotency");
-    let tx = state.db.begin(&ctx).await.map_err(|_| ApiError::internal())?;
+    let tx = state
+        .db
+        .begin(&ctx)
+        .await
+        .map_err(|_| ApiError::internal())?;
     let sql = match tx.dialect() {
         ecom_db::Dialect::Postgres => {
             "UPDATE idempotency_keys SET status = 'in_progress', updated_at = now() \
@@ -301,7 +306,10 @@ pub async fn release(state: &AppState, claim: &IdempotencyClaim) -> Result<(), A
         .execute_raw(Statement::from_sql_and_values(
             backend(tx.dialect()),
             sql,
-            [uuid_val(tx.dialect(), tx.store_id()), uuid_val(tx.dialect(), claim.id)],
+            [
+                uuid_val(tx.dialect(), tx.store_id()),
+                uuid_val(tx.dialect(), claim.id),
+            ],
         ))
         .await
         .map_err(|_| ApiError::internal())?;

@@ -114,7 +114,9 @@ pub fn resolve_secrets(config: &Config, dir: &Path) -> Result<ResolvedSecrets, S
         public_url,
         development,
         sandbox_origin: None,
-        trusted_proxies: crate::config::trusted_proxies(&config.server).map_err(|e| e.to_string())?,
+        marketplace: false,
+        trusted_proxies: crate::config::trusted_proxies(&config.server)
+            .map_err(|e| e.to_string())?,
         secret_keys,
         signing_key: decode_key("secrets.signing_key", signing_key)?,
         secrets,

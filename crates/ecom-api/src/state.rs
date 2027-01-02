@@ -17,6 +17,7 @@ pub struct ServerSettings {
     pub public_url: String,
     pub development: bool,
     pub sandbox_origin: Option<String>,
+    pub marketplace: bool,
     pub trusted_proxies: Vec<crate::middleware::TrustedProxy>,
     /// The first key encrypts; the rest only decrypt during rotation.
     pub secret_keys: Vec<[u8; 32]>,
@@ -38,6 +39,7 @@ impl ServerSettings {
             public_url: String::new(),
             development: false,
             sandbox_origin: None,
+            marketplace: false,
             trusted_proxies: Vec::new(),
             secrets: ecom_kernel::SecretBox::new(secret_keys.clone()).expect("derived secret key"),
             secret_keys,
@@ -51,7 +53,11 @@ impl AppState {
         let settings = Arc::new(ServerSettings::derived(&keys));
         kernel.ports.provider_binding.use_secrets(&settings.secrets);
         kernel.ports.webhooks.use_secrets(&settings.secrets);
-        *kernel.ports.token_pepper.write().unwrap_or_else(|e| e.into_inner()) = Some(keys.pepper().to_vec());
+        *kernel
+            .ports
+            .token_pepper
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(keys.pepper().to_vec());
         Self {
             db,
             keys,
@@ -62,7 +68,10 @@ impl AppState {
     }
 
     pub fn with_settings(mut self, settings: ServerSettings) -> Self {
-        self.kernel.ports.provider_binding.use_secrets(&settings.secrets);
+        self.kernel
+            .ports
+            .provider_binding
+            .use_secrets(&settings.secrets);
         self.kernel.ports.webhooks.use_secrets(&settings.secrets);
         self.settings = Arc::new(settings);
         self

@@ -1364,9 +1364,31 @@ pub fn build_router(state: AppState) -> Router {
         )
         .plugin_routes(Access::Authenticated)
         .finish();
-    Router::new()
+    let mut app = Router::new()
         .nest("/api/v1/store", store)
-        .nest("/api/v1/admin", admin)
-        .merge(surfaces::webhooks::router(state.clone()))
+        .nest("/api/v1/admin", admin);
+    if state.settings.marketplace {
+        let seller = SurfaceRouter::new(Surface::Seller, state.clone())
+            .layer_group(Group::Public)
+            .get("/openapi.json", Access::Public, openapi::seller_openapi)
+            .post("/auth/login", Access::Public, surfaces::seller::auth::login)
+            .post("/auth/refresh", Access::Public, surfaces::seller::auth::refresh)
+            .post("/auth/logout", Access::Public, surfaces::seller::auth::logout)
+            .post(
+                "/auth/invitations/lookup",
+                Access::Public,
+                surfaces::seller::auth::invitation_lookup,
+            )
+            .post(
+                "/auth/invitations/accept",
+                Access::Public,
+                surfaces::seller::auth::invitation_accept,
+            )
+            .layer_group(Group::Account)
+            .get("/me", Access::Authenticated, surfaces::seller::auth::me)
+            .finish();
+        app = app.nest("/api/v1/seller", seller);
+    }
+    app.merge(surfaces::webhooks::router(state.clone()))
         .merge(files::router(state))
 }

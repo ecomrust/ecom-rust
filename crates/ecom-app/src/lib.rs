@@ -8,8 +8,8 @@ pub use ecom_api::commerce_ports;
 pub use portals::router;
 
 pub use config::{
-    AuthConfig, Config, DatabaseConfig, JobsConfig, KeyEntry, PluginsConfig, SecretsConfig,
-    ServerConfig, TrustedPublisherKey, load_config, validate_mode,
+    AuthConfig, Config, DatabaseConfig, FeaturesConfig, JobsConfig, KeyEntry, PluginsConfig,
+    SecretsConfig, ServerConfig, TrustedPublisherKey, load_config, validate_mode,
 };
 
 pub async fn migrate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -215,9 +215,7 @@ pub async fn plugin_dev(
     }
 }
 
-fn source_stamp(
-    dir: &std::path::Path,
-) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+fn source_stamp(dir: &std::path::Path) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for name in ["plugin.toml", "src/lib.rs", "Cargo.toml"] {
@@ -357,6 +355,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         kernel_for_jobs = Some(kernel.clone());
         let mut settings = secrets.settings.clone();
         settings.sandbox_origin = config.portals.sandbox_origin.clone();
+        settings.marketplace = config.features.marketplace;
         let state = ecom_api::AppState::new(kernel.db.clone(), secrets.keys.clone(), kernel)
             .with_settings(settings);
         api = Some(state);

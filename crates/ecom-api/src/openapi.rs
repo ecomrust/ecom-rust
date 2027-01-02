@@ -301,6 +301,20 @@ struct StoreApiDoc;
 )]
 struct AdminApiDoc;
 
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Ecom Seller API", version = "0.1.0"),
+    paths(
+        crate::surfaces::seller::auth::login,
+        crate::surfaces::seller::auth::refresh,
+        crate::surfaces::seller::auth::logout,
+        crate::surfaces::seller::auth::invitation_lookup,
+        crate::surfaces::seller::auth::invitation_accept,
+        crate::surfaces::seller::auth::me
+    )
+)]
+struct SellerApiDoc;
+
 pub fn store_document() -> utoipa::openapi::OpenApi {
     let (_, api) = OpenApiRouter::<crate::state::AppState>::new()
         .routes(routes!(crate::surfaces::store::store_get))
@@ -325,6 +339,14 @@ pub async fn store_openapi() -> Response {
 
 pub async fn admin_openapi() -> Response {
     openapi_response(admin_document())
+}
+
+pub fn seller_document() -> utoipa::openapi::OpenApi {
+    SellerApiDoc::openapi()
+}
+
+pub async fn seller_openapi() -> Response {
+    openapi_response(seller_document())
 }
 
 fn openapi_response(doc: utoipa::openapi::OpenApi) -> Response {

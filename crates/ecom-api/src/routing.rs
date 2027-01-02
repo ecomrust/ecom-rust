@@ -10,6 +10,7 @@ use ecom_kernel::permissions::PermissionKey;
 pub enum Surface {
     Store,
     Admin,
+    Seller,
 }
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,8 @@ pub const UPLOAD_BODY_LIMIT: usize = 6 * 1024 * 1024;
 /// Room for a full-size private file and its multipart framing.
 pub const PRIVATE_UPLOAD_BODY_LIMIT: usize = UPLOAD_BODY_LIMIT + 64 * 1024;
 /// Room for a full-size CSV import and its multipart framing.
-pub const CSV_UPLOAD_BODY_LIMIT: usize = ecom_kernel::files::CSV_IMPORT_MAX_BYTES as usize + 64 * 1024;
+pub const CSV_UPLOAD_BODY_LIMIT: usize =
+    ecom_kernel::files::CSV_IMPORT_MAX_BYTES as usize + 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct RouteSpec {

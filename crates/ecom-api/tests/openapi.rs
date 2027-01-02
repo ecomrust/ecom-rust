@@ -1,5 +1,5 @@
-use ecom_api::{build_router, AppState};
-use ecom_identity::{consume_setup, issue_setup_token, AuthKeys, SetupInput};
+use ecom_api::{AppState, build_router};
+use ecom_identity::{AuthKeys, SetupInput, consume_setup, issue_setup_token};
 use ecom_kernel::Db;
 use ecom_test_support::TestDb;
 use http_body_util::BodyExt;
@@ -149,4 +149,42 @@ async fn openapi_reports_3_1() {
         .await
         .unwrap();
     assert_eq!(seller.status(), 404);
+
+    let test_db = TestDb::new().await;
+    let db = Db::new(test_db.db().clone());
+    let keys = AuthKeys::generate().expect("keys");
+    let state = AppState::foundation(db, keys);
+    let settings = ecom_api::ServerSettings {
+        marketplace: true,
+        ..(*state.settings).clone()
+    };
+    let on = build_router(state.with_settings(settings));
+    let response = on
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/v1/seller/openapi.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        json["openapi"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("3.1")
+    );
+    for path in [
+        "/api/v1/seller/auth/login",
+        "/api/v1/seller/auth/refresh",
+        "/api/v1/seller/auth/logout",
+        "/api/v1/seller/auth/invitations/lookup",
+        "/api/v1/seller/auth/invitations/accept",
+        "/api/v1/seller/me",
+    ] {
+        assert!(json["paths"][path].is_object(), "missing {path}");
+    }
 }

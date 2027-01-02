@@ -27,6 +27,14 @@ pub struct Config {
     pub mail: MailConfig,
     #[serde(default)]
     pub webhooks: WebhooksConfig,
+    #[serde(default)]
+    pub features: FeaturesConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeaturesConfig {
+    #[serde(default)]
+    pub marketplace: bool,
 }
 
 impl fmt::Debug for Config {
@@ -42,6 +50,7 @@ impl fmt::Debug for Config {
             .field("jobs", &self.jobs)
             .field("mail", &self.mail)
             .field("webhooks", &self.webhooks)
+            .field("features", &self.features)
             .finish()
     }
 }
@@ -522,6 +531,7 @@ impl Default for Config {
             jobs: JobsConfig::default(),
             mail: MailConfig::default(),
             webhooks: WebhooksConfig::default(),
+            features: FeaturesConfig::default(),
         }
     }
 }
@@ -740,5 +750,14 @@ mod tests {
         }
         config.webhooks.timeout = "0s".into();
         assert!(webhook_policy(&config).is_err());
+    }
+
+    #[test]
+    fn marketplace_feature_defaults_off() {
+        assert!(!Config::default().features.marketplace);
+        let loaded = extract(Figment::from(Toml::string(
+            "[features]\nmarketplace = true\n",
+        )));
+        assert!(loaded.features.marketplace);
     }
 }
